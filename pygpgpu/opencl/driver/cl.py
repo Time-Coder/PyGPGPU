@@ -1,11 +1,18 @@
 from __future__ import annotations
 import os
 import platform
-import threading
 
-from typing import Dict, Callable, Optional
-from ctypes import c_int, c_void_p, c_uint, pointer, addressof, _Pointer, Array, CDLL
+from ctypes import c_int, c_void_p, c_uint, pointer, CDLL
+from typing import Optional
 from ...utils import initial_print_info
+from ...driver_binding import (
+    DriverMetaBase,
+    bind_entry_point,
+    call_trace,
+    make_init_hooks,
+    pre_bind_entry_points,
+    resolve_call_arguments,
+)
 
 from .clinfo import CLInfo
 from .cltypes import ErrorCode
@@ -14,37 +21,14 @@ from .cltypes import ErrorCode
 # the runtime is initialized off the import path, and `Func.__call__` waits for it. Both
 # functions are private -- the backend package starts the thread when it is imported, and a
 # caller never asks for the initialization or waits for it explicitly.
-_INIT_DONE = threading.Event()
-_INIT_THREAD:Optional[threading.Thread] = None
-_INIT_LOCK = threading.Lock()
+# The hooks' machinery is shared with the other backends' drivers -- see
+# driver_binding.py.
 
 
-def _start_init()->None:
-    """Run `init()` once, on a background thread (idempotent)."""
-    global _INIT_THREAD
-    with _INIT_LOCK:
-        if _INIT_THREAD is not None:
-            return
+class MetaCL(DriverMetaBase):
 
-        def _run()->None:
-            try:
-                CL.init()
-            finally:
-                _INIT_DONE.set()
-
-        _INIT_THREAD = threading.Thread(target=_run, name="pygpgpu-opencl-init")
-        _INIT_THREAD.start()
-
-
-def _wait_ready()->None:
-    """Block until the background runtime initialization has finished (or failed)."""
-    _INIT_DONE.wait()
-
-
-class MetaCL(type):
-
-    __dll = None
-    __func_map:Dict[str, Callable] = {}
+    _dll_cache = None
+    _func_map = {}
     # The exception init() hit when the machine has no runtime (usually the CDLL OSError
     # for OpenCL.dll). Diagnostic only: every real call re-raises what the driver itself
     # raises, so nothing here can make a broken runtime look usable.
@@ -82,16 +66,10 @@ class MetaCL(type):
     
     @staticmethod
     def dll():
-        if MetaCL.__dll is None:
-            MetaCL.__dll = CDLL(MetaCL.opencl_lib_path())
+        if MetaCL._dll_cache is None:
+            MetaCL._dll_cache = CDLL(MetaCL.opencl_lib_path())
 
-        return MetaCL.__dll
-
-    def __getattr__(self, name:str)->Callable:
-        if name not in MetaCL.__func_map:
-            MetaCL.__func_map[name] = self.Func(name)
-
-        return MetaCL.__func_map[name]
+        return MetaCL._dll_cache
 
 
 class CL(metaclass=MetaCL):
@@ -110,26 +88,11 @@ class CL(metaclass=MetaCL):
             _wait_ready()
 
             if CL.print_call:
-                call_str = self.name + "(" + ", ".join([self.__str_arg(arg) for arg in args] + [f"{key}={self.__str_arg(value)}" for key, value in kwargs.items()]) + ")"
-                print(call_str, end="", flush=True)
+                print(call_trace(self.name, args, kwargs), end="", flush=True)
 
             func_info = CLInfo.func_signatures[self.name]
-            if "dll_func" not in func_info:
-                func = getattr(MetaCL.dll(), self.name)
-                func.argtypes = list(func_info["args"].values())
-                func.restype = func_info["restype"]
-                func_info["dll_func"] = func
-            else:
-                func = func_info["dll_func"]
-            
-            current_n_args:int = len(args)
-            target_n_args:int = len(func_info["args"])
-            args_names = None
-            if current_n_args < target_n_args:
-                args = list(args)
-                args_names = list(func_info["args"].keys())
-                for i in range(current_n_args, target_n_args):
-                    args.append(kwargs[args_names[i]])
+            func = bind_entry_point(MetaCL.dll(), self.name, func_info)
+            args, args_names = resolve_call_arguments(args, kwargs, func_info)
 
             return_value = func(*args)
             error_code = ErrorCode.CL_SUCCESS
@@ -161,67 +124,6 @@ class CL(metaclass=MetaCL):
 
             return return_value
 
-        @staticmethod
-        def __get_ctypes_type_name(tp) -> str:
-            if isinstance(tp, type):
-                name = tp.__name__
-            else:
-                name = type(tp).__name__
-
-            name_map = {
-                'c_char': 'char',
-                'c_wchar': 'wchar',
-                'c_byte': 'char',
-                'c_ubyte': 'uchar',
-                'c_short': 'short',
-                'c_ushort': 'ushort',
-                'c_int': 'int',
-                'c_uint': 'uint',
-                'c_long': 'long',
-                'c_ulong': 'ulong',
-                'c_longlong': 'int64_t',
-                'c_ulonglong': 'uint64_t',
-                'c_float': 'float',
-                'c_double': 'double',
-                'c_bool': 'bool',
-                'c_void_p': 'void*',
-                'c_char_p': 'char*',
-                'LP_c_ubyte': 'uchar*'
-            }
-            if name in name_map:
-                return name_map[name]
-            else:
-                return "void*"
-
-        @staticmethod
-        def __str_arg(arg)->str:
-            if type(arg).__name__ == 'CArgObject':
-                obj = arg._obj
-                type_name = CL.Func.__get_ctypes_type_name(obj)
-                addr = addressof(obj)
-                return f"({type_name}*)(0x{addr:x})"
-
-            if isinstance(arg, _Pointer):
-                pointed_type = arg._type_
-                type_name = CL.Func.__get_ctypes_type_name(pointed_type)
-                addr = addressof(arg.contents) if arg else 0
-                return f"({type_name}*)(0x{addr:x})"
-
-            if isinstance(arg, Array):
-                elem_type = arg._type_
-                elem_type_name = CL.Func.__get_ctypes_type_name(elem_type)
-                length = len(arg)
-                addr = addressof(arg)
-                return f"({elem_type_name}[{length}])(0x{addr:x})"
-
-            if hasattr(arg, 'value'):
-                return str(arg.value)
-            
-            if arg is None:
-                return "NULL"
-
-            return str(arg)
-        
     @staticmethod
     def init():
         """Pre-bind the driver's entry points, once, at import time.
@@ -232,21 +134,19 @@ class CL(metaclass=MetaCL):
         and every real call then re-raises what the driver itself raises -- nothing can
         make a broken runtime look usable.
         """
+        error = pre_bind_entry_points(MetaCL.dll, CLInfo.func_signatures)
+        if error is not None:
+            MetaCL.last_init_error = error
+            return
+
+        # preheat -- through the raw dll, NOT through Func.__call__: init itself runs
+        # on the background thread, and Func waits for init, so going through Func
+        # here would wait for itself.
         try:
-            for func_name, func_info in CLInfo.func_signatures.items():
-                if "dll_func" in func_info:
-                    continue
-
-                func = getattr(MetaCL.dll(), func_name)
-                func.argtypes = list(func_info["args"].values())
-                func.restype = func_info["restype"]
-                func_info["dll_func"] = func
-
-            # preheat -- through the raw dll, NOT through Func.__call__: init itself runs
-            # on the background thread, and Func waits for init, so going through Func
-            # here would wait for itself.
             n_platforms = c_uint()
             ptr_n_platforms = pointer(n_platforms)
             MetaCL.dll().clGetPlatformIDs(0, None, ptr_n_platforms)
         except BaseException as error:
             MetaCL.last_init_error = error
+
+_start_init, _wait_ready = make_init_hooks(CL.init, "pygpgpu-opencl-init")

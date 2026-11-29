@@ -497,6 +497,14 @@ The numbered scripts in [examples/](examples/) are standalone end-to-end tours; 
 | Scientific math and `device_function` | [16](examples/16_scientific_math.py) |
 | The Metal backend | [17](examples/17_metal_backend.py), [18](examples/18_metal_device_check.py) |
 
+## Third-party components
+
+The package ships three kinds of third-party material, each kept verbatim and covered by its own license; [NOTICE](NOTICE) names them all:
+
+- **The bundled C preprocessor** ([pygpgpu/cparser/pcpp/](pygpgpu/cparser/pcpp/)) -- pcpp by Niall Douglas and David Beazley, whose BSD-style license ships beside it in that directory;
+- **The vendor runtime headers** (`pygpgpu/cuda/driver/include/`, `pygpgpu/opencl/driver/include/`) -- the NVIDIA CUDA and Khronos OpenCL SDK headers, copied verbatim so the ctypes layer builds without an SDK installed;
+- **The tree-sitter grammars** -- `tree-sitter-opencl`, `tree-sitter-cuda37` and `tree-sitter-metal` install as dependencies under their own licenses (`tree-sitter-metal` is this project's own distribution of the MSL grammar).
+
 ## License
 
 MIT

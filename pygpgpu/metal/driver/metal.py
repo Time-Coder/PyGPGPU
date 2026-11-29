@@ -23,18 +23,18 @@ the `Func` pattern here.
 """
 from __future__ import annotations
 
-import threading
 from typing import Callable, Dict, Optional
 from ctypes import CDLL, c_size_t, c_void_p
 
 from .objc import ObjC
 from ...utils.print_info import initial_print_info
+from ...driver_binding import make_init_hooks
 
 # The same background-initialization contract as every other driver (see the
 # module docstring): one event, one thread, one lock.
-_INIT_DONE = threading.Event()
-_INIT_THREAD:Optional[threading.Thread] = None
-_INIT_LOCK = threading.Lock()
+# The hooks' machinery is shared with the other backends' drivers -- see
+# driver_binding.py; the hooks are bound at the bottom of this module, after
+# the module-level `init` is defined.
 
 # Metal.framework lives at a fixed path on macOS.
 METAL_FRAMEWORK:str = "/System/Library/Frameworks/Metal.framework/Metal"
@@ -184,23 +184,4 @@ def init()->None:
         MetaMetal.last_init_error = error
 
 
-def _start_init()->None:
-    """Run `init()` once, on a background thread (idempotent)."""
-    global _INIT_THREAD
-    with _INIT_LOCK:
-        if _INIT_THREAD is not None:
-            return
-
-        def _run()->None:
-            try:
-                init()
-            finally:
-                _INIT_DONE.set()
-
-        _INIT_THREAD = threading.Thread(target=_run, name="pygpgpu-metal-init")
-        _INIT_THREAD.start()
-
-
-def _wait_ready()->None:
-    """Block until the background runtime initialization has finished (or failed)."""
-    _INIT_DONE.wait()
+_start_init, _wait_ready = make_init_hooks(init, "pygpgpu-metal-init")

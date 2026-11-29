@@ -3,43 +3,26 @@ from __future__ import annotations
 import glob
 import os
 import platform
-import threading
 
 from ctypes import CDLL, c_int
-from typing import Callable, Dict, List, Optional
+from typing import List, Optional
 from ...utils import initial_print_info
+from ...driver_binding import (
+    DriverMetaBase,
+    bind_entry_point,
+    make_init_hooks,
+    pre_bind_entry_points,
+    resolve_call_arguments,
+)
 
 from .hipinfo import HIPInfo, func_signatures
 
 # Same background-initialization contract as the CUDA driver (see pygpgpu/cuda/driver/cuda.py):
 # the runtime is initialized off the import path, and `Func.__call__` waits for it. Both
 # functions are private -- the backend package starts the thread when it is imported, and a
-# caller never asks for the initialization or waits for it explicitly.
-_INIT_DONE = threading.Event()
-_INIT_THREAD:Optional[threading.Thread] = None
-_INIT_LOCK = threading.Lock()
-
-
-def _start_init()->None:
-    """Run `init()` once, on a background thread (idempotent)."""
-    global _INIT_THREAD
-    with _INIT_LOCK:
-        if _INIT_THREAD is not None:
-            return
-
-        def _run()->None:
-            try:
-                HIP.init()
-            finally:
-                _INIT_DONE.set()
-
-        _INIT_THREAD = threading.Thread(target=_run, name="pygpgpu-hip-init")
-        _INIT_THREAD.start()
-
-
-def _wait_ready()->None:
-    """Block until the background runtime initialization has finished (or failed)."""
-    _INIT_DONE.wait()
+# caller never asks for the initialization or waits for it explicitly. The hooks' machinery
+# is shared with the other backends' drivers -- see driver_binding.py; the hooks are bound
+# at the bottom of this module, after `HIP.init` is defined.
 
 
 def _add_dll_folder(folder:Optional[str])->None:
@@ -64,10 +47,10 @@ def _add_dll_folder(folder:Optional[str])->None:
         os.environ["PATH"] = folder + os.pathsep + path
 
 
-class MetaHIP(type):
+class MetaHIP(DriverMetaBase):
 
-    __dll = None
-    __func_map:Dict[str, Callable] = {}
+    _dll_cache = None
+    _func_map = {}
     # The exception init() hit when the machine has no runtime (usually the RuntimeError
     # from loading amdhip64). Diagnostic only: every real call re-raises what the driver
     # itself raises, so nothing here can make a broken runtime look usable.
@@ -122,8 +105,8 @@ class MetaHIP(type):
 
     @classmethod
     def dll(cls):
-        if MetaHIP.__dll is not None:
-            return MetaHIP.__dll
+        if MetaHIP._dll_cache is not None:
+            return MetaHIP._dll_cache
 
         if platform.system() != "Windows":
             # Linux: the runtime is libamdhip64.so (a plain SONAME the loader finds
@@ -146,7 +129,7 @@ class MetaHIP(type):
                 # the examples' backend fallback) are written against that.
                 raise OSError(f"cannot load libamdhip64.so (HIP runtime not found); "
                               f"roots={cls.rocm_roots()}: {last_error}") from last_error
-            MetaHIP.__dll = dll
+            MetaHIP._dll_cache = dll
             return dll
 
         candidates = []
@@ -168,15 +151,8 @@ class MetaHIP(type):
         if dll is None:
             raise RuntimeError(f"cannot load amdhip64 dll (HIP runtime not found); roots={cls.rocm_roots()}: {last_error}")
 
-        MetaHIP.__dll = dll
+        MetaHIP._dll_cache = dll
         return dll
-
-    def __getattr__(self, name:str)->Callable:
-        if name not in MetaHIP.__func_map:
-            MetaHIP.__func_map[name] = self.Func(name)
-
-        return MetaHIP.__func_map[name]
-
 
 class HIP(metaclass=MetaHIP):
 
@@ -197,22 +173,8 @@ class HIP(metaclass=MetaHIP):
                 print(self.name + "(...)", end="", flush=True)
 
             func_info = func_signatures[self.name]
-            if "dll_func" not in func_info:
-                func = getattr(MetaHIP.dll(), self.name)
-                func.argtypes = list(func_info["args"].values())
-                func.restype = func_info["restype"]
-                func_info["dll_func"] = func
-            else:
-                func = func_info["dll_func"]
-
-            current_n_args:int = len(args)
-            target_n_args:int = len(func_info["args"])
-            args_names = None
-            if current_n_args < target_n_args:
-                args = list(args)
-                args_names = list(func_info["args"].keys())
-                for i in range(current_n_args, target_n_args):
-                    args.append(kwargs[args_names[i]])
+            func = bind_entry_point(MetaHIP.dll(), self.name, func_info)
+            args, args_names = resolve_call_arguments(args, kwargs, func_info)
 
             return_value = func(*args)
             error_code:int = return_value if func_info["restype"] == c_int else 0
@@ -241,16 +203,8 @@ class HIP(metaclass=MetaHIP):
         and every real call then re-raises what the driver itself raises -- nothing can
         make a broken runtime look usable.
         """
-        try:
-            for func_name, func_info in func_signatures.items():
-                if "dll_func" in func_info:
-                    continue
-
-                func = getattr(MetaHIP.dll(), func_name)
-                func.argtypes = list(func_info["args"].values())
-                func.restype = func_info["restype"]
-                func_info["dll_func"] = func
-        except BaseException as error:
+        error = pre_bind_entry_points(MetaHIP.dll, func_signatures)
+        if error is not None:
             MetaHIP.last_init_error = error
             if HIP.print_info:
                 print(f"warning: could not pre-bind the HIP runtime "
@@ -264,3 +218,6 @@ class HIP(metaclass=MetaHIP):
             MetaHIP.dll().hipInit(0)
         except BaseException as error:
             MetaHIP.last_init_error = error
+
+
+_start_init, _wait_ready = make_init_hooks(HIP.init, "pygpgpu-hip-init")

@@ -497,6 +497,14 @@ wp.launch(saxpy, dim=n, inputs=[x, y, out, 2.0])
 | 科学计算函数与 `device_function` | [16](examples/16_scientific_math.py) |
 | Metal 后端 | [17](examples/17_metal_backend.py)、[18](examples/18_metal_device_check.py) |
 
+## 第三方组件
+
+本包原样携带三类第三方材料，各自遵循其原有许可；[NOTICE](NOTICE) 列出了全部明细：
+
+- **内置的 C 预处理器**（[pygpgpu/cparser/pcpp/](pygpgpu/cparser/pcpp/)）——Niall Douglas 与 David Beazley 的 pcpp，其 BSD 风格许可证随目录一同发布；
+- **厂商运行时头文件**（`pygpgpu/cuda/driver/include/`、`pygpgpu/opencl/driver/include/`）——NVIDIA CUDA 与 Khronos OpenCL 的 SDK 头文件，原样复制以便在未安装 SDK 的机器上构建 ctypes 层；
+- **tree-sitter 语法**——`tree-sitter-opencl`、`tree-sitter-cuda37` 与 `tree-sitter-metal` 作为依赖按各自许可安装（`tree-sitter-metal` 是本项目自行发布的 MSL 语法分发版）。
+
 ## 许可证
 
 MIT

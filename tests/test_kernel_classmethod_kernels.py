@@ -447,3 +447,28 @@ def test_a_cls_named_receiver_kernel_launches_without_the_wrapper(runner):
     out = np.zeros(4, dtype=np.float32)
     runner(_Bare.step, out)
     np.testing.assert_allclose(out, np.full(4, 4.0, dtype=np.float32))
+
+
+def test_the_class_form_submit_passes_the_receiver():
+    """`Klass.method[backend].submit(instance, ...)` launches with the receiver.
+
+    Regression: `_KernelCall._launch` lacked the instance-method peel `__call__` had,
+    so the class form's submit consumed the receiver as a skipped parameter and
+    launched with none. Both spellings now go through one `_bind_call`, peel
+    included.
+    """
+
+    class _Scaler:
+        def __init__(self) -> None:
+            self.factor = 3.0
+
+        @kernel
+        def apply(self, x: np.ndarray, out: np.ndarray) -> None:
+            for i in range(out.shape[0]):
+                out[i] = self.factor * x[i]
+
+    x = np.arange(4, dtype=np.float32)
+    for backend in _available():
+        out = np.zeros(4, dtype=np.float32)
+        _Scaler.apply[backend].submit(_Scaler(), x, out).result()
+        np.testing.assert_allclose(out, 3.0 * x)

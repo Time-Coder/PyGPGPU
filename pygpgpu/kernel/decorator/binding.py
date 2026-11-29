@@ -68,6 +68,38 @@ def _bind_arguments(func:Callable, args:Tuple[object, ...],
     return tuple(ordered)
 
 
+def resolve_receiver_call(kernel:object, args:Tuple[object, ...],
+                          kwargs:Dict[str, object])->"tuple[Optional[object], Tuple[object, ...]]":
+    """Resolve one launch's receiver and bind its arguments -- the rule all three
+    PyKernel entry points share.
+
+    The rule used to live as three verbatim copies (`__call__`, `submit`,
+    `async_call`) whose comments had already drifted. One home:
+
+    - a classmethod kernel reaches here two ways that both leave every argument an
+      argument: through the descriptor, where the class is bound already, and through
+      the bare PyKernel (`K.g.__func__(out)`), where nothing prepends it -- the owner
+      resolves from the kernel's own qualified name in both (see `_owner_class_of`).
+      The one shape that does prepend is the `@classmethod` wrapper's own direct call
+      (`K.g(out)`), which carries the class as ``args[0]`` and goes through the
+      receiver branch below, exactly like an instance method.
+    - an instance method's receiver is ``args[0]`` -- the instance, or the class the
+      wrapper prepended -- and the rest are arguments. Without one, the call is a
+      mistake and says so.
+    - a plain function: every argument is an argument.
+    """
+    if kernel._is_classmethod or (kernel._self_param == "cls"
+                                  and not (args and isinstance(args[0], type))):
+        return None, _bind_arguments(kernel.raw_func, args, kwargs, skip_first=True)
+    if kernel._is_method:
+        if not args:
+            raise TypeError(
+                f"{kernel.__name__}() is an instance method; call it on an instance "
+                f"or pass the instance as the first argument")
+        return args[0], _bind_arguments(kernel.raw_func, args[1:], kwargs, skip_first=True)
+    return None, _bind_arguments(kernel.raw_func, args, kwargs)
+
+
 def _bound_arguments_for_call(func:Callable, args:Tuple[object, ...],
                               kwargs:Dict[str, object],
                               skip_first:bool=False)->Tuple[object, ...]:

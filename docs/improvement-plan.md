@@ -352,9 +352,29 @@ Line numbers are current as of this date.
   extraction; `_dependency_order` moved down; slot-dtype table unified. **(The
   `dup_defs.py` class-body half landed 2026-11-29 and immediately earned its keep: the
   translator's `RETURN_CLAIM` was the one duplicate it found, now deleted. The dead
-  `assert_close` in `tests/conftest.py` went out in the same pass.)**
+  `assert_close` in `tests/conftest.py` went out in the same pass. The receiver-preamble
+  extraction landed 2026-11-29 too, as two flavors on purpose:
+  `binding.resolve_receiver_call` for the three verbatim-identical PyKernel entry points,
+  and `_KernelCall._bind_call` for the bracket flavor -- whose extraction also fixed a
+  real latent bug the copies had drifted into: `_launch` lacked the instance-method peel
+  `__call__` had, so a class-form `Klass.method["cuda"].submit(instance, ...)` consumed
+  the receiver as a skipped parameter and launched with none. Pinned by
+  `tests/test_kernel_classmethod_kernels.py::test_the_class_form_submit_passes_the_
+  receiver`.)**
 - Driver `Func` machinery extracted once (keep the two real hook points: lib-path discovery,
   preheat) — makes "error names the failing call" a one-line fix instead of five.
+  **(Landed 2026-11-29, conservatively scoped: `pygpgpu/driver_binding.py` carries the
+  byte-identical parts -- the init-hooks factory, the pre-bind loop (taking the dll
+  *provider*, so a load failure is recorded exactly as before), the first-use entry-point
+  binding, the kwargs-to-positional fold, the ctypes call trace, and the metaclass
+  plumbing -- while everything that genuinely differs stays per backend: DLL discovery,
+  signature tables, the error-code conversion (enum vs int), the error-message production
+  (static table vs HIP's runtime query), `errcode_ret`, and the preheat call. The five
+  drivers went from 1248 lines to 875 + one 203-line base. NOT unified: a single
+  knob-driven `Func.__call__` -- the FFI path's per-backend error semantics stay visible
+  in each module, per the house rule that the contract stays readable at the site. The
+  thread-existence pin moved to a name-based check (the factory keeps the thread in a
+  closure), and one test pin now covers all four drivers' shared machinery.)**
 - Packaging/compliance: pcpp LICENSE + NOTICE; pygf guard; exception surface consolidated.
 - Python floor decision (recommend >=3.9), with a py37 lint job only if 3.7 stays.
 

@@ -40,12 +40,13 @@ def test_the_import_does_not_wait_for_the_driver():
     completed = _run("""
         import threading
         import pygpgpu.cuda
-        from pygpgpu.cuda.driver.cuda import _INIT_THREAD
-        assert _INIT_THREAD is not None, "the driver initialization was not started at import"
-        assert _INIT_THREAD is not threading.current_thread(), (
-            "the driver initialization ran on the importing thread")
-        assert _INIT_THREAD.name == "pygpgpu-cuda-init", _INIT_THREAD.name
-        print("init thread:", _INIT_THREAD.name)
+        mine = threading.current_thread()
+        init_threads = [t for t in threading.enumerate()
+                        if t.name == "pygpgpu-cuda-init"]
+        assert init_threads, "the driver initialization was not started at import"
+        thread = init_threads[0]
+        assert thread is not mine, "the driver initialization ran on the importing thread"
+        print("init thread:", thread.name)
     """)
     assert "init thread: pygpgpu-cuda-init" in completed.stdout
 

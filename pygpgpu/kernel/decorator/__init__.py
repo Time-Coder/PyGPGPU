@@ -69,6 +69,7 @@ from .type_map import (
 )
 from .binding import (
     _RECEIVER_PLACEHOLDER,
+    resolve_receiver_call,
     _STUB_SCACHE,
     _bind_and_reject,
     _bind_arguments,
@@ -271,27 +272,8 @@ class PyKernel(_KernelBase[_P], _PykernelCallMixin, _PykernelInvokeMixin,
     # honest annotation is the untyped one -- `object` would forbid unpacking a
     # tuple return at the call site.
     def __call__(self, *args:object, **kwargs:object)->Any:
-        if self._is_classmethod or (self._self_param == "cls"
-                                    and not (args and isinstance(args[0], type))):
-            # A classmethod kernel. Through the descriptor the class is already bound;
-            # through the bare PyKernel (`K.g.__func__(out)`) nothing prepends it --
-            # both leave every argument an argument, and the owner resolves from the
-            # kernel's own qualified name (see _owner_class_of). The `@classmethod`
-            # wrapper's own direct call (`K.g(out)`) is the one shape that prepends
-            # the class as args[0], and it goes through the receiver branch below.
-            call_args:Tuple[object, ...] = _bind_arguments(self.raw_func, args, kwargs, skip_first=True)
-            return self._invoke(None, call_args, None, None, None, None)
-        if self._is_method:
-            # The first argument is the receiver -- the instance, or the class the
-            # `@classmethod` wrapper prepended.
-            if not args:
-                raise TypeError(
-                    f"{self.__name__}() is an instance method; call it on an instance "
-                    f"or pass the instance as the first argument")
-            call_args = _bind_arguments(self.raw_func, args[1:], kwargs, skip_first=True)
-            return self._invoke(args[0], call_args, None, None, None, None)
-        call_args = _bind_arguments(self.raw_func, args, kwargs)
-        return self._invoke(None, call_args, None, None, None, None)
+        instance, call_args = resolve_receiver_call(self, args, kwargs)
+        return self._invoke(instance, call_args, None, None, None, None)
 
 
     @_native_argument_errors
@@ -305,28 +287,8 @@ class PyKernel(_KernelBase[_P], _PykernelCallMixin, _PykernelInvokeMixin,
         the output arrays are only safe to read from its result (or after
         ``.result()``/``.wait()``).
         """
-        if self._is_classmethod or (self._self_param == "cls"
-                                    and not (args and isinstance(args[0], type))):
-            # A classmethod kernel. Two spellings reach here with different shapes:
-            # through the descriptor (the class is bound already -- every argument is
-            # an argument), or through attribute forwarding off the `@classmethod`
-            # wrapper (a plain `K.g.submit(out)` -- nothing prepends the class). The
-            # one shape that is neither is the wrapper's own direct call
-            # (`K.g(out)`), which prepends the class as args[0]; that one goes
-            # through the receiver branch below, exactly like an instance method.
-            call_args:Tuple[object, ...] = _bind_arguments(self.raw_func, args, kwargs, skip_first=True)
-            return self._invoke(None, call_args, None, None, None, None, launch="submit")
-        if self._is_method:
-            # The first argument is the receiver -- the instance, or the class the
-            # `@classmethod` wrapper prepended.
-            if not args:
-                raise TypeError(
-                    f"{self.__name__}() is an instance method; call it on an instance "
-                    f"or pass the instance as the first argument")
-            call_args:Tuple[object, ...] = _bind_arguments(self.raw_func, args[1:], kwargs, skip_first=True)
-            return self._invoke(args[0], call_args, None, None, None, None, launch="submit")
-        call_args = _bind_arguments(self.raw_func, args, kwargs)
-        return self._invoke(None, call_args, None, None, None, None, launch="submit")
+        instance, call_args = resolve_receiver_call(self, args, kwargs)
+        return self._invoke(instance, call_args, None, None, None, None, launch="submit")
 
 
     @_native_argument_errors
@@ -337,19 +299,8 @@ class PyKernel(_KernelBase[_P], _PykernelCallMixin, _PykernelInvokeMixin,
         kernel is enqueued immediately, so awaiting only waits for completion,
         and the returned future resolves once the read-back has finished.
         """
-        if self._is_classmethod or (self._self_param == "cls"
-                                    and not (args and isinstance(args[0], type))):
-            call_args:Tuple[object, ...] = _bind_arguments(self.raw_func, args, kwargs, skip_first=True)
-            return self._invoke(None, call_args, None, None, None, None, launch="async")
-        if self._is_method:
-            if not args:
-                raise TypeError(
-                    f"{self.__name__}() is an instance method; call it on an instance "
-                    f"or pass the instance as the first argument")
-            call_args:Tuple[object, ...] = _bind_arguments(self.raw_func, args[1:], kwargs, skip_first=True)
-            return self._invoke(args[0], call_args, None, None, None, None, launch="async")
-        call_args = _bind_arguments(self.raw_func, args, kwargs)
-        return self._invoke(None, call_args, None, None, None, None, launch="async")
+        instance, call_args = resolve_receiver_call(self, args, kwargs)
+        return self._invoke(instance, call_args, None, None, None, None, launch="async")
 
 
     def __repr__(self)->str:

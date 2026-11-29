@@ -59,55 +59,52 @@ class _KernelCall(_KernelBase[_P]):
     # honest annotation is the untyped one -- `object` would forbid unpacking a
     # tuple return at the call site.
     def __call__(self, *args:_P.args, **kwargs:_P.kwargs)->Any:
+        instance, call_args = self._bind_call(args, kwargs)
+        return self._kernel._invoke(
+            instance, call_args, self._backend, self._device, self._global_size, self._local_size)
+
+    def _bind_call(self, args:Tuple[object, ...],
+                   kwargs:Optional[Dict[str, object]])->"tuple[object, Tuple[object, ...]]":
+        """Resolve the receiver and bind the arguments, for this bracket-bound call.
+
+        ``__call__`` and the two async spellings (through ``_launch``) used to carry
+        the rule as two copies whose comment had drifted -- and the copies had drifted
+        in substance too: ``_launch`` lacked the instance-method peel ``__call__`` had,
+        so a class-form ``Klass.method["cuda"].submit(instance, ...)`` consumed the
+        receiver as a skipped parameter and launched with none. This is the one home
+        for the rule, peel included; the classmethod conditions here are the bracket
+        flavor's (an explicit leading class is peeled inside the branch), which differ
+        on purpose from ``binding.resolve_receiver_call``'s descriptor flavor.
+
+        A classmethod kernel's class travels two ways -- bound by the descriptor
+        (``instance`` carries it) or passed explicitly as the leading argument, the one
+        spelling that works for a class the qualname cannot resolve (a test-local
+        class, say). Either way the rest are arguments. An instance method's receiver
+        is ``args[0]`` when the form did not bind one; without any, the call is a
+        mistake and says so.
+        """
         instance:object = self._instance
-        instance_arg:Optional[object] = None
         if self._kernel._is_classmethod or self._kernel._self_param == "cls":
-            # A classmethod kernel. Through the descriptor the class is already bound
-            # (`instance` carries it); through the bare PyKernel nothing binds it, and
-            # the owner resolves from the kernel's own qualified name -- unless the
-            # caller passes the class explicitly as the leading argument (the one
-            # spelling that works for a class the qualname cannot resolve, a
-            # test-local class, say). Either way the rest are arguments.
             if instance is None and args and isinstance(args[0], type):
                 instance = args[0]
                 args = args[1:]
-            call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args, kwargs,
-                                                        skip_first=True)
-            return self._kernel._invoke(instance, call_args, self._backend, self._device,
-                                    self._global_size, self._local_size)
+            return instance, _bind_arguments(self._kernel.raw_func, args, kwargs or {},
+                                             skip_first=True)
         if self._kernel._is_method and instance is None:
             # class form: Klass.method["cuda"](instance, args...)
             if not args:
                 raise TypeError(
                     f"{self._kernel.__name__}() is an instance method; pass the instance "
                     f"as the first argument")
-            instance_arg = args[0]
+            instance = args[0]
             args = args[1:]
-            instance = instance_arg
-        call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args, kwargs,
-                                                    skip_first=self._kernel._is_method)
-        return self._kernel._invoke(
-            instance, call_args, self._backend, self._device, self._global_size, self._local_size)
+        return instance, _bind_arguments(self._kernel.raw_func, args, kwargs or {},
+                                         skip_first=self._kernel._is_method)
 
     def _launch(self, launch:str, args:Tuple[object, ...],
                 kwargs:Optional[Dict[str, object]]=None)->object:
         """Shared body of the three launch styles, honouring the bracket selectors."""
-        instance:object = self._instance
-        if self._kernel._is_classmethod or self._kernel._self_param == "cls":
-            # Same classmethod rule as __call__ above: the bound class travels when the
-            # descriptor supplied one, an explicitly passed class is peeled, and
-            # otherwise the owner resolves from the qualname.
-            if instance is None and args and isinstance(args[0], type):
-                instance = args[0]
-                args = args[1:]
-            call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args,
-                                                        kwargs or {},
-                                                        skip_first=True)
-            return self._kernel._invoke(instance, call_args, self._backend, self._device,
-                                    self._global_size, self._local_size, launch=launch)
-        call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args,
-                                                    kwargs or {},
-                                                    skip_first=self._kernel._is_method)
+        instance, call_args = self._bind_call(args, kwargs)
         return self._kernel._invoke(
             instance, call_args, self._backend, self._device,
             self._global_size, self._local_size, launch=launch)
