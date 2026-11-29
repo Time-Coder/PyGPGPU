@@ -1,0 +1,28 @@
+PyGPGPU
+Copyright (c) 2026 Bing-Hui WANG
+
+This package ships third-party components verbatim; each keeps its own license and
+this file only names them where they live.
+
+1. The bundled C preprocessor -- pygpgpu/cparser/pcpp/
+
+   pcpp by Niall Douglas and David Beazley, a BSD-style license whose full text is
+   the LICENSE file inside that directory (shipped with the package; the copyright
+   and conditions belong to it).
+
+2. The vendor runtime headers -- pygpgpu/cuda/driver/include/ and
+   pygpgpu/opencl/driver/include/
+
+   cuda.h, cudaTypedefs.h and their siblings are copied from the NVIDIA CUDA
+   toolkit; cl.h, cl_ext.h, cl_platform.h and their siblings are copied from the
+   Khronos OpenCL specification. They are the vendor SDK headers, copied verbatim so
+   the ctypes layer can be built without an SDK installed, and are covered by their
+   original licenses.
+
+3. The tree-sitter grammars -- declared as dependencies, not vendored
+
+   tree-sitter-opencl, tree-sitter-cuda37 (a Python-3.7-compatible distribution of
+   the CUDA grammar) and tree-sitter-metal (this project's own distribution of the
+   save-buffer/tree-sitter-metal grammar, extended for MSL's address-space casts)
+   parse the handwritten kernel sources. They install as their own packages under
+   their own licenses.

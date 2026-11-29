@@ -91,6 +91,11 @@ class _NestedLaunchMixin:
         domain outside the body, and a device-side launch has nowhere to read that from -- a
         bare call of one stays the helper mistake.
         """
+        # The magic-loop *form* is the interpreter backend's subject -- the python
+        # backend owns the source scan that tells a magic loop from a gid-style body
+        # (see the layout note in AGENTS.md) -- so this one up-import is deliberate:
+        # the decorator hosts the bridge to that scan, and the translator consults
+        # it rather than re-deriving the answer from its own machinery.
         from ..decorator import _declares_a_magic_loop
 
         return bool(_declares_a_magic_loop(target.raw_func))
@@ -213,7 +218,7 @@ class _NestedLaunchMixin:
         if known is not None:
             return known, self._nested_extents().get(raw_func, [])
         param_types:List[object] = [self._visit_expression(a)[1] for a in node.args]
-        from ..decorator import _positional_argument_names
+        from .dispatch_domain import _positional_argument_names
 
         expected:int = len(_positional_argument_names(raw_func))
         if len(param_types) != expected:
@@ -243,7 +248,7 @@ class _NestedLaunchMixin:
         for deeper in callee.nested_kernels:
             if deeper not in self.nested_kernels:
                 self.nested_kernels.append(deeper)
-        from ..decorator import _dependency_order
+        from .device_call import _dependency_order
 
         for entry in _dependency_order(self.device_cache):
             code:str = entry["code"]
@@ -267,7 +272,7 @@ class _NestedLaunchMixin:
         a missing argument is a C compile error far from the line that caused it.
         """
         extents:List[str] = []
-        from ..decorator import _positional_argument_names
+        from .dispatch_domain import _positional_argument_names
 
         bound_names:Dict[str, str] = {}
         for parameter, argument in zip(_positional_argument_names(callee.func), node.args):

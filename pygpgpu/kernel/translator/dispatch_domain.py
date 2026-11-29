@@ -200,3 +200,21 @@ __all__ = [
     "_outside_loops",
     "_parameter_names_of",
 ]
+
+
+def _positional_argument_names(func:object)->List[str]:
+    """The python parameter names of a kernel, skipping the `self` parameter if present.
+
+    Ordered, because the launch zips the names against the caller's positional
+    arguments; `self`/`cls` are skipped, because a bound method's receiver is not an
+    argument the caller passes. This is the launch-binding twin of
+    `_parameter_names_of` above, which answers a set and keeps the receiver: the scans
+    that split a body need every name, the launch binds only what the caller hands in.
+    """
+    code:object = getattr(func, "__code__", None)
+    if code is None:
+        return []
+    names:List[str] = list(code.co_varnames[:code.co_argcount])
+    if names and names[0] in ("self", "cls"):
+        return names[1:]
+    return names

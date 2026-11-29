@@ -420,3 +420,43 @@ class _DeviceCallMixin:
     def _device_qualifier(self)->str:
         """The storage qualifier a device function needs on this backend."""
         return "__device__ " if self.backend == "cuda" else ""
+
+
+def _dependency_order(device_cache:Dict[object, object])->List[Dict[str, object]]:
+    """Order cached device functions so each callee precedes its callers.
+
+    The cache is populated depth-first, so a nested helper (e.g. `clamp01` called by
+    `weight`) is completed after the helper that calls it. Emitting in insertion order
+    would then reference a function C has not seen yet. Names are matched textually
+    against each entry's generated code. This orders the definitions of exactly the
+    cache this module owns -- it lived beside the host-region discovery for a while and
+    moved here, so the nested-launch emitter no longer reaches up into the decorator
+    for it.
+    """
+    entries:List[Dict[str, object]] = [e for e in device_cache.values()
+                                       if isinstance(e, dict)
+                                       and e.get("status") == "done"]
+    if len(entries) <= 1:
+        return entries
+
+    # name -> entry, for the callee lookup
+    by_name:Dict[str, Dict[str, object]] = {e["c_name"]: e for e in entries}
+    ordered:List[Dict[str, object]] = []
+    visiting:set = set()
+    done:set = set()
+
+    def visit(entry:Dict[str, object]) -> None:
+        name:str = entry["c_name"]
+        if name in done or name in visiting:
+            # `visiting` breaks cycles: mutual recursion is rejected elsewhere anyway.
+            return
+        visiting.add(name)
+        for other_name in by_name:
+            if other_name != name and other_name in entry["code"]:
+                visit(by_name[other_name])
+        visiting.discard(name)
+        done.add(name)
+        ordered.append(entry)
+    for entry in entries:
+        visit(entry)
+    return ordered

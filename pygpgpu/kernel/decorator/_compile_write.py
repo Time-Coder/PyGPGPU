@@ -12,8 +12,8 @@ from .. import structs
 from .. import source_paths
 from .host_regions import (
     _called_modules,
-    _dependency_order,
 )
+from ..translator import _dependency_order
 
 
 def _remember_module_source(func:object, backend:str)->None:

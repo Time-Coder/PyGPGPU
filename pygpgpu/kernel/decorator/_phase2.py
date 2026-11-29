@@ -8,6 +8,7 @@ from typing import (
 )
 import numpy as np
 from .. import random as random_support
+from ..translator import _positional_argument_names
 from .slots import (
     _kernel_scalar_argument,
 )
@@ -18,7 +19,6 @@ from .host_regions import (
     _created_arguments,
     _host_created_values,
     _host_scalar_values,
-    _positional_argument_names,
     _receiver_name,
 )
 from ._typing import (

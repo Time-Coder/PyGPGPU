@@ -30,6 +30,7 @@ from ..python_backend import PythonKernel, analyse
 from .. import structs
 from ..translator import (
     PTR,
+    _positional_argument_names,
     DeviceType,
     FunctionTranslator,
     _assigned_name_of,
@@ -120,13 +121,11 @@ from .host_regions import (
     _called_modules,
     _created_arguments,
     _declares_a_magic_loop,
-    _dependency_order,
     _host_created_values,
     _host_region_values,
     _host_regions,
     _host_scalar_values,
     _is_array_pointer_assignment,
-    _positional_argument_names,
     _reads_name,
     _receiver_name,
 )

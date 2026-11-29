@@ -33,7 +33,15 @@ __version__ = "0.2.5"
 # elements are vectors rather than records. PyGPGPU takes no part in that -- it only
 # registers the vector types it adds (8/16-wide, char/uchar/short families), so their
 # arrays get the same element access. See pygf/vector_array.py.
-import pygf  # noqa: F401  (applies the numpy.array patch on import)
+try:
+    import pygf  # noqa: F401  (applies the numpy.array patch on import)
+except ImportError as failure:
+    # pygf publishes no __version__, so an incompatible install surfaces as a missing
+    # attribute somewhere in the vector classes; name the requirement at the one import
+    # every failure goes through, instead of an AttributeError far from the cause.
+    raise ImportError(
+        "pygpgpu needs pygf>=0.6.0 (the vector base classes and the numpy surface "
+        f"its types share) -- importing it failed: {failure}") from failure
 
 # ---------- Top-level export: the process-wide settings object ----------
 # One instance, published as `pygpgpu.config`, and the only way a process-wide setting is
@@ -191,6 +199,16 @@ hip_libraries = _make_library_proxy(
     "The HIP runtime is loaded on first use, never at import time.")
 
 
+#: The lazy top-level exports: names a process only pays for when it touches them.
+#: `Tape` pulls the AD transform; the two exceptions live beside the machinery that
+#: raises them, and a user catching a kernel compile failure or a host-library failure
+#: imports both by the same `pygpgpu.X` spelling.
+_LAZY_EXPORTS = {
+    "Tape": ("pygpgpu.ad.tape", "Tape"),
+    "CompileError": ("pygpgpu.exceptions", "CompileError"),
+    "LibraryError": ("pygpgpu.libraries._base", "LibraryError"),
+}
+
 __all__ = [
     # kernel
     "kernel", "PyKernel", "DEFAULT_BACKEND_ORDER",
@@ -231,6 +249,9 @@ __all__ = [
     "hip_libraries",
     # the automatic-differentiation tape (resolved lazily; see __getattr__ below)
     "Tape",
+    # the two exceptions a caller catches (resolved lazily; see _LAZY_EXPORTS above)
+    "CompileError",
+    "LibraryError",
 ]
 
 
@@ -247,7 +268,8 @@ def __getattr__(name: str):
     resolved on first attribute access instead of at import time, keeping a plain
     `import pygpgpu` on the fast path the benchmarks measure.
     """
-    if name == "Tape":
-        from .ad.tape import Tape
-        return Tape
+    lazy = _LAZY_EXPORTS.get(name)
+    if lazy is not None:
+        from importlib import import_module
+        return getattr(import_module(lazy[0]), lazy[1])
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -166,18 +166,25 @@ Line numbers are current as of this date.
 
 ## Design decisions to revisit
 
-1. **`LaunchPlan` has no declared vocabulary.** `pygpgpu/kernel/decorator/launch_plan.py:16-21`:
+1. **`LaunchPlan` has no declared vocabulary.** ~~`pygpgpu/kernel/decorator/launch_plan.py:16-21`:
    `__getattr__` answers `None` for any unset name and the phases bind ~100 names — a
-   misspelled read silently yields `None`, and ty cannot flag it. Declare the names (one
-   class-level annotation block) and make `__getattr__` raise for anything outside. Cheapest
-   reliability win on the launch path.
-2. **Layering inversion: translator imports up into decorator.**
-   `pygpgpu/kernel/translator/nested_launch.py:94,246,270` import `_dependency_order`,
-   `_positional_argument_names`, `_declares_a_magic_loop` from `..decorator`. Move the
-   generic ordering helper down (beside the device-cache subject it orders) so the edge
-   points the documented way. Note the two same-named sibling modules
-   (`decorator/host_regions.py`, `translator/host_regions.py`) when navigating — the move
-   should also reduce the collision's blast radius.
+   misspelled read silently yields `None`, and ty cannot flag it.~~ **Fixed
+   (2026-11-29)**: the vocabulary is declared (223 names, collected mechanically from
+   the phase modules), and both access directions validate — an unset declared name
+   still reads `None` (the phase-before-me contract), a name outside the vocabulary
+   raises `AttributeError` on read *and* write, and dunder probes still raise so the
+   copy machinery works. Pinned by `tests/test_launch_plan.py`; the launch tests are
+   the oracle that catches a missing name.
+2. **Layering inversion: translator imports up into decorator.** **Mostly fixed
+   (2026-11-29)**: `_dependency_order` moved into `translator/device_call.py` (the
+   device-cache subject it orders) and `_positional_argument_names` into
+   `translator/dispatch_domain.py` (the function-structure subject, beside
+   `_parameter_names_of`); `nested_launch`, `pykernel_call`, `_phase2` and
+   `_compile_write` now import both downward. The remaining `..decorator` import in
+   `nested_launch.py` (`_declares_a_magic_loop`) is deliberate and documented at the
+   site: the magic-loop *form* is the interpreter backend's subject, the decorator
+   hosts the bridge to that scan, and the translator consults it rather than
+   re-deriving the answer.
 3. **Name-based builtin dispatch inside the AD walk violates the object-keyed rule.**
    `pygpgpu/ad/reverse.py:330-334` matches `spell == "atomic_add"` and
    `spell.startswith("get_")`; `pygpgpu/ad/body_scan.py:191-194` matches
@@ -189,16 +196,18 @@ Line numbers are current as of this date.
    `pygpgpu/kernel/decorator/__init__.py` `__call__` (:272-293), `submit` (:296-328),
    `async_call` (:331-351) plus `call_proxies.py:58-100` — the next receiver rule must be
    made in four places (one comment has already drifted). Extract one helper.
-5. **Two tables own the same 13-entry dtype fact.**
-   `pygpgpu/kernel/decorator/slots.py:39-55` `_SCALAR_SLOT_DTYPES` re-spells the numpy half
-   of `pygpgpu/kernel/translator/__init__.py:276-308` `RETURN_SLOT_TYPES`. AGENTS.md's own
-   "a duplicated table is one constant" rule is met everywhere else here but not here. Let
-   one module own `device name -> np dtype` and the other add the C spelling.
-6. **`dup_defs.py` cannot see class bodies** — and the tree already has the artifact it
-   hunts: `pygpgpu/kernel/translator/__init__.py:264` and `:268` both bind
-   `RETURN_CLAIM:str = "_ret_claim"`. Extend the walk one level into `ClassDef.body` with
-   the same same-value qualification, delete the dead copy, and collapse that file's doubled
-   blank lines.
+5. **Two tables own the same 13-entry dtype fact.** ~~`pygpgpu/kernel/decorator/slots.py:39-55`
+   `_SCALAR_SLOT_DTYPES` re-spells the numpy half of `RETURN_SLOT_TYPES`.~~ **Fixed
+   (2026-11-29)**: `slots.py` derives `_SCALAR_SLOT_DTYPES` from
+   `FunctionTranslator.RETURN_SLOT_TYPES` (the numpy half of the source table), so a
+   correction reaches both. One owner, one derivation.
+6. **`dup_defs.py` cannot see class bodies** ~~— and the tree already has the artifact it
+   hunts: `RETURN_CLAIM` bound twice~~. **Fixed (2026-11-29)**: the walk extends one
+   level into `ClassDef.body` with the same same-value qualification (class name in the
+   report), and the `RETURN_CLAIM` dead copy is deleted — the extended check found it
+   and nothing else, tree-wide. The doubled blank lines in
+   `translator/__init__.py` were left alone: they are cosmetic, no gate reads them,
+   and a whitespace-only churn of a 490-line file buys nothing.
 7. **The Python 3.7 floor is expensive and guarded by nothing.** Its cost: the
    `typing_extensions` dependency, the `tree-sitter-cuda37` fork (upstream needs >=3.10),
    the tree-sitter-metal ABI-13 wheel (built for the 0.20.x line, the last with cp37
@@ -279,18 +288,20 @@ Line numbers are current as of this date.
 
 ## Packaging, compliance, docs
 
-1. **Vendored pcpp ships without its license.** `pygpgpu/cparser/pcpp/LICENSE` (BSD) is not
-   in `package-data` (`pyproject.toml:145-149`) — the 0.2.4 wheel confirms only `.py` files
-   ship under `pcpp/`. Add it to package-data and add a NOTICE (or a README third-party
-   section) covering pcpp, the three tree-sitter grammars (including the house-built
-   `tree-sitter-metal`) and the verbatim SDK headers.
-2. **pygf has no runtime version guard.** No `__version__` to check and no upper bound;
-   an incompatible pygf surfaces as a bare ImportError/AttributeError at
-   `pygpgpu/__init__.py:36` with no hint of the required `pygf>=0.6.0`. Wrap the import and
-   name the requirement on failure.
-3. **Exception surface is fragmented.** `pygpgpu.exceptions.CompileError` is not exported
-   top-level; `LibraryError` is reachable only via `pygpgpu.libraries`. Pick one home users
-   can catch, and export the others from it.
+1. **Vendored pcpp ships without its license.** ~~`pygpgpu/cparser/pcpp/LICENSE` (BSD) is not
+   in `package-data`~~. **Fixed (2026-11-29)**: the LICENSE ships via package-data, and a
+   root `NOTICE` names the three third-party components (pcpp, the vendor SDK headers, the
+   tree-sitter grammars); MANIFEST.in carries the NOTICE into the sdist. A README
+   third-party section is still open (below).
+2. **pygf has no runtime version guard.** ~~No `__version__` to check~~. **Fixed
+   (2026-11-29)**: the `import pygf` in `pygpgpu/__init__.py` is wrapped and names
+   `pygf>=0.6.0` on failure (pygf publishes no `__version__`, so the import is the one
+   place every incompatibility surfaces).
+3. **Exception surface is fragmented.** ~~`CompileError` is not exported top-level;
+   `LibraryError` reachable only via `pygpgpu.libraries`~~. **Fixed (2026-11-29)**: both
+   join `Tape` as lazy top-level exports (`_LAZY_EXPORTS` + `__getattr__`), listed in
+   `__all__`, so a caller catches a kernel compile failure or a host-library failure
+   through the same `pygpgpu.X` spelling.
 4. **Wrapper vocabulary is not backend-portable.** CUDA `to_device(pointer, array)` vs HIP
    `to_device(array)`; the top-level proxy exposes 11 names while `pygpgpu.cuda.libraries`
    exposes 14 (`allocate` works through one path, not the other). Derive the proxy exports
@@ -353,6 +364,17 @@ Line numbers are current as of this date.
   `self.*` attribute names with no declared contract between them).
 - Evaluate isolating pygf's process-wide numpy.array patch.
 - Wire `examples/` into pytest behind `gpu_backend`.
+
+## Observed, not yet chased
+
+- One flake seen twice, both in cold-cache long runs of the temp clone and never in the
+  main repo's three full-suite runs: `test_a_kernel_sampling_an_image_compiles_on_every_
+  device_backend[cuda]` failed once mid-run and passes every time in isolation (0.19s).
+  Both occurrences sat in windows where several kernels were compiling through the same
+  cold cache directories. Watch it; if a third cold-cache run reproduces it, the compile
+  cache's cross-process path is the place to look — and note
+  `HipCompiler.code_object` spawns clang with no subprocess timeout, so a genuinely hung
+  compiler would hang the suite rather than fail it (a bounded wait is the candidate fix).
 
 ## Deliberately left alone — do not "fix" while working here
 

@@ -7,6 +7,7 @@ from typing import (
 import numpy as np
 from ..translator import (
     DeviceType,
+    FunctionTranslator,
 )
 
 
@@ -36,22 +37,12 @@ def _outer_scope_value(raw:object, t:DeviceType)->object:
     return float(raw)
 
 
+# One table, derived: the numpy half of the translator's RETURN_SLOT_TYPES IS this
+# mapping -- a second spelling of thirteen entries is how the two drift apart. The
+# complex-value comment lives on the source table (see the translator).
 _SCALAR_SLOT_DTYPES:Dict[str, object] = {
-    "bool": np.uint8,
-    "char": np.int8,
-    "uchar": np.uint8,
-    "short": np.int16,
-    "ushort": np.uint16,
-    "int": np.int32,
-    "uint": np.uint32,
-    "long": np.int64,
-    "ulong": np.uint64,
-    "float": np.float32,
-    "double": np.float64,
-    # A complex value travels as a one-element complex buffer, which is the same bytes as
-    # the fixed structure the device declares -- so a slot and its read-back agree.
-    "c64": np.complex64,
-    "c128": np.complex128,
+    name: np_dtype for name, (_spelling, np_dtype)
+    in FunctionTranslator.RETURN_SLOT_TYPES.items()
 }
 
 

@@ -188,6 +188,7 @@ from .dispatch_domain import (
     _magic_loop_index,
     _outside_loops,
     _parameter_names_of,
+    _positional_argument_names,
 )
 from .walk import (
     _BUILTIN_NAMES,
@@ -237,7 +238,7 @@ from .foreign_cls import class_constant_values, receiver_passed_as_value
 from .builtin_emit import _BuiltinEmitMixin
 from .random_emit import _RandomEmitMixin
 from .numpy_emit import _NumpyEmitMixin
-from .device_call import _DeviceCallMixin
+from .device_call import _DeviceCallMixin, _dependency_order
 from .device_call_site import _DeviceCallSiteMixin
 from .native_recursion import _NativeRecursionMixin
 from .render import _RenderMixin

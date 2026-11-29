@@ -14,6 +14,7 @@ import numpy as np
 from ..python_backend import analyse
 from ..translator import (
     _assigned_name_of,
+    _positional_argument_names,
     infer_ctype,
 )
 
@@ -67,7 +68,6 @@ def _host_scalar_values(func:object, names:List[str], args:Optional[Tuple[object
         return values
     globalns:Dict[str, object] = dict(func.__globals__)
     localns:Dict[str, object] = {}
-    from ..decorator import _positional_argument_names
     for arg_name, value in zip(_positional_argument_names(func), args or ()):
         localns[arg_name] = value
     from ..decorator import _receiver_name
@@ -352,17 +352,6 @@ def _declares_a_magic_loop(func:Callable)->bool:
     return analyse(func, _receiver_name(func)).magic_form is not None
 
 
-def _positional_argument_names(func:object)->List[str]:
-    """The python parameter names of a kernel, skipping the `self` parameter if present."""
-    code:object = getattr(func, "__code__", None)
-    if code is None:
-        return []
-    names:List[str] = list(code.co_varnames[:code.co_argcount])
-    if names and names[0] in ("self", "cls"):
-        return names[1:]
-    return names
-
-
 def _created_arguments(created:Dict[str, object])->List[object]:
     """The launch arguments for the objects a kernel body created, in declaration order."""
     return [_kernel_scalar_argument(value, infer_ctype(value)) for value in created.values()]
@@ -374,7 +363,7 @@ def _called_modules(path:str, foreign_entries:Dict[str, List[Dict[str, object]]]
     A module's own file holds its definitions; a definition that names another module's
     device function needs that file, and C requires the callee before its caller. The
     reference is matched textually against the callee's generated name, the way
-    `_dependency_order` orders the definitions themselves.
+    the translator's `_dependency_order` orders the definitions themselves.
     """
     own_code:str = "\n\n".join(entry["code"] for entry in foreign_entries.get(path, ())
                                if entry["code"])
@@ -388,40 +377,3 @@ def _called_modules(path:str, foreign_entries:Dict[str, List[Dict[str, object]]]
                 called.add(other)
                 break
     return called
-
-
-def _dependency_order(device_cache:Dict[object, object])->List[Dict[str, object]]:
-    """Order cached device functions so each callee precedes its callers.
-
-    The cache is populated depth-first, so a nested helper (e.g. `clamp01` called by
-    `weight`) is completed after the helper that calls it. Emitting in insertion order
-    would then reference a function C has not seen yet. Names are matched textually
-    against each entry's generated code.
-    """
-    entries:List[Dict[str, object]] = [e for e in device_cache.values()
-                                       if isinstance(e, dict)
-                                       and e.get("status") == "done"]
-    if len(entries) <= 1:
-        return entries
-
-    # name -> entry, for the callee lookup
-    by_name:Dict[str, Dict[str, object]] = {e["c_name"]: e for e in entries}
-    ordered:List[Dict[str, object]] = []
-    visiting:set = set()
-    done:set = set()
-
-    def visit(entry:Dict[str, object]) -> None:
-        name:str = entry["c_name"]
-        if name in done or name in visiting:
-            # `visiting` breaks cycles: mutual recursion is rejected elsewhere anyway.
-            return
-        visiting.add(name)
-        for other_name in by_name:
-            if other_name != name and other_name in entry["code"]:
-                visit(by_name[other_name])
-        visiting.discard(name)
-        done.add(name)
-        ordered.append(entry)
-    for entry in entries:
-        visit(entry)
-    return ordered

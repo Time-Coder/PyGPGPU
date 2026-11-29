@@ -25,9 +25,9 @@ from .call_proxies import (
     _TailReturnRewriter,
 )
 from .host_regions import (
-    _positional_argument_names,
     _receiver_name,
 )
+from ..translator import _positional_argument_names
 from ._typing import (
     OuterState,
 )

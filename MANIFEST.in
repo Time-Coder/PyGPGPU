@@ -6,6 +6,7 @@
 include README.md
 include README.zh-CN.md
 include LICENSE
+include NOTICE
 
 # doc/ is deliberately not included: it holds vendor reference PDFs for the CUDA
 # driver API and NVRTC guides, not project documentation.
