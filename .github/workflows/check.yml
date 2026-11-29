@@ -1,0 +1,43 @@
+# Tier-0 CI: zero hardware, the widest guard this repo has.
+#
+# A GPU-less runner still executes the interpreter backend plus every host-side
+# structural suite -- the Metal codegen and launch-path pins, the driver and library
+# signature tables, the genvec golden values, the probe order, the config and cache
+# contracts -- which is the majority of the suite and every codegen table that
+# previously had no machine watching it but the author's. Device runs stay on the
+# hardware runners (Tier 1); those set PYGPGPU_REQUIRE_DEVICE=1, which turns the
+# device-presence floor (tests/test_device_presence.py) into a hard failure when a
+# runner's GPU disappears, instead of a green, all-skipped report.
+#
+# The dev extra bundles PySide6 and scikit-image for the example scripts; the one
+# test that touches PySide6 uses `pytest.importorskip`, so Tier-0 installs only what
+# the suite itself needs and that GUI test skips.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the package and the dev tools
+        run: |
+          python -m pip install -e .
+          python -m pip install "pytest>=8" "ruff>=0.9" "ty>=0.0.60"
+      - name: Whole-repo check (ruff, ty, the three budgets)
+        run: python check.py
+      - name: Test suite (python backend + host-side structural suites)
+        run: python -m pytest tests -q

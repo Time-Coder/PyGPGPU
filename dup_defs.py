@@ -14,7 +14,10 @@ twice" is not by itself a defect -- a module may legitimately rebind a name -- s
 the one case that cannot be intended, the same name bound twice, unconditionally, to the
 *same* value. A name re-bound to a different value is left alone (a generator script does
 that), and a binding inside `if`/`try` is skipped entirely, because that is how a
-`TYPE_CHECKING` pair spells one name twice on purpose.
+`TYPE_CHECKING` pair spells one name twice on purpose. A **class body** is the same kind of
+surface and gets the same narrow rule: its `Assign`/`AnnAssign` statements bind attributes,
+the last assignment wins, and nothing objects -- which is how a pasted block left a class
+attribute bound twice (`RETURN_CLAIM` in the translator, found when this half was added).
 
 A **dict literal** may bind one key once, and a repeated key is never intended: python keeps
 the last value, so the earlier entry vanishes without a word. That is how the OpenCL error
@@ -68,15 +71,15 @@ def source_files(root: str) -> Iterator[Tuple[str, str]]:
             yield relative, full
 
 
-def module_bindings(tree: ast.Module) -> List[Binding]:
-    """Every binding in the module's own body.
+def _body_bindings(statements: List[ast.stmt]) -> List[Binding]:
+    """Every `Assign`/`AnnAssign` name binding in one statement list's own body.
 
-    A statement under `if`, `try`, `class` or `def` is not a module-level binding: the first
-    two exist precisely to choose one of two bindings at import time, and the last two open a
-    scope of their own. Only `Assign` and `AnnAssign` bind a name at this level.
+    A statement under `if`, `try`, `class` or `def` is not a binding of the enclosing
+    body: the first two exist precisely to choose one of two bindings at import time,
+    and the last two open a scope of their own.
     """
     found: List[Binding] = []
-    for statement in tree.body:
+    for statement in statements:
         if isinstance(statement, ast.Assign):
             targets: List[ast.expr] = list(statement.targets)
             annotation: ast.expr | None = None
@@ -93,6 +96,31 @@ def module_bindings(tree: ast.Module) -> List[Binding]:
             if isinstance(target, ast.Name):
                 found.append((target.id, statement.lineno, value, annotation_dump))
     return found
+
+
+def module_bindings(tree: ast.Module) -> List[Binding]:
+    """Every binding in the module's own body."""
+    return _body_bindings(tree.body)
+
+
+def class_bindings(tree: ast.Module) -> List[Tuple[str, List[Binding]]]:
+    """Every class body's own attribute bindings, one group per class.
+
+    The same narrow rule the module level applies: only the same name bound twice,
+    unconditionally, to the same value is a duplicate -- a class may legitimately
+    rebind an attribute (a two-phase initialization does), and a statement under an
+    `if` inside the class body is a conditional binding written on purpose. Only the
+    statements directly in the class body are scanned; a class nested in a function or
+    in another class is its own group, found by the same walk.
+    """
+    groups: List[Tuple[str, List[Binding]]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        bindings: List[Binding] = _body_bindings(node.body)
+        if bindings:
+            groups.append((node.name, bindings))
+    return groups
 
 
 def duplicate_bindings(bindings: List[Binding]) -> List[Tuple[str, List[Binding]]]:
@@ -170,6 +198,11 @@ def main() -> int:
             annotations: set = {place[3] for place in places}
             note: str = " (annotations differ)" if len(annotations) > 1 else ""
             violations.append(f"{relative}: '{name}' bound at lines {lines}{note}")
+        for class_name, bindings in class_bindings(tree):
+            for name, places in duplicate_bindings(bindings):
+                lines: str = ", ".join(str(place[1]) for place in places)
+                violations.append(
+                    f"{relative}: '{name}' bound at lines {lines} in class '{class_name}'")
         for text, first_line, repeat in repeated_keys(tree):
             keys.append(f"{relative}: '{text}' bound at lines {first_line}, {repeat}")
 
@@ -178,7 +211,7 @@ def main() -> int:
         print("OK")
         return 0
     if violations:
-        print("\nbound twice to the same value, in one module's own body:")
+        print("\nbound twice to the same value, in one body's own statements:")
         for entry in violations:
             print("  " + entry)
     if keys:

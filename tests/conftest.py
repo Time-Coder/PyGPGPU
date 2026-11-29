@@ -6,7 +6,6 @@ suite still exercises the launch semantics on a machine without a GPU.
 """
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
 
@@ -49,5 +48,21 @@ def runner(backend):
     return launch
 
 
-def assert_close(actual, expected):
-    np.testing.assert_allclose(np.asarray(actual), np.asarray(expected))
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """Name the device backends this run actually exercised.
+
+    A green summary on a machine that probed no device backend is exactly the
+    silent-skip shape the suite must not pass off as coverage: every
+    device-parameterized test skipped, and nothing in the report says so. The line is
+    unconditionally printed, so a glance at any run says what ran; turning it into a
+    failure is opt-in (`PYGPGPU_REQUIRE_DEVICE=1`, the hardware runners' tripwire --
+    see tests/test_device_presence.py).
+    """
+    if AVAILABLE_BACKENDS:
+        terminalreporter.write_line(
+            "device backends exercised: " + ", ".join(AVAILABLE_BACKENDS))
+    else:
+        terminalreporter.write_line(
+            "device backends exercised: none -- every device-parameterized test in "
+            "this run skipped (the interpreter backend still ran; the hardware "
+            "runners set PYGPGPU_REQUIRE_DEVICE=1 to fail on this)")

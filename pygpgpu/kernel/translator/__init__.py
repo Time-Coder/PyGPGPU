@@ -265,10 +265,6 @@ class FunctionTranslator(_InitMixin, _EmitMixin, _NamingMixin, _PhasesMixin, _Ma
 
 
 
-        RETURN_CLAIM:str = "_ret_claim"
-
-
-
         RETURN_SITE:str = "_ret_site"
 
 

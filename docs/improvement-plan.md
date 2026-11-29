@@ -331,9 +331,17 @@ Line numbers are current as of this date.
   cleared.
 
 ### Next release
-- CI Tier 0, then Tier 1 as hardware allows.
+- CI Tier 0, then Tier 1 as hardware allows. **(Tier 0 landed 2026-11-29:
+  `.github/workflows/check.yml`, ubuntu + windows on 3.12. The device-presence floor
+  landed with it -- `conftest.pytest_terminal_summary` always names the probed backends,
+  and `tests/test_device_presence.py` fails opt-in via `PYGPGPU_REQUIRE_DEVICE=1`, so a
+  hardware runner whose GPU disappears fails loudly instead of reporting green with
+  every device test skipped. Tier 1 runners are still to be attached.)**
 - `LaunchPlan` declared vocabulary; `dup_defs.py` class-body extension; receiver-preamble
-  extraction; `_dependency_order` moved down; slot-dtype table unified.
+  extraction; `_dependency_order` moved down; slot-dtype table unified. **(The
+  `dup_defs.py` class-body half landed 2026-11-29 and immediately earned its keep: the
+  translator's `RETURN_CLAIM` was the one duplicate it found, now deleted. The dead
+  `assert_close` in `tests/conftest.py` went out in the same pass.)**
 - Driver `Func` machinery extracted once (keep the two real hook points: lib-path discovery,
   preheat) — makes "error names the failing call" a one-line fix instead of five.
 - Packaging/compliance: pcpp LICENSE + NOTICE; pygf guard; exception surface consolidated.
