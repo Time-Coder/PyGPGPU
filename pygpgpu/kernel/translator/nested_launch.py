@@ -41,14 +41,15 @@ def _is_work_size(entry:ast.expr)->bool:
 
 
 class _NestedLaunchMixin:
+    # The callee -> extents cache `_nested_extents` fills on first use, declared here
+    # because only this mixin reads it: the rest of the translator never needs to know
+    # that a nested launch forwards extents. A mutable default is safe because it is
+    # replaced per instance, never mutated in place at the class.
+    _nested_extent_cache:Optional[Dict[Callable, List[str]]] = None
 
     def _nested_extents(self)->Dict[Callable, List[str]]:
-        """callee -> the call-site expressions for the extent parameters it derives.
-
-        Created on first use rather than in `__init__`, because only this mixin reads it: the
-        rest of the translator never needs to know that a nested launch forwards extents.
-        """
-        extents:Optional[Dict[Callable, List[str]]] = getattr(self, "_nested_extent_cache", None)
+        """callee -> the call-site expressions for the extent parameters it derives."""
+        extents:Optional[Dict[Callable, List[str]]] = self._nested_extent_cache
         if extents is None:
             extents = {}
             self._nested_extent_cache = extents

@@ -5,6 +5,13 @@ from typing import (List, Optional)
 
 
 class _RaiseMixin:
+    # The base a device helper adds its local site ids to, set by the caller in
+    # device_call.py before `callee.translate()` runs -- the number is baked into the
+    # emitted code, which is why it is part of the callee's cache key. A kernel itself
+    # never reads it (its sites are absolute from 1); the default 0 answers for the
+    # helper reached outside a call site, which cannot happen, and 0 keeps the read
+    # total instead of an AttributeError there.
+    raise_site_base:int = 0
     """`raise` and `assert`: the failure as data the host turns back into an exception.
 
     A device launch reports one status word, so a python exception cannot unwind out of a
@@ -102,15 +109,14 @@ class _RaiseMixin:
         caller's running total is exactly where the site lands. The caller therefore passes
         that total in as `EXCEPTION_BASE` and the helper adds its local id to it.
         """
-        if getattr(self, "is_kernel", False):
+        if self.is_kernel:
             return str(site_id + 1)
-        base:int = int(getattr(self, "raise_site_base", 0) or 0)
-        return str(base + site_id + 1)
+        return str(self.raise_site_base + site_id + 1)
 
 
     def _raise_exit_statement(self)->str:
         """The statement that ends a work item at a raise, valid in a void or typed function."""
-        return_type:Optional[object] = getattr(self, "return_type", None)
+        return_type:Optional[object] = self.return_type
         if not return_type or return_type == "void":
             return "return;"
         if not isinstance(return_type, str):
@@ -148,7 +154,7 @@ class _RaiseMixin:
             lines[index] = indent + statement
         self._raise_exit_lines = []
         """The statement that ends a work item at a raise, valid in a void or typed function."""
-        return_type:Optional[str] = getattr(self, "return_type", None)
+        return_type:Optional[str] = self.return_type
         if not return_type or return_type == "void":
             return "return;"
         return f"return ({self._device_type(return_type)})0;"

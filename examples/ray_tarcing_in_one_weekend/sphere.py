@@ -3,10 +3,10 @@ from pygf import point3f, vector3f, dot
 from ray import Ray
 import math
 from interval import Interval
-try:
-    from typing import override
-except ImportError:  # python < 3.12
-    from typing_extensions import override
+# typing_extensions ships `override` for every interpreter this package supports;
+# importing it unconditionally keeps one spelling (a version-conditional try/except
+# is a pattern the static checkers cannot follow).
+from typing_extensions import override
 
 
 class Sphere(Hittable):

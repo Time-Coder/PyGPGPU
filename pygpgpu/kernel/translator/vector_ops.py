@@ -25,6 +25,10 @@ from .predicates import (
 
 
 class _VectorOpsMixin:
+    # The counter behind a swizzle store's temporary (`_swizzle_store_1`, `_swizzle_store_2`,
+    # ...): one unique name per store in the body. Declared here because only this mixin
+    # reads it -- the store path is the one place a swizzle needs its own temporary.
+    _swizzle_store_temps:int = 0
 
     def _is_scalar(self, t:object)->bool:
         return isinstance(t, str) and not is_vec(t)
@@ -263,7 +267,7 @@ class _VectorOpsMixin:
         # and a swizzle whose value reads the vector it writes (`p.xy = p.yx`) corrupts
         # every store after the first without it -- the later statements would read the
         # components the earlier ones just overwrote, turning a swap into a duplication.
-        index:int = getattr(self, "_swizzle_store_temps", 0) + 1
+        index:int = self._swizzle_store_temps + 1
         self._swizzle_store_temps = index
         temporary:str = f"_swizzle_store_{index}"
         # The store pairs the swizzle's OWN letters positionally: `p.xz = w` means

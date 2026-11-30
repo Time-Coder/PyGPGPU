@@ -11,7 +11,6 @@ from .predicates import (
 )
 from .dispatch_domain import (
     _magic_loop_index,
-    _parameter_names_of,
 )
 from .walk import (
     _HOST_CREATION_FUNCTIONS,
@@ -24,13 +23,11 @@ from .walk import (
 
 class _HostRegionsMixin:
 
-    def _loop_parameter_names(self)->Set[str]:
-        """The kernel's own parameter names, as the loop scans need them (see walk)."""
-        cached:Optional[Set[str]] = getattr(self, "_loop_params_cache", None)
-        if cached is None:
-            cached = _parameter_names_of(self.func)
-            self._loop_params_cache = cached
-        return cached
+    # `_loop_parameter_names` and its `_loop_params_cache` live on `_MagicLoopMixin`
+    # (MRO resolves the `self.` call there, because `_MagicLoopMixin` precedes this
+    # class in `FunctionTranslator`'s bases); the unreachable copy that used to sit
+    # below was deleted, so a fix to the cache is a one-file edit and the two regions'
+    # scans keep splitting the body the same way the loop detection does.
 
     def _bind_host_values(self, body:List[ast.stmt])->None:
         """Record every host-created object above the magic loop before the body is visited.

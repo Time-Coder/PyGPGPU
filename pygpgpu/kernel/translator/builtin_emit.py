@@ -149,7 +149,7 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
                 # `render.parameter_declarations` appends the parameter it names
                 # from the flag.
                 from ..metal_codegen import barrier
-                self.has_barrier = True
+                self.has_barrier = True  # declared on _RenderMixin, where the render reads it
                 return barrier(), "void"
             return emit_barrier(self.backend), "void"
 

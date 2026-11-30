@@ -289,8 +289,9 @@ class _StatementsMixin(_RaiseMixin):
         target:str = node.target.id
         # A target nothing ever reads gains neither the assignment nor the hoisted
         # declaration: both would be dead stores the device compiler warns about
-        # (see _function_read_names). A missing scan means "assume it is read".
-        reads:Optional[Set[str]] = getattr(self, "_function_reads", None)
+        # (see _function_read_names). A missing scan (None, the class default set on
+        # _PhasesMixin) means "assume it is read" -- only translate() clears it.
+        reads:Optional[Set[str]] = self._function_reads
         target_is_read:bool = (reads is None or target in reads)
         if self._lookup(target) is None and target_is_read:
             # Python scopes the loop target to the whole function, and a C `for (int k ...)`

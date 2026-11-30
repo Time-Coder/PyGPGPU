@@ -35,6 +35,8 @@ def bind_receiver_parameters(
             # class_constants table answers the reads. The NAME stays self_param:
             # the attribute visits match the receiver spelling (`cls.offset`)
             # through it, then answer from the constants instead of a scope entry.
+            # attributes.py reads this name (its class default "" falls back to
+            # self_param there, which is what a same-class method's reads match).
             self._class_constant_receiver = args[0].arg
         elif self.receiver_as_argument:
             # The receiver travels as this function's own first argument: take its

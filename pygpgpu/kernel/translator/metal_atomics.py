@@ -18,6 +18,10 @@ from .notation import Translated
 class _MetalAtomicBlockMixin(_BuiltinPythonMixin):
     """The Metal statement-block atomic emission, split from builtin_emit."""
 
+    # Set when a 64-bit element rides a Metal atomic block: the lock word it needs is a
+    # kernel parameter (see render.py's `_atomic_lock`). The class default lives on
+    # `_RenderMixin`, which is where the render reads it from.
+
     def _emit_metal_atomic_block(self, name:str, node:ast.Call, arr_code:str,
                                  elem:str, idx_code:str, val_code:str,
                                  compare_code:str)->Translated:

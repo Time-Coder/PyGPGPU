@@ -239,7 +239,7 @@ class _NamingMixin:
         -- the receiver first, `_self_*` carriers and object-array members last -- so those
         are skipped while counting.
         """
-        receiver:str = getattr(self, "self_param", "") or ""
+        receiver:str = self.self_param or ""
         positional:List[str] = [name for name, _ in self.params
                                 if name != receiver
                                 and not name.startswith("_self_")

@@ -35,13 +35,19 @@ from .walk import (
 
 
 class _AttributesMixin:
+    # The receiver name a cross-class classmethod's reads match through. Declared here
+    # (the only reader) because the write sits in a plain function's body
+    # (bind_receiver_parameters, init_receiver.py), which no class-level scan sees: the
+    # default is the receiver's own name, which is what a same-class method's reads
+    # match through, and the binding overwrites it only for the cross-class shape.
+    _class_constant_receiver:str = ""
 
     def _visit_attribute(self, node:ast.Attribute)->Translated:
         # self.xxx -> the receiver struct's member, or an extra parameter _self_xxx for an
         # ndarray attribute (the read/write analysis and the shape plumbing need it apart).
         if (self.self_param and isinstance(node.value, ast.Name) and node.value.id == self.self_param):
-            if self.class_constants and node.value.id == getattr(
-                    self, "_class_constant_receiver", self.self_param):
+            receiver_of_constants:str = (self._class_constant_receiver or self.self_param)
+            if self.class_constants and node.value.id == receiver_of_constants:
                 # A cross-class classmethod's cls: the attribute reads are the class
                 # attributes' own values, carried as compile-time constants (see
                 # class_constant_values). A WRITE has no caller to land on -- the

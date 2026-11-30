@@ -32,6 +32,12 @@ from .walk import (
 
 
 class _MagicLoopMixin(_NdIndexMixin):
+    # The parameter-name cache `_loop_parameter_names` fills on first use. It is declared
+    # here because this class owns that method (MRO: `_HostRegionsMixin` calls it through
+    # `self`); `host_regions.py` reads the same cache so its scans split the body the
+    # same way the loop detection does. A mutable default is safe because it is replaced
+    # per instance, never mutated in place at the class.
+    _loop_params_cache:Optional[Set[str]] = None
 
     def _loop_parameter_names(self)->Set[str]:
         """The python parameter names a counted dispatch may be sized from.
@@ -41,7 +47,7 @@ class _MagicLoopMixin(_NdIndexMixin):
         phase splitter. They all have to answer "which loop is the dispatch" the same way,
         or a statement lands in a host region on one path and in device code on another.
         """
-        cached:Optional[Set[str]] = getattr(self, "_loop_params_cache", None)
+        cached:Optional[Set[str]] = self._loop_params_cache
         if cached is None:
             cached = _parameter_names_of(self.func)
             self._loop_params_cache = cached
@@ -356,23 +362,10 @@ class _MagicLoopMixin(_NdIndexMixin):
         self.work_size_dims = [(size_name, 0)]
 
 
-    def _loop_domain_name(self, attr_node:ast.expr)->Optional[str]:
-        """The name `X` in `X.shape[0]`, exactly as the body wrote it.
-
-        No alias or slice resolution happens here: the caller needs to know *which local*
-        the bound was read from, because a slice's extent is its own length while its
-        launch size is the array's.
-        """
-        if not (isinstance(attr_node, ast.Attribute) and attr_node.attr == "shape"):
-            return None
-        base:ast.expr = attr_node.value
-        if isinstance(base, ast.Name):
-            return base.id
-        if (self.self_param and isinstance(base, ast.Attribute)
-                and isinstance(base.value, ast.Name) and base.value.id == self.self_param):
-            return f"_self_{base.attr}"
-        return None
-
+    # `_loop_domain_name` lives on `_NamingMixin` (MRO resolves the `self.` call there,
+    # because `_NamingMixin` precedes this class in `FunctionTranslator`'s bases); the
+    # byte-identical copy that used to sit below was deleted, so a fix to how the bound
+    # spells its array is a one-file edit.
 
     def _shape0_range_param_of_local(self, iter_node:ast.expr)->Optional[str]:
         """The parameter a local-alias bound (`range(rows)`) sizes the dispatch from.

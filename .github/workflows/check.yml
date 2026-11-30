@@ -41,3 +41,36 @@ jobs:
         run: python check.py
       - name: Test suite (python backend + host-side structural suites)
         run: python -m pytest tests -q
+
+  py37-floor:
+    # The 3.7 floor is declared (requires-python) and was tested by the author, but the
+    # dev machines have moved on -- this job is what keeps the declaration honest between
+    # manual re-tests. Two guards, neither needing a GPU or a heavy install:
+    # - ty resolves the tree as 3.7: any syntax the floor cannot parse (match, | unions,
+    #   PEP 695) is an error at the statement, and the diagnostic set must match 3.12's
+    #   known four (the factory-pattern `unsupported-base` warnings).
+    # - a real 3.7 interpreter imports the package and compiles every first-party module
+    #   with compileall -- the grammar's own verdict, which no static checker substitutes.
+    name: python 3.7 floor (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the dev tools
+        run: python -m pip install "ruff>=0.9" "ty>=0.0.60"
+      - name: Static 3.7 syntax/type probe (must equal the 3.12 baseline)
+        run: |
+          python -m ty check --python-version 3.7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.7"
+      - name: Real 3.7 interpreter installs and imports the package
+        run: |
+          python -m pip install "pip<24" "setuptools<70" wheel
+          python -m pip install typing_extensions numpy
+          python -m pip install --no-deps --no-build-isolation -e .
+          python -c "import pygpgpu; from pygpgpu.kernel import kernel; print('3.7 import ok')"
+          python -m compileall -q pygpgpu
+

@@ -13,6 +13,15 @@ class _OuterStoreMixin:
     `nonlocal`/`global`-declared name means on the device, what is refused, and the
     rebind test a structure-pointer binding consults."""
 
+    # The name -> "assigned again" cache `_name_is_reassigned` fills on first use,
+    # declared here because only this mixin reads it. The tree it walks is the
+    # translator's own deep copy, walked once per query -- a name is asked once per
+    # binding site, and the answer decides whether the first binding of a structure
+    # pointer is an alias (the caller's object, read and written through) or a snapshot
+    # (python's own rebind rule). A mutable default is safe because it is replaced per
+    # instance, never mutated in place at the class.
+    _reassigned_names:Optional[Dict[str, bool]] = None
+
     def _named_outer_target(self, target:ast.Name, node:ast.AST)->Optional[Dict[str, object]]:
         """Resolve a plain-name assignment to an outer variable, refusing what cannot work.
 
@@ -62,7 +71,7 @@ class _OuterStoreMixin:
         object, read and written through) or a snapshot (python's own rebind rule: the
         later assignment rebinds the local and never reaches the caller).
         """
-        cached:object = getattr(self, "_reassigned_names", None)
+        cached:Dict[str, bool] = self._reassigned_names
         if cached is None:
             cached = {}
             self._reassigned_names = cached

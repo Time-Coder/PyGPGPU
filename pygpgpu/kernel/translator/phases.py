@@ -23,6 +23,16 @@ from .statements import _function_read_names
 
 
 class _PhasesMixin:
+    # Phase state, declared so a reader answers without `getattr` and the shared-state
+    # contract names its owners (the shape `_RenderMixin.has_barrier` uses):
+    # - `_function_reads` is the one scan `translate()` runs up front; `statements.py`
+    #   reads it to skip an unread loop target's dead store.
+    # - `phase_gaps` is the statements between two magic loops (the host regions a
+    #   multi-pass launch runs between launches); the launch plan copies it into
+    #   `launch_meta` (`_compile_kernels.py`), reading it with `getattr(..., [])` for a
+    #   translator whose body has one loop and never reached the split.
+    _function_reads:Optional[Set[str]] = None
+    phase_gaps:List[List[ast.stmt]] = []
 
     def translate(self)->None:
         body:List[ast.stmt] = self.tree.body
@@ -336,7 +346,7 @@ class _PhasesMixin:
         names:List[str] = list(self._carried_scalars(body))
         # Names the whole body carried that this phase initializes or writes: the read that
         # made them shared lives in a later pass, which this phase's slice no longer shows.
-        hint:Set[str] = set(getattr(self, "phase_carried_hint", []) or [])
+        hint:Set[str] = set(self.phase_carried_hint)
         params:Set[str] = self._loop_parameter_names()
         magic_index:int = _magic_loop_index(body, params)
         written:Set[str] = set()

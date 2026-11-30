@@ -93,13 +93,19 @@ def sum_local_tree(x: np.ndarray, out: np.ndarray, n: np.int32):
     buf[blockIdx][l] = s
     barrier()  # the whole group must finish writing before anyone reads
 
-    # 2) Halve the active range each step: 256 -> 128 -> ... -> 1.
-    offset = group_size // 2
-    while offset > 0:
-        if l < offset:
+    # 2) Fold pairs at ever-doubling distances: 1, 2, 4, ... until they cover the
+    # group. This shape is correct for ANY group size; the halving fold it replaces
+    # (offset = size/2, size/4, ...) was only correct for a power-of-two size, and
+    # the automatic local size is not one (160 = 5*32 for n = 100000, chosen to
+    # divide the extent and align to the warp) -- the fold then never touches the
+    # slots between the last power of two and the size, and every group's total
+    # came back short by a factor with no error reported.
+    offset = 1
+    while offset < group_size:
+        if l % (2 * offset) == 0 and l + offset < group_size:
             buf[blockIdx][l] = buf[blockIdx][l] + buf[blockIdx][l + offset]
         barrier()
-        offset = offset // 2
+        offset = offset * 2
 
     # 3) Work item 0 of each group adds the group total to the global output.
     if l == 0:

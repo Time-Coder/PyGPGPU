@@ -208,15 +208,19 @@ Line numbers are current as of this date.
    and nothing else, tree-wide. The doubled blank lines in
    `translator/__init__.py` were left alone: they are cosmetic, no gate reads them,
    and a whitespace-only churn of a 490-line file buys nothing.
-7. **The Python 3.7 floor is expensive and guarded by nothing.** Its cost: the
-   `typing_extensions` dependency, the `tree-sitter-cuda37` fork (upstream needs >=3.10),
-   the tree-sitter-metal ABI-13 wheel (built for the 0.20.x line, the last with cp37
-   wheels), and the no-`importlib.metadata` version lookup. Its guard: none — ruff targets
-   `py312` and ty checks `3.12` while tests run on 3.14, so a `match` statement or a
-   3.8+-only stdlib use ships. Also `setuptools>=68` resolves on 3.7 only through the
-   68.0/68.1 line (68.2+ requires >=3.8) — the sdist builds there by luck of the resolve,
-   not by policy. Recommendation: raise the floor to >=3.9 or >=3.10 and delete the three
-   compensations; if 3.7 must stay, add a py37-targeted lint job so the claim is enforced.
+7. ~~**The Python 3.7 floor is expensive and guarded by nothing.**~~ **Resolved
+   (2026-11-30): the floor stays, and it is guarded.** The author confirmed 3.7 was
+   tested and must stay compatible (the three compensations -- `typing_extensions`,
+   the `tree-sitter-cuda37` fork, the ABI-13 wheel -- are the price of that decision,
+   not accidents). The guard is the `py37-floor` CI job: `ty check --python-version 3.7`
+   (any syntax the floor cannot parse is an error at the statement, and the diagnostic
+   set must stay the 3.12 baseline's four) plus a real 3.7 interpreter installing the
+   package (`pip<24`, `setuptools<70`) and running `compileall` + the import smoke.
+   AGENTS.md records the two shapes to keep: import the version-conditional names from
+   `typing_extensions` unconditionally (a `try: from typing import override` pattern is
+   one static checkers cannot follow), and no 3.9+ stdlib shortcuts. The example
+   scripts' `try/except ImportError` override import was unified to the single spelling
+   as part of this.
 8. **Silent process-wide side effects are undocumented in user docs.** `import pygpgpu`
    patches `numpy.array` process-wide (via pygf); `from pygpgpu import *` shadows 5
    builtins (`any, all, pow, min, max`) and 33 numpy names. Both are deliberate; neither is
@@ -394,8 +398,24 @@ Line numbers are current as of this date.
   Net: ~450 lines of hand-kept duplicate removed; the next cross-backend fix in these
   four files is a one-file edit. ty reports four `unsupported-base` warnings -- the
   factory's dynamic base, annotated at each site as the pattern's known cost.)**
-- Mixin shared-state contract (FunctionTranslator composes 40 mixins / ~495 distinct
-  `self.*` attribute names with no declared contract between them).
+- ~~Mixin shared-state contract~~ **Done (2026-11-30)**: the scan that sized the problem
+  (39 composed mixins, 475 distinct `self.*` names) narrowed it to three concrete defects,
+  all fixed. (1) `_loop_parameter_names` was defined in BOTH `_MagicLoopMixin` and
+  `_HostRegionsMixin` -- MRO resolved every call to the magic-loop copy, so the
+  host-regions copy was unreachable dead code (its own file's calls now say so in a
+  comment, and the definition carries the `_loop_params_cache` it fills). (2)
+  `_loop_domain_name` sat byte-identical in `_NamingMixin` and `_MagicLoopMixin`; the
+  magic_loop copy is deleted. (3) 13 lazy attributes were created outside `__init__` with
+  no declaration -- four already had class-level defaults (`has_barrier`, `has_atomic64`,
+  the three random flags); the other nine now carry one on the mixin that owns them
+  (`_loop_params_cache`, `_function_reads`, `phase_gaps`, `_nested_extent_cache`,
+  `_reassigned_names`, `_swizzle_store_temps`, `_token_counter`, `_class_constant_receiver`,
+  `raise_site_base`), each with an owner comment. Every defensive
+  `getattr(self, name, fallback)` those declarations obsoleted is now a plain attribute
+  read. `tests/test_translator_state.py` pins the contract mechanically: a name a composed
+  mixin stores must be declared (init, its class, or FunctionTranslator), and a method name
+  must be spelled in exactly one composed mixin -- both derived by scan, so a new lazy
+  attribute that skips its declaration fails the suite, not production.
 - ~~Evaluate isolating pygf's process-wide numpy.array patch~~ **Closed as
   not-fixable (2026-11-30, author's finding)**: the patch was attempted and cannot be
   removed -- numpy has no construction-time dispatch hook. `__array__` covers
@@ -405,7 +425,25 @@ Line numbers are current as of this date.
   process-wide is the only place those can be intercepted, so the patch stays, and
   the mitigation is the disclosure already shipped (the README third-party section,
   which documents the side effect for users).
-- Wire `examples/` into pytest behind `gpu_backend`.
+- ~~Wire `examples/` into pytest behind `gpu_backend`.~~ **Done (2026-11-30)**, with the
+  author's scoping: only the non-GUI examples. `tests/test_examples.py` runs each script
+  as its own subprocess (the scripts are standalone by design; the process boundary keeps
+  one script's `kernel_import.install()` out of another's import space) and pins the exit
+  code, plus the printed verdict where a script has one (`13_image.py`'s "all backends
+  agree", `20_inline_kernel.py`'s "ok"). IN: the 19 numbered tours, the 10 GPU-Puzzles
+  exercises, and `image_processing.py`'s import surface (its kernels; the seven scripts
+  that end in `imshow` are NOT subprocess-run -- the viewer's atexit event loop waits for
+  a human to close the window, verified to hang even under `QT_QPA_PLATFORM=offscreen`).
+  OUT: the viewers, the full-size renders (`Mandelbrot.py` draws 8000 pixels to a JPG),
+  the shadertoy scene scripts (their value is looking at the output), and 17/18 (Metal,
+  refused off Apple silicon by design). The first real run paid for itself immediately:
+  **`09_reduction.py`'s tree reduction was silently wrong on every backend** -- its
+  halving fold (`offset = size/2; offset //= 2`) is only correct for a power-of-two group
+  size, and the automatic local size is not one (160 = 5·32 for n = 100000, chosen to
+  divide the extent and align to the warp), so slots between the last power of two and
+  the size never entered the fold and every group's total came back short with no error.
+  The fold is now the pairwise-doubling shape (correct for any size, verified against a
+  serial sum on ones at 160/100000/997).
 
 ## Observed, not yet chased
 

@@ -327,7 +327,7 @@ class _RenderMixin:
         # zero-initialized and every launch claim gets a fresh zeroed buffer. Declared
         # after the outer parameters, so the host appends the counter LAST (see
         # `_build_phase_args`'s metal branch, which appends it in the same position).
-        if self._metal_syntax and getattr(self, "has_barrier", False):
+        if self._metal_syntax and self.has_barrier:
             params.append("device atomic_uint* _barrier_counter")
 
         # Return slots come last, after every parameter the work size and samplers derive
@@ -345,7 +345,7 @@ class _RenderMixin:
         # `atomic_uint` per slot element, zeroed by the launch, appended after
         # every parameter the host binds (the same trailing contract the counter
         # above follows).
-        if self._metal_syntax and getattr(self, "has_atomic64", False):
+        if self._metal_syntax and self.has_atomic64:
             params.append("device atomic_uint* _atomic_lock")
 
         # The launch seed a drawing kernel receives. Declared after every parameter the

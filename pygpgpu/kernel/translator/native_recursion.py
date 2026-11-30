@@ -47,6 +47,11 @@ from .walk import (
 class _NativeRecursionMixin:
     """The call-site half of the native-recursion unlock (see scalar_recursion)."""
 
+    # The counter behind a recursive site's unique token (`_pg_recursive_1`, ...), one
+    # per admitted call site so two sites never share a marker. Declared here because
+    # only this mixin reads it.
+    _token_counter:int = 0
+
     def _emit_recursive_site(self, raw_func:Callable, param_types:List[object],
                              call_codes:List[str], node:ast.AST, name:str,
                              return_type:str)->Translated:
@@ -89,7 +94,7 @@ class _NativeRecursionMixin:
                 owner:object = value.get("owner")
                 if owner is not None:
                     owner.uses_native_recursion = True
-        self._token_counter:int = getattr(self, "_token_counter", 0) + 1
+        self._token_counter:int = self._token_counter + 1
         marker:str = f"{device_name('_pg_recursive')}_{self._token_counter}"
         pending:object = entry.get("pending_sites") if entry is not None else None
         if not isinstance(pending, list):
