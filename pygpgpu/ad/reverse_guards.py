@@ -10,6 +10,8 @@ from __future__ import annotations
 import ast
 from typing import Dict, List, Set
 
+from ..kernel.builtin_registry import builtin_name_of
+from .ast_support import resolve_callee
 from .body_scan import walk_skipping_shape
 
 
@@ -69,7 +71,11 @@ class _ScanGuardsMixin:
                     f"pre-state the store overwrote -- accumulate into a local and "
                     f"store once", stored[written][0])
         for call_node in self.scan.atomic_calls():
-            spell:str = call_node.func.id
+            # The scan already resolved the callee to its object; the registry name is
+            # what the message quotes, and the alias still matches the one supported
+            # atomic (`from pygpgpu import atomic_add as acc` accumulates the loss too).
+            resolved:object = resolve_callee(self.origin, call_node.func)
+            spell:str = str(builtin_name_of(resolved) or call_node.func.id)
             if spell == "atomic_add" and self.loss_name is not None \
                     and isinstance(call_node.args[0], ast.Name) \
                     and call_node.args[0].id == self.loss_name:
@@ -87,7 +93,7 @@ class _ScanGuardsMixin:
     def _check_host_region(self, prefix:List[ast.stmt])->None:
         """The host region runs python, and this package does not do numpy AD."""
         for stmt in prefix:
-            for sub in walk_skipping_shape(stmt):
+            for sub in walk_skipping_shape(stmt, self.scan.origin):
                 if isinstance(sub, ast.Name) and sub.id in self.wrt \
                         and isinstance(sub.ctx, ast.Load):
                     raise self._error(

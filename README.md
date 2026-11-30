@@ -114,6 +114,14 @@ Without an explicit backend, `@kernel` probes **cuda -> hip -> metal -> opencl**
 
 Each backend reads its sources with a tree-sitter grammar, installed automatically as a dependency: `tree-sitter-opencl`, `tree-sitter-cuda37`, and [tree-sitter-metal](https://github.com/Time-Coder/tree-sitter-metal) (our own distribution — no MSL grammar was published on PyPI). All of them are built against the tree-sitter ABI that CPython 3.7 can load, so one install works from 3.7 through the current release.
 
+## What importing pygpgpu changes
+
+`import pygpgpu` has two deliberate, process-wide effects. Both are needed by the package's design; both are worth knowing about before they surprise you.
+
+**`from pygpgpu import *` shadows names.** The star-import of `pygpgpu` shadows 5 Python builtins (`all`, `any`, `max`, `min`, `pow` — the dual-sided host/device functions every kernel body calls) and 34 numpy names (`dot`, `exp`, `sqrt`, ... — the same spellings, device-translated). The explicit forms are unaffected: `import pygpgpu`, `from pygpgpu import dot`, and `pygpgpu.dot(...)` never shadow anything outside the package. A script that star-imports pygpgpu **and** numpy should call numpy's names through `np.` — which is also what a kernel body must do (`np.exp(x)`, not bare `exp(x)`, is what the translator matches).
+
+**`import pygpgpu` installs a `numpy.array` patch** (through pygf, its vector library). It lets a constructor that receives vector *instances* (`np.array([v1, v2])`) keep them as vectors instead of flattening them to plain ndarrays, which is the one place numpy offers no hook. The patch is visible only in that shape: scalars, lists of numbers, and everything else go through numpy's own `array` unchanged. If your application depends on `np.array` returning a plain ndarray for an object sequence, pass `dtype=object` explicitly.
+
 ## Basic usage
 
 **One decorator for every kind of function.** `@kernel` decorates plain functions, instance methods and static methods; `self.xxx` attributes the body reads become kernel arguments automatically:
@@ -329,6 +337,40 @@ random.seed(1234)               # before the first kernel that draws
 
 **What a kernel cannot do is refused by name.** A draw answers one number, so `np.random.random(3)` and a `size=` argument cannot be represented in a body; `np.random.seed(0)` is the launch's business, not a work item's; and a keyword argument (`np.random.uniform(0.0, high=1.0)`) is refused because a device call takes positional arguments only.
 
+## Device-resident arrays (`pygpgpu.numpy`, alias `gnp`)
+
+`pygpgpu.numpy` subclasses numpy arrays so the bytes stay on the device between launches. Construct with the gnp spellings (`gnp.zeros`, `gnp.ones`, `gnp.arange`, ...); pass the array to a kernel like any other; and nothing crosses the PCIe bus until host code actually reads a value:
+
+```python
+import pygpgpu.numpy as gnp
+
+a = gnp.arange(n, dtype=np.float32)
+out = gnp.zeros(n, dtype=np.float32)
+
+saxpy(a, b, out, 1.0)
+saxpy(a, b, out, 2.0)        # the bytes never left the device between these
+print(float(out[0]))         # only this read pulls anything home
+```
+
+**Read/write analysis decides the copies.** An argument the body only reads is never written back; one it never reads is never uploaded. A chain of kernels over gnp arrays is a device pipeline: only the final read costs a transfer. `gnp` arrays also travel **between backends** (`out.to_device(other, wait=True)`), so a two-GPU machine stages the newest result forward. Plain numpy arrays are untouched — `np.zeros` stays a plain array with no residency. ([05](examples/05_gnp_zero_copy_and_atomics.py), [19](examples/19_device_resident_arrays.py))
+
+**Device-resident arrays carry gradients too.** `x.requires_grad = True` on a gnp array is what `pygpgpu.ad` differentiates through — see `Tape`, `grad`, `vjp` and `jvp` on the top level.
+
+## Host libraries
+
+The linear-algebra and FFT libraries each GPU runtime ships are bound through the same machinery the kernels use — no second allocator, no new device objects:
+
+```python
+from pygpgpu import cuda_libraries          # pygpgpu.hip_libraries on an AMD machine
+
+a = np.random.rand(256, 256).astype(np.float32)
+b = np.random.rand(256, 256).astype(np.float32)
+out = np.zeros((256, 256), dtype=np.float32)
+cuda_libraries.gemm(a, b, out)              # row-major in, row-major out; statuses checked
+```
+
+The call takes numpy's **row-major** layout on every backend and returns row-major: hipBLAS reads column-major, and the wrapper's index arithmetic translates so the caller never sees it. Every entry point's status code is checked by the binding (`LibraryError` names the code and the message the runtime gave), device buffers go through `hipMalloc`/`hipMemcpy`/`cuMemAlloc` — the same buffers the backend's own kernels read — and the wrappers accept an `out=` destination, which also serves as the `beta` operand a GEMM reads. One namespace per backend pair: `cuda_libraries` and `hip_libraries` expose the same call names over cuBLAS/hipBLAS (gemm, axpy, scal, dot), cuBLASLt/hipBLASLt (lt_gemm) and cuFFT/hipFFT (rfft, irfft); the sparse and solver libraries bind through the same machinery and are reachable as `pygpgpu.cuda.libraries.cusparse` / `cusolver` (and their hip twins) — the top-level proxy carries the calls the two runtimes genuinely agree on.
+
 ## Importing handwritten kernels
 
 `kernel_import` is the import hook that turns existing kernel files into Python modules: kernels and struct types become module attributes, and a `.pyi` stub is generated beside the source so IDE completion works. Write `vecadd.cl`:
@@ -367,6 +409,7 @@ A struct `typedef` in the source becomes a ctypes type (a `Pt` above would pass 
 - **Recursive device functions** — a helper or method that calls itself is compiled into a loop automatically, on every backend: the tail call, a result the caller consumes (`r = f(...)` with statements after it, or `return g(f(...))` with the recursive call at any argument position), and structure arguments the walk replaces per level (the bounce ray of a ray tracer). A shape the loop cannot order — a wrapper reading a value that differs per level, or two self-calls in one expression — is refused with its reason; CUDA and HIP answer those shapes through native recursion. ([ray tracing](examples/ray_tarcing_in_one_weekend/render.py))
 - **Outer-scope variables** — variables the body reads from outside become kernel parameters, so a changed value is visible on the next call; a scalar declared `nonlocal`/`global` is written back to its scope after the call. ([11_returns_and_scope.py](examples/11_returns_and_scope.py))
 - **Non-blocking launches** — `submit()` (a `concurrent.futures.Future`) and `await k.async_call(...)` (an `asyncio.Future`) on the same decorated function; the brackets apply here too. ([10](examples/10_async_launch.py))
+- **Host libraries behind one spelling** — cuBLAS/hipBLAS, cuBLASLt/hipBLASLt and cuFFT/hipFFT are bound once per backend pair and called through the same row-major numpy layout on both (`pygpgpu.cuda_libraries.gemm(a, b, out)`, `pygpgpu.hip_libraries.gemm(a, b, out)`); the status codes are checked for you and the device memory goes through the backend the kernel already uses.
 - **Random numbers** — a kernel body draws with the spellings it already knows (`random.random()`, `random.expovariate(...)`, `np.random.gamma(...)`, and the rest); the launch owns the seed and the work item, so a helper draws with no `tid` and no `seed`. One stream per work item, seeded from the host generator's state. ([21](examples/21_random_numbers.py))
 
 ## How it compares

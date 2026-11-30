@@ -114,6 +114,14 @@ Python >= 3.7。GPU 运行时按需自备——任一即可:
 
 每个后端都用 tree-sitter 语法读取源码, 通过依赖自动安装: `tree-sitter-opencl`、`tree-sitter-cuda37`, 以及 [tree-sitter-metal](https://github.com/Time-Coder/tree-sitter-metal)(本项目自己的发行版 —— PyPI 上没有可用的 MSL 语法)。它们都按 CPython 3.7 也能加载的 tree-sitter ABI 构建, 因此同一份安装从 3.7 一直到当前版本都可用。
 
+## 导入 pygpgpu 会改变什么
+
+`import pygpgpu` 有两个刻意的、进程级的效果。它们都是这个包的设计所必需的；也都值得在使用前了解。
+
+**`from pygpgpu import *` 会遮蔽名字。** 星号导入 pygpgpu 会遮蔽 5 个 Python 内建（`all`、`any`、`max`、`min`、`pow` —— 每个 kernel body 都会调用的双侧函数）和 34 个 numpy 名字（`dot`、`exp`、`sqrt`……同样的拼写，经设备翻译）。显式形式不受影响：`import pygpgpu`、`from pygpgpu import dot` 和 `pygpgpu.dot(...)` 不会遮蔽包外的任何名字。同时星号导入 pygpgpu 和 numpy 的脚本应当通过 `np.` 调用 numpy 的名字 —— 这也正是 kernel body 必须做的（translator 匹配的是 `np.exp(x)`，而不是裸的 `exp(x)`）。
+
+**`import pygpgpu` 会安装一个 `numpy.array` 补丁**（经 pygf，它的向量库）。它让收到向量*实例*的构造调用（`np.array([v1, v2])`）保留向量而不是压平成普通 ndarray —— 这是 numpy 没有任何钩子的唯一位置。补丁只在这个形状上可见：标量、数字列表和其他一切照旧走 numpy 自己的 `array`。如果你的应用依赖 `np.array` 对对象序列返回普通 ndarray，请显式传 `dtype=object`。
+
 ## 基本用法
 
 **一种装饰器, 装饰所有函数。** `@kernel` 可以装饰普通函数、实例方法和静态方法; 函数体读取的 `self.xxx` 属性会自动成为 kernel 参数:
@@ -329,6 +337,40 @@ random.seed(1234)               # 在第一个抽取的 kernel 之前
 
 **kernel 做不到的事情会按名字被拒绝。** 一次取值只给一个数, 所以 `np.random.random(3)` 和 `size=` 参数在函数体里无法表达; `np.random.seed(0)` 是发射方的职责, 不是某个 work item 的; 关键字参数(`np.random.uniform(0.0, high=1.0)`)也会被拒绝, 因为设备调用只接受位置参数。
 
+## 常驻设备的数组（`pygpgpu.numpy`，别名 `gnp`）
+
+`pygpgpu.numpy` 子类化 numpy 数组，让字节在多次 launch 之间留在设备上。用 gnp 的拼写构造（`gnp.zeros`、`gnp.ones`、`gnp.arange`……），像其他数组一样传给 kernel；在宿主代码真正读一个值之前，什么都不会跨过 PCIe 总线：
+
+```python
+import pygpgpu.numpy as gnp
+
+a = gnp.arange(n, dtype=np.float32)
+out = gnp.zeros(n, dtype=np.float32)
+
+saxpy(a, b, out, 1.0)
+saxpy(a, b, out, 2.0)        # 两次 launch 之间字节从未离开设备
+print(float(out[0]))         # 只有这次读把数据带回来
+```
+
+**读写分析决定拷贝。** body 只读的参数不会被写回；从不读取的不会被上传。gnp 数组串成的 kernel 链就是设备上的流水线：只有最终读才付一次传输。gnp 数组还能**跨后端**搬运（`out.to_device(other, wait=True)`），双 GPU 机器可以把最新结果向后一级推进。普通 numpy 数组不受影响 —— `np.zeros` 仍是无数组驻留的普通数组。([05](examples/05_gnp_zero_copy_and_atomics.py), [19](examples/19_device_resident_arrays.py))
+
+**常驻数组也承载梯度。** gnp 数组上的 `x.requires_grad = True` 就是 `pygpgpu.ad` 微分的输入 —— 顶层的 `Tape`、`grad`、`vjp`、`jvp` 见 autodiff 文档。
+
+## 宿主库
+
+各 GPU 运行时自带的线性代数和 FFT 库，通过与 kernel 相同的机制绑定 —— 不需要第二个分配器，也不引入新的设备对象：
+
+```python
+from pygpgpu import cuda_libraries          # AMD 机器上用 pygpgpu.hip_libraries
+
+a = np.random.rand(256, 256).astype(np.float32)
+b = np.random.rand(256, 256).astype(np.float32)
+out = np.zeros((256, 256), dtype=np.float32)
+cuda_libraries.gemm(a, b, out)              # 行主序进，行主序出；状态码已代为检查
+```
+
+调用在每个后端上都吃 numpy 的**行主序**布局并返回行主序：hipBLAS 读列主序，wrapper 的下标换算把它翻译掉，调用者看不见。每个入口的状态码都由绑定层检查（`LibraryError` 带上运行时给出的代码和消息），设备缓冲走 `hipMalloc`/`hipMemcpy`/`cuMemAlloc` —— 与后端自己的 kernel 读的是同一批缓冲 —— wrapper 还接受 `out=` 目的地，它同时充当 GEMM 的 `beta` 操作数。每对后端一个命名空间：`cuda_libraries` 和 `hip_libraries` 以相同调用名覆盖 cuBLAS/hipBLAS（gemm、axpy、scal、dot）、cuBLASLt/hipBLASLt（lt_gemm）和 cuFFT/hipFFT（rfft、irfft）；稀疏和求解器库经同一机制绑定，作为 `pygpgpu.cuda.libraries.cusparse` / `cusolver`（及 hip 侧同名模块）可达 —— 顶层代理只承载两个运行时真正一致的调用。
+
 ## 导入手写 kernel
 
 `kernel_import` 是把已有 kernel 文件变成 Python 模块的导入钩子: kernel 与 struct 类型成为模块属性, 源码旁自动生成 `.pyi` 供 IDE 补全。写一个 `vecadd.cl`:
@@ -367,6 +409,7 @@ vecadd.vecadd["opencl"][(3907, 256)](a, a, out, np.int32(len(a)))   # 后端 + w
 - **设备函数的递归** —— 一个子函数或方法自调用本身, 在每个后端都被自动编译成循环: 尾调用、调用者消费的结果(`r = f(...)` 之后接语句, 或 `return g(f(...))` 且递归调用位于任意参数位置), 以及每层被替换的结构体参数(光线追踪的弹射光线)。循环无法排序的形状——包裹表达式读取逐层不同的值、或一个表达式里两次自调用——会被拒绝并给出原因; CUDA 与 HIP 通过原生递归承接这些形状。([光线追踪](examples/ray_tarcing_in_one_weekend/render.py))
 - **访问外层作用域变量** —— 函数体读取的外层变量成为 kernel 参数, 改变后下一次调用立即生效; 用 `nonlocal`/`global` 声明的标量在调用后写回原作用域。([11_returns_and_scope.py](examples/11_returns_and_scope.py))
 - **异步启动** —— 同一个装饰函数上有 `submit()`(`concurrent.futures.Future`)与 `await k.async_call(...)`(`asyncio.Future`), 中括号同样适用。([10](examples/10_async_launch.py))
+- **宿主库，一套拼写** — cuBLAS/hipBLAS、cuBLASLt/hipBLASLt 和 cuFFT/hipFFT 每对后端绑定一次，在两侧都以同样的行主序 numpy 布局调用（`pygpgpu.cuda_libraries.gemm(a, b, out)`、`pygpgpu.hip_libraries.gemm(a, b, out)`）；状态码代为检查，设备内存走后端 kernel 已在用的那条路。
 - **随机数** —— kernel 函数体用熟悉的拼写取随机数（`random.random()`、`random.expovariate(...)`、`np.random.gamma(...)` 等）；种子与 work item 由发射方掌握，辅助函数取随机数既不传 `tid` 也不传 `seed`。每个 work item 一条自己的序列，基准种子从主机生成器的状态提取。([21](examples/21_random_numbers.py))
 
 ## 与其他库的用法对比

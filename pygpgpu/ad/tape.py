@@ -210,7 +210,8 @@ class Tape:
             tree:object = module.body[0]
             scans[id(kernel)] = BodyScan(tree, parameter_names_of(origin),
                                          receiver_param=getattr(kernel, "_self_param",
-                                                                None) or None)
+                                                                None) or None,
+                                         origin=origin)
             self._scans = scans
         return scans[id(kernel)]
 

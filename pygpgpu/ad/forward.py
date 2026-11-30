@@ -9,10 +9,10 @@
 from __future__ import annotations
 
 import ast
-import builtins as _py
 from typing import Dict, List, Optional, Set
 
 from .ast_support import (
+    resolve_callee,
     NameAllocator,
     assign,
     augassign,
@@ -388,25 +388,12 @@ class JVPBuilder:
     def _resolve_callee(self, node:ast.Call)->object:
         """The object a call's callee names, or the spelling when it cannot resolve.
 
-        Mirrors the translator's resolution: a bare name resolves in the kernel's globals
-        and falls back to python's builtins; an attribute chain resolves by getattr.
+        The shared `resolve_callee` (ast_support), the one the reverse walk uses: a
+        closure cell first, then the module globals, then python's builtins. The two
+        hand copies this replaced skipped the cell walk, so a kernel nested inside a
+        function whose body closes over a helper resolved differently on the two paths.
         """
-        func:ast.expr = node.func
-        if isinstance(func, ast.Name):
-            return self.origin.__globals__.get(func.id, _py.__dict__.get(func.id, func.id))
-        if isinstance(func, ast.Attribute):
-            base:object = self._resolve_attribute_base(func.value)
-            if base is not None:
-                return getattr(base, func.attr, func.attr)
-        return None
-
-    def _resolve_attribute_base(self, node:ast.expr)->object:
-        if isinstance(node, ast.Name):
-            return self.origin.__globals__.get(node.id)
-        if isinstance(node, ast.Attribute):
-            base:object = self._resolve_attribute_base(node.value)
-            return getattr(base, node.attr, None) if base is not None else None
-        return None
+        return resolve_callee(self.origin, node.func)
 
     # ------------------------------------------------------------------ errors
 

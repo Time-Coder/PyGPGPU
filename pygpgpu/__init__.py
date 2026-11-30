@@ -15,7 +15,7 @@ still work. Note that top-level `pygpgpu.kernel` refers to the @kernel
 decorator (same name as the subpackage; the top level exports the decorator),
 so to use things from the submodules write `from pygpgpu.kernel import ...`.
 """
-from typing import List
+from typing import List, Optional, Sequence
 
 # `__version__` is the one place the release number is written. pyproject.toml
 # reads it from here with `attr`, so the published metadata and this attribute
@@ -132,21 +132,16 @@ import types  # noqa: E402
 
 # The names the proxy publishes: the pythonic wrappers and the two entry points
 # that name the libraries themselves.
-_CUDA_LIBRARY_EXPORTS = (
-    "gemm", "lt_gemm", "axpy", "scal", "dot", "rfft", "irfft", "csrmv",
-    "ensure_context",
-    "library_names", "driver_for",
-)
-
-_HIP_LIBRARY_EXPORTS = (
-    "gemm", "lt_gemm", "axpy", "scal", "dot", "rfft", "irfft",
-    "ensure_context", "allocate", "free", "to_device", "to_host", "synchronize",
-    "create_handle", "destroy_handle", "set_stream",
-    "library_names", "driver_for",
-)
+# The proxies' vocabularies are None here, which means "derive on first read" --
+# each library package's own `__all__` is the one list (the kernel_import/tables
+# pattern), and importing the library package must stay free of driver work, so the
+# derivation waits for the first attribute read.
+_CUDA_LIBRARY_EXPORTS:Optional[Sequence[str]] = None
+_HIP_LIBRARY_EXPORTS:Optional[Sequence[str]] = None
 
 
-def _make_library_proxy(proxy_name:str, package:str, exports:object,
+def _make_library_proxy(proxy_name:str, package:str,
+                        exports:Optional[Sequence[str]],
                         doc:str)->types.ModuleType:
     """A module object that imports a backend's libraries on first attribute read.
 
@@ -168,18 +163,38 @@ def _make_library_proxy(proxy_name:str, package:str, exports:object,
     """
     proxy = types.ModuleType(proxy_name)
     proxy.__doc__ = doc
-    proxy.__all__ = list(exports)
+    # The slot writes below are the PEP 562 module-proxy shape: `types.ModuleType`
+    # instances are plain objects at type-check time (its stub models neither `__all__`
+    # nor a per-module `__getattr__`), so each write goes through `setattr` -- never
+    # widened away in a table that would silence the whole module for every other
+    # diagnostic kind.
 
-    def _resolve(name:str):
-        if name not in exports:
+    def _exports()->Sequence[str]:
+        """The proxy's vocabulary: the library package's own `__all__`.
+
+        ``None`` means "derive on first read" (the two library proxies): importing
+        the library package must stay free of driver initialization, so the name
+        list resolves when the first attribute is read instead of at import. The
+        derivation is the kernel_import/tables pattern -- the vocabulary lives where
+        it is implemented, and the two lists cannot drift.
+        """
+        if exports is not None:
+            return exports
+        module = importlib.import_module(package, __name__)
+        names:Sequence[str] = tuple(getattr(module, "__all__"))
+        setattr(proxy, "__all__", list(names))
+        return names
+
+    def _resolve(name:str)->object:
+        if name not in _exports():
             raise AttributeError(f"module {proxy_name!r} has no attribute {name!r}")
 
         module = importlib.import_module(package, __name__)
-        value = getattr(module, name)
+        value:object = getattr(module, name)
         setattr(proxy, name, value)
         return value
 
-    proxy.__getattr__ = _resolve  # type: ignore[attr-defined]
+    setattr(proxy, "__getattr__", _resolve)   # PEP 562; the stub cannot model it
     sys.modules[proxy.__name__] = proxy
     return proxy
 

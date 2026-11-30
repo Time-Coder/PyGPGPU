@@ -365,8 +365,9 @@ def _called_modules(path:str, foreign_entries:Dict[str, List[Dict[str, object]]]
     reference is matched textually against the callee's generated name, the way
     the translator's `_dependency_order` orders the definitions themselves.
     """
-    own_code:str = "\n\n".join(entry["code"] for entry in foreign_entries.get(path, ())
-                               if entry["code"])
+    pieces:List[str] = [entry["code"] for entry in foreign_entries.get(path, ())
+                       if entry["code"]]
+    own_code:str = "\n\n".join(pieces)
     called:set = set()
     for other, entries in foreign_entries.items():
         if other == path:

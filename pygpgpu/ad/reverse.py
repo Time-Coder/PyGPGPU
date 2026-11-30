@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 from typing import Dict, List, Optional, Set, Tuple
 
+from ..kernel.builtin_registry import builtin_name_of
 from .ast_support import (
     resolve_callee,
     NameAllocator,
@@ -232,6 +233,12 @@ class GradBuilder(_DistributeMixin, _ScanGuardsMixin, _WhileReplayMixin):
                     saved:Dict[str, str])->Tuple[List[ast.stmt], List[ast.stmt]]:
         target:ast.expr = stmt.targets[0]
         if isinstance(target, ast.Subscript):
+            # The store's value is checked like any other call: without this, a
+            # user helper the store reads (`loss[0] = get_scale(x[i])`) bypassed
+            # the value-call refusal entirely -- the loss= form has no out
+            # cotangent, so reverse_store returned before any rule saw the call.
+            if isinstance(stmt.value, ast.Call):
+                self._check_value_call(stmt.value, stmt)
             return self._saves(saved, stmt.lineno) + [copied(stmt)], \
                 self.reverse_store(target, stmt.value, saved)
         if not isinstance(target, ast.Name):
@@ -342,14 +349,21 @@ class GradBuilder(_DistributeMixin, _ScanGuardsMixin, _WhileReplayMixin):
                   saved:Dict[str, str])->Tuple[List[ast.stmt], List[ast.stmt]]:
         value:ast.expr = stmt.value
         if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
-            spell:str = value.func.id
-            if spell == "atomic_add" and self.loss_name is not None \
+            # Dispatch on the OBJECT the callee names, not the spelling: an aliased
+            # `atomic_add` (`from pygpgpu import atomic_add as acc`) is the builtin, and
+            # a user's own `def get_scale(...)` is theirs. `resolve_callee` answers the
+            # spelling back when nothing resolves (a local or an unknown name), which
+            # `builtin_name_of` correctly refuses.
+            callee:object = resolve_callee(self.origin, value.func)
+            builtin_name:object = builtin_name_of(callee)
+            if builtin_name == "atomic_add" and self.loss_name is not None \
                     and isinstance(value.args[0], ast.Name) \
                     and value.args[0].id == self.loss_name:
                 return self.walk_loss_add(value, stmt, saved)
-            if spell == "barrier" or spell.startswith("get_"):
+            if builtin_name == "barrier" or (
+                    isinstance(builtin_name, str) and builtin_name.startswith("get_")):
                 return [copied(stmt)], []
-            if spell == "print":
+            if callee is print:
                 raise self._error("`print` is not differentiable", stmt)
         if isinstance(value, ast.Call):
             self._check_value_call(value, stmt)
@@ -403,7 +417,8 @@ class GradBuilder(_DistributeMixin, _ScanGuardsMixin, _WhileReplayMixin):
                 raise self._error(
                     f"the callee {getattr(target, '__name__', target)!r} has no AD rule; "
                     f"every differentiable call must resolve to a ruled or explicitly "
-                    f"refused name", stmt)
+                    f"refused name -- register an adjoint for your own helper with "
+                    f"pygpgpu.ad.grad_for, or inline its body", stmt)
             if "work-item or dispatch fact" not in reason \
                     and "work-group storage" not in reason:
                 raise self._error(f"this call is not differentiable: it {reason}", stmt)

@@ -9,7 +9,7 @@ from ._wrappers_common import (
     destroy_handle,
     free,
     synchronize,
-    to_device,
+    copy_into,
     to_host,
 )
 import ctypes
@@ -125,9 +125,9 @@ def gemm(a:ArrayLike, b:ArrayLike, out:Optional[ArrayLike]=None, alpha:float=1.0
     c_device = allocate(result.nbytes)
     handle = create_handle()
     try:
-        to_device(a_device, a_matrix)
-        to_device(b_device, b_matrix)
-        to_device(c_device, result)
+        copy_into(a_device, a_matrix)
+        copy_into(b_device, b_matrix)
+        copy_into(c_device, result)
 
         transa = int(cublasOperation_t.CUBLAS_OP_N)
         transb = int(cublasOperation_t.CUBLAS_OP_N)
@@ -190,8 +190,8 @@ def axpy(alpha:float, x:ArrayLike, y:ArrayLike)->np.ndarray:
     y_device = allocate(y_array.nbytes)
     handle = create_handle()
     try:
-        to_device(x_device, x_array)
-        to_device(y_device, y_array)
+        copy_into(x_device, x_array)
+        copy_into(y_device, y_array)
         scalar = element(alpha)
         x_pointer = ctypes.cast(x_device, POINTER(element))
         y_pointer = ctypes.cast(y_device, POINTER(element))
@@ -228,7 +228,7 @@ def scal(alpha:float, x:ArrayLike)->np.ndarray:
     x_device = allocate(x_array.nbytes)
     handle = create_handle()
     try:
-        to_device(x_device, x_array)
+        copy_into(x_device, x_array)
         scalar = element(alpha)
         x_pointer = ctypes.cast(x_device, POINTER(element))
 
@@ -268,8 +268,8 @@ def dot(x:ArrayLike, y:ArrayLike)->float:
     result_device = allocate(np.dtype(dtype).itemsize)
     handle = create_handle()
     try:
-        to_device(x_device, x_array)
-        to_device(y_device, y_array)
+        copy_into(x_device, x_array)
+        copy_into(y_device, y_array)
         x_pointer = ctypes.cast(x_device, POINTER(element))
         y_pointer = ctypes.cast(y_device, POINTER(element))
         result_pointer = ctypes.cast(result_device, POINTER(element))

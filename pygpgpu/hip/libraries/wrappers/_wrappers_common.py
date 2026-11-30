@@ -50,11 +50,22 @@ def free(pointer:CUdeviceptr)->None:
 
 
 def to_device(array:ArrayLike)->CUdeviceptr:
-    """Copy a host array to a fresh device buffer and return its address."""
+    """Copy a host array to a fresh device buffer and return its address.
+
+    The one-call transfer the CUDA wrapper answers too, so a caller's transfer code
+    is one spelling on both backends. The fill-an-existing-buffer form is
+    :func:`copy_into`.
+    """
     host = np.ascontiguousarray(array)
     pointer = allocate(host.nbytes)
     HIP.hipMemcpyHtoD(pointer, c_void_p(host.ctypes.data), c_size_t(host.nbytes))
     return pointer
+
+
+def copy_into(pointer:CUdeviceptr, array:ArrayLike)->None:
+    """Upload a host array into a device buffer the caller already allocated."""
+    host = np.ascontiguousarray(array)
+    HIP.hipMemcpyHtoD(pointer, c_void_p(host.ctypes.data), c_size_t(host.nbytes))
 
 
 def to_host(pointer:CUdeviceptr, array:np.ndarray)->np.ndarray:

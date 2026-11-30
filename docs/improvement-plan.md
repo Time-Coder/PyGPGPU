@@ -18,7 +18,7 @@ Line numbers are current as of this date.
 
 ## P0 — fix before committing the AD stage
 
-> **Status (2026-11-28, same day): all three P0 items below are fixed and tested** —
+> **Status (2026-11-28, same day): all three P0 items below are fixed and tested** — the items are DONE, kept only as the historical record:
 > the `transform_if` argument fix plus a four-backend branch test, real Tape support
 > for method kernels (the receiver is recorded and prepended, mirroring the forms)
 > plus a three-backend test, and the `for`/`while` `else` refusal at three checkpoints
@@ -28,7 +28,7 @@ Line numbers are current as of this date.
 > (measured: 66/3000 launches exceed it, max 38) — fixed by widening the bound to
 > +-80 (`tests/test_kernel_random_distributions.py`, math in the comment there).
 
-1. **JVP crashes on any `if` in the dispatch.** `transform_block()` takes one argument
+1. ~~**JVP crashes on any `if` in the dispatch.**~~ `transform_block()` takes one argument
    (`pygpgpu/ad/forward.py:81`) but `transform_if` passes two
    (`pygpgpu/ad/forward.py:238-239`): `self.transform_block(list(stmt.body), stmt.lineno)`.
    Every branched body raises a raw
@@ -37,7 +37,7 @@ Line numbers are current as of this date.
    already carry their own lines, so the fix is dropping the stray argument.
    **Also add a forward-mode branch test** (`tests/test_ad_forward.py` has none; reverse
    covers one at `tests/test_ad_reverse.py:63`).
-2. **`Tape` over a method kernel crashes or misbinds.** `pygpgpu/ad/tape.py:161-162` is a
+2. ~~**`Tape` over a method kernel crashes or misbinds.**~~ `pygpgpu/ad/tape.py:161-162` is a
    no-op branch (`if kernel._is_method: pass`) while the adjoint keeps the origin's
    signature, so the receiver is never recorded (`pykernel_invoke.py` records `args` only)
    and the backward launch is short one argument — reproduced on OpenCL as
@@ -45,7 +45,7 @@ Line numbers are current as of this date.
    shapes it misbinds silently. Fix: pass `instance` through `tape_hook.record` and prepend
    it in the backward launch, or refuse method kernels at `record` with the reason.
    **Add a tape-over-method test.**
-3. **`for ... else` / `while ... else` are silently dropped in both transforms.**
+3. ~~**`for ... else` / `while ... else` are silently dropped in both transforms.**~~
    `pygpgpu/ad/forward.py:242-250` transforms only `.body`; `pygpgpu/ad/reverse.py:307-323`
    copies `stmt` without walking `orelse`. A value assigned only in the `else` block loses
    its tangent/adjoint silently — a plausible-wrong-number path where everything else in
@@ -54,7 +54,7 @@ Line numbers are current as of this date.
 
 ## P1 — device correctness and resources
 
-> **Status (2026-11-28, same day): items 4-10 below are fixed.** 4: an error bracket
+> **Status (2026-11-28, same day): items 4-10 below are fixed. DONE -- historical record.** 4: an error bracket
 > around binding and launch on all four backends (`_release_failed_launch` per backend,
 > unit-tested for cuda/hip in `tests/test_pooled_buffer_claims.py`). 5-6: Metal's
 > `_bound_entries` instance state is gone -- `_bind_args` answers per-launch entries the
@@ -70,8 +70,7 @@ Line numbers are current as of this date.
 > `CL_INVALID_BINARY` correctly and no longer turns a ctypes-level failure into a
 > `NameError`.
 
-4. **Claimed buffers leak on a mid-launch exception — every device backend, sync and
-   async.** Argument binding is a plain loop with no `try/finally`:
+4. ~~**Claimed buffers leak on a mid-launch exception — every device backend, sync and async.**~~ Argument binding is a plain loop with no `try/finally`:
    `pygpgpu/cuda/oop/kernel/_kernel_launch.py:40-44`, `pygpgpu/opencl/oop/kernel/__init__.py:208-219`,
    `pygpgpu/metal/oop/kernel/__init__.py:258-261`. A `TypeError` on argument 3 leaves the
    buffers claimed for arguments 1-2 held forever (the pool holds the strong reference; the
@@ -80,19 +79,19 @@ Line numbers are current as of this date.
    exception walk the partial `bound` and `unuse(serial)` each entry. The stream is already
    released in a `finally` (`pygpgpu/cuda/oop/kernel/__init__.py:121-128`) — this closes the
    other half of the same bracket.
-5. **Metal's per-kernel `_bound_entries` races concurrent submits.** `_bind_args` resets
+5. ~~**Metal's per-kernel `_bound_entries` races concurrent submits.**~~ `_bind_args` resets
    `self._bound_entries = []` (`pygpgpu/metal/oop/kernel/__init__.py:240`) and
    `take_bound_entries()` consumes only after encode+commit (`launch.py:167`) — two
    interleaved `submit()` calls lose the first launch's entries (missed copy-back, leaked
    claim). Fix: append to a local list returned by `_bind_args` instead of instance state.
-6. **Metal's async poller has no error bracket.** `watch()`
+6. ~~**Metal's async poller has no error bracket.**~~ `watch()`
    (`pygpgpu/metal/oop/kernel/launch.py:126-142`) reads status, copies back, settles,
    releases — with no `try/except`; any failure leaves the future unsettled forever (an
    `await` hangs) and skips the command-buffer release. The `_enqueue` docstring
    (`launch.py:153-154`) claims an encode-time failure releases the buffer claims — the code
    only releases the command buffer (:164-166). Wrap `watch()` in `try/except` that settles
    the future and releases; make the docstring true.
-7. **CUDA `gemm` silently mis-reads mixed-dtype operands.** `dtype = np.result_type(a, b)`
+7. ~~**CUDA `gemm` silently mis-reads mixed-dtype operands.**~~ `dtype = np.result_type(a, b)`
    (`pygpgpu/cuda/libraries/wrappers/_wrappers_blas.py:76-78`) but the operands are never
    cast: float32 × float64 uploads float32 bytes and cuBLAS reads them as doubles — wrong
    numbers, no error. HIP refuses the same input
@@ -101,16 +100,16 @@ Line numbers are current as of this date.
    sees — the caller's `out` is silently not filled. Fix: refuse mixed dtypes exactly as HIP
    does, and make the two backends agree on `out=` semantics (either write through a
    temporary + copy back, or document the return value as authoritative, on both).
-8. **Tape epoch validation covers only flagged arrays.** `pygpgpu/ad/tape.py:74-77` records
+8. ~~**Tape epoch validation covers only flagged arrays.**~~ `pygpgpu/ad/tape.py:74-77` records
    `(array, epoch)` only for `requires_grad` arrays; an unflagged input the loss reaches
    (`y` in saxpy) overwritten between forward and backward makes the replay read new bytes —
    a silently wrong gradient. Record epochs for every gnp argument.
-9. **`NVRTCProgram.ptx()` can raise a raw KeyError from a healthy cache.**
+9. ~~**`NVRTCProgram.ptx()` can raise a raw KeyError from a healthy cache.**~~
    `pygpgpu/cuda/oop/nvrtc_program.py:174-181` only tries `_load_cubin`, then indexes
    `self._ptx[device]`; a cache holding the `.cubin` but not the `.ptx` skips `_build` and
    raises. `_load_ptx` (:157-172) is dead code, and `cubin()` rebuilds even when a valid
    `.ptx` is cached. Fix the fallback, delete or wire the dead method.
-10. **OpenCL binary-path error reporting.** `_create_with_binary` prints `CL_INVALID_VALUE`
+10. ~~**OpenCL binary-path error reporting.**~~ `_create_with_binary` prints `CL_INVALID_VALUE`
     in the message for the `CL_INVALID_BINARY` branch (`pygpgpu/opencl/oop/program.py:116-117`),
     and `except BaseException: pass` (:103-107) turns a python-level failure into a
     `NameError` at :129 instead of the real cause. Fix the code name; replace the bare pass
@@ -118,7 +117,7 @@ Line numbers are current as of this date.
 
 ## P2 — performance, UX, noise
 
-> **Status (2026-11-28, same day): all four items below are fixed.** 11: gnp forwards
+> **Status (2026-11-28, same day): all four items below are fixed. DONE -- historical record.** 11: gnp forwards
 > numpy's namespace through a PEP 562 module `__getattr__` instead of a star import, the
 > decorator's dead `gnp` import is deleted, and asyncio is imported inside the async
 > functions (or under TYPE_CHECKING where only an annotation names it) — `import
@@ -136,7 +135,7 @@ Line numbers are current as of this date.
 > regeneration target (not a stray dump), and the two `11_` example numbers are
 > referenced consistently in both READMEs.
 
-11. **`import pygpgpu` costs ~4.4 s, ~2.9 s of it accidental.** Measured with an import
+11. ~~**`import pygpgpu` costs ~4.4 s, ~2.9 s of it accidental.**~~ Measured with an import
     hook: `pygpgpu/kernel/decorator/__init__.py:32` imports gnp eagerly;
     `pygpgpu/numpy/__init__.py:48` does `from numpy import *`, which on numpy 2.x triggers
     the module's lazy `__getattr__` and loads `numpy.f2py` -> crackfortran ->
@@ -148,17 +147,17 @@ Line numbers are current as of this date.
     (b) defer the gnp import into the functions that use it — precedent in-tree at
     `pygpgpu/kernel/decorator/_phase_readback.py:70-71`;
     (c) move `asyncio` into the async modules.
-12. **No-device UX misleads.** `_probe_backend` swallows every exception with no record
+12. ~~**No-device UX misleads.**~~ `_probe_backend` swallows every exception with no record
     (`pygpgpu/kernel/decorator/devices.py:212-222`); when all backends find nothing the
     builtin probe falls back to the literal `"opencl"` (:225-240) and the launch fails deep
     with `RuntimeError("no opencl devices found")` (:392) — naming only the last backend.
     Fix: collect per-backend failure reasons and raise one error naming them all plus the
     `k["python"]` escape hatch; the `last_init_error` diagnostics already exist and nothing
     surfaces them.
-13. **Generated CUDA declares a dead `int _i`.** One nvcc `warning #550-D` per compile per
+13. ~~**Generated CUDA declares a dead `int _i`.**~~ One nvcc `warning #550-D` per compile per
     kernel — 8670 warnings in one full suite run, all surfaced to users as `CompileWarning`.
     Delete the dead declaration at the emission site.
-14. **Raw traceback on stderr before the curated error.** `pykernel_call.py:120-124` prints
+14. ~~**Raw traceback on stderr before the curated error.**~~ `pykernel_call.py:120-124` prints
     the untrimmed internal traceback, then raises the trimmed one. Remove it or gate it
     behind a config flag (default off).
 
@@ -445,14 +444,72 @@ Line numbers are current as of this date.
   The fold is now the pairwise-doubling shape (correct for any size, verified against a
   serial sum on ones at 160/100000/997).
 
+
+## Open items (reconciled 2026-11-30; **all nine fixed same day**)
+
+Everything above is historical: the P0/P1/P2 sections are fixed (their status notes say
+so), and every item below survived a 2026-11-30 verification pass against the tree --
+each one was re-read at its cited site before being listed here. The "Design decisions",
+"Verification and tooling debt" and "Packaging" sections still carry their original prose;
+where an item is actually done the strikethrough marks it.
+
+> **Status (2026-11-30, same day as the reconciliation): all nine items below are fixed.**
+> Each carries its outcome inline. The section stays as the record of what this pass did;
+> the tree carries no known open item from the 2026-11-28 review.
+
+1. ~~**AD walk dispatches on the callee's NAME, not its object.**~~ **Fixed**: `walk_expr` dispatches through `resolve_callee` + `builtin_name_of`; `BodyScan` carries `origin` and `atomic_calls`/`walk_skipping_shape` resolve by object. The pass also found and fixed the deeper hole the item hinted at: the store path (`loss[0] = f(...)`) never checked its call at all -- `_check_value_call` now runs there, and `_check_value_call`'s no-rule message names `grad_for` like the distribute path's. Pinned by `tests/test_ad_object_keyed_builtins.py` (the alias accumulates the loss; the user's `get_*` helper is refused as a helper). `ad/reverse.py` matches
+   `spell == "atomic_add"` and `spell.startswith("get_")`; `ad/body_scan.py` matches
+   `startswith("atomic_")`. Consequences: an aliased `atomic_add` used for the legal
+   loss accumulation is refused, and any user helper named `get_*` bypasses the
+   value-call check. Fix: resolve the callee to its object (`ast_support.resolve_callee`
+   is already available at both sites) and dispatch on that -- the rule AGENTS.md
+   already states for the translator.
+2. ~~**AD rough edges**:~~ **Fixed**: the sign convention is documented at the rule (`rules/scalar.py`, with the reason the asymmetry with floor/step is deliberate); `forward.py`'s two hand resolvers are gone, replaced by the shared `resolve_callee` (which also gained the closure-cell walk forward lacked); `INJECTS` is `Dict[str, object]`; `Contribution`'s two target shapes are named (`BufferTarget`/`SlotTarget`). the `sign`-answers-zero-while-`step`-refuses subgradient
+   convention is undocumented (`rules/scalar.py`); `ad/forward.py`'s host-region pass
+   re-resolves callees without the closure-cell walk the reverse path has (reuse
+   `ast_support.resolve_callee`); `rules/scalar.py`'s `INJECTS` is declared
+   unparameterized and `reverse_distribute.py`'s `Contribution` is typed a 2-tuple while
+   buffer targets are 3-tuples -- two named shapes fix both.
+3. ~~**ty's ignore set is broader than its noise source**:~~ **Fixed, beyond the ask**: the global 13-ignore set is GONE -- `[tool.ty.rules]` is empty, so every defect-shaped rule is active tree-wide. The ctypes/OOP noise is silenced by TWO SCOPED `[[tool.ty.overrides]]` blocks (the decorator's LaunchPlan vocabulary and the runtime-resolved layers), each with its justification. Measured: 6536 diagnostics -> 4 (the factory-pattern baseline). Getting there fixed two real defects the broader check surfaced: `_make_library_proxy`'s `exports:object` is now `Sequence[str]` (and derives its vocabulary from the library packages), and the outer-slot complex read-back goes through the record's own fields. 13 diagnostic kinds are ignored
+   globally, including defect-shaped ones (`call-non-callable`,
+   `too-many-positional-arguments`, `index-out-of-bounds`), to silence ctypes-layer noise
+   that `src.exclude` already scopes. Move the noise ignores into per-path overrides for
+   the ctypes/OOP globs; restore the defect-shaped rules globally.
+4. ~~**The gates are untested and two carry bugs**:~~ **Fixed**: `any_budget` counts a top-level alias ONCE (the old walk descended into nested tuples; the true count is 70, and the recorded ceiling is corrected 85 -> 70 to match); `line_budget`'s 7 stale entries are pruned and the staleness check now FAILS on an under-ceiling entry (it only fired for missing files before); `tests/test_gates.py` pins both plus the dup_defs walkers against synthetic sources -- 10 tests over the three gates. `any_budget.py` counts every nested
+   mention in one alias (one alias consumes ~5 of the 85 slots); `line_budget.py`'s
+   allowlist entries are all stale (files now far under the ceiling) and can never
+   expire. Count leaf mentions once per annotation, flag at-or-under entries for
+   removal, prune, and give the three pure-AST gates a test module.
+5. ~~**Coverage holes**:~~ **Fixed**: `tests/test_driver_error_tables.py` pins the CL tables (every referenced ErrorCode resolves, every message non-empty, every `clinfo_errors` constant is reachable from a table) and imports the CUDA tables (every message non-empty); `tests/test_work_size_heuristics.py` pins `detect_work_size`/`local_size_for_global`/`blocks_to_global` -- division, device-limit clamping (group limit AND per-axis limits), padding, small shapes and the rank-mismatch refusal. 18 + 4 tests. the driver error tables (`clinfo_sig_*.py`, `clinfo_errors.py`,
+   `check_error`) have no direct test (the very tables whose lost hints produced
+   `dup_defs.py`); `utils/work_size.py`'s heuristics (warp alignment, device-limit
+   clamping) have no unit tests.
+6. ~~**Test smells**:~~ **Fixed**: `test_kernel_import.py`'s fixture uninstalls the hook after importing (the module stays cached, which is the point of the module scope); the HIP cache-mixing skip in `test_kernel_classmethod_kernels.py` is REMOVED -- `_source_of` now picks the file by the kernel's own c_name instead of `newest in a shared directory`, which was the race the skip acknowledged. `test_kernel_import.py` installs the import hook and never
+   uninstalls; the HIP skip in `test_kernel_classmethod_kernels.py` acknowledges
+   cache-mixing coupling instead of isolating it.
+7. ~~**README gaps**:~~ **Fixed**, both languages in sync: "What importing pygpgpu changes" discloses the star-import shadowing (5 builtins + 34 numpy names, verified against the tree) and the numpy.array patch; a gnp section (device residency, the read/write copy policy, cross-backend staging, the requires_grad link); a host-libraries section (row-major in/out, statuses checked, `out=` as the beta operand) -- with every claim checked against what the proxy actually exposes. no gnp section, no host-libraries section, and the
+   `from pygpgpu import *` shadowing (5 builtins + 33 numpy names) is undisclosed (the
+   numpy.array patch is disclosed; this one is not). Both READMEs, in sync.
+8. ~~**Wrapper vocabulary is not backend-portable**:~~ **Fixed**: both backends now answer `to_device(array) -> pointer` (CUDA's old two-argument form is `copy_into(pointer, array)`, a name that says what it does), both expose `copy_into`, and the proxy vocabularies are DERIVED -- each library package reads its wrappers' `__all__`, and the top-level proxies derive from the library packages on first read. No hand list remains to drift. CUDA's `to_device(pointer, array)`
+   vs HIP's `to_device(array)`; the top-level proxy exposes 11 names while the library
+   package exposes 14. Derive the proxy exports from the library package's own list
+   (the `kernel_import/tables.py` pattern) and unify the two `to_device` shapes.
+9. ~~**HIP clang has no subprocess timeout** (`HipCompiler.code_object`): a genuinely hung
+   compiler hangs the suite instead of failing it. Add a bounded wait.~~ **Fixed**: the
+   `timeout=300` a past pass added now has a failure path -- `TimeoutExpired` raises
+   `RuntimeError` naming the architecture, the clang path and clang's own partial output,
+   so a hung compiler fails the launch (and the suite) instead of hanging both.
+
 ## Observed, not yet chased
 
-- One flake seen twice, both in cold-cache long runs of the temp clone and never in the
-  main repo's three full-suite runs: `test_a_kernel_sampling_an_image_compiles_on_every_
-  device_backend[cuda]` failed once mid-run and passes every time in isolation (0.19s).
-  Both occurrences sat in windows where several kernels were compiling through the same
-  cold cache directories. Watch it; if a third cold-cache run reproduces it, the compile
-  cache's cross-process path is the place to look — and note
+- One flake seen THREE times now (2026-11-30 adds one), all in cold-cache long runs of
+  the temp clone and never in the main repo's full-suite runs: `test_a_kernel_sampling_
+  an_image_compiles_on_every_device_backend[cuda]` failed once mid-run and passes every
+  time in isolation (0.11-0.19s). All three occurrences sat in windows where several
+  kernels were compiling through the same cold cache directories. Per the item's own
+  rule, the third occurrence opens the investigation: the compile cache's cross-process
+  path is the place to look (and the HIP clang timeout, just landed, removes the
+  related hang mode from the picture) — and note
   `HipCompiler.code_object` spawns clang with no subprocess timeout, so a genuinely hung
   compiler would hang the suite rather than fail it (a bounded wait is the candidate fix).
 

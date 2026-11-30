@@ -242,7 +242,7 @@ class MultiPassPlan:
         phase_scan:BodyScan = BodyScan(tree, parameter_names_of(origin),
                                        receiver_param=getattr(self.kernel,
                                                               "_self_param", None)
-                                       or None)
+                                       or None, origin=origin)
         allocator:NameAllocator = NameAllocator(set(phase_scan.all_names)
                                                 | set(rule_table.INJECTS))
         gradient_of:Dict[str, str] = {name_: allocator.fresh(f"_g_{name_}_{index}")

@@ -23,6 +23,7 @@ __all__ = [
     "allocate",
     "free",
     "to_device",
+    "copy_into",
     "to_host",
     "synchronize",
     "create_handle",
@@ -56,6 +57,7 @@ from ._wrappers_common import (
     set_stream,
     synchronize,
     to_device,
+    copy_into,
     to_host,
 )
 from ._wrappers_blas import (

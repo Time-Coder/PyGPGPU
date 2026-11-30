@@ -4,10 +4,12 @@ from __future__ import annotations
 import ast
 from typing import Dict, List, Optional, Set, Tuple
 
+from ..kernel.builtin_registry import builtin_name_of
 from ..kernel.translator.dispatch_domain import (
     _is_magic_loop_stmt,
     _parameter_names_of,
 )
+from .ast_support import resolve_callee
 
 
 class BodyScan:
@@ -20,9 +22,16 @@ class BodyScan:
     """
 
     def __init__(self, tree:ast.FunctionDef, params:List[str],
-                 receiver_param:Optional[str]=None):
+                 receiver_param:Optional[str]=None,
+                 origin:Optional[object]=None):
         self.params:List[str] = list(params)
         self.param_set:Set[str] = set(params) | ({receiver_param} if receiver_param else set())
+        # The decorated function the tree came from: what `resolve_callee` needs to turn a
+        # callee's spelling into the object it names, so an atomic recognized by OBJECT and
+        # not by name -- an aliased `atomic_add` is the builtin, a user's `get_scale` is
+        # theirs. None keeps the name-spelling fallback (the scan then cannot see through
+        # an alias, which is the same answer the pre-object scan gave).
+        self.origin:Optional[object] = origin
         self.tree:ast.FunctionDef = tree
         self.body:List[ast.stmt] = list(tree.body)
         # The work-item dispatch: the one magic loop a single-phase body carries.
@@ -135,7 +144,7 @@ class BodyScan:
         nodes:List[ast.AST] = [self.tree if self.dispatch is None else self.dispatch]
         counts:Dict[str, int] = {}
         for node in nodes:
-            for sub in walk_skipping_shape(node):
+            for sub in walk_skipping_shape(node, self.origin):
                 if isinstance(sub, ast.Name) and sub.id in self.param_set \
                         and isinstance(sub.ctx, ast.Load):
                     counts[sub.id] = counts.get(sub.id, 0) + 1
@@ -186,12 +195,26 @@ class BodyScan:
         return found
 
     def atomic_calls(self)->List[ast.Call]:
-        """Every `atomic_*` call in the body, in source order."""
+        """Every atomic-builtin call in the body, in source order.
+
+        Recognized by the OBJECT the callee names (`builtin_name_of` over
+        `resolve_callee`), not by the spelling: an aliased `atomic_add` is the builtin,
+        and a user's own `atomic_weight(...)` helper is theirs (it was refused here as an
+        unsupported atomic before, on its name alone). A call whose callee cannot resolve
+        (a local binding, say) is left out, matching the translator's answer for it.
+        """
         found:List[ast.Call] = []
         for sub in ast.walk(self.tree):
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) \
-                    and sub.func.id.startswith("atomic_"):
-                found.append(sub)
+            if not (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name)):
+                continue
+            if self.origin is not None:
+                resolved:object = resolve_callee(self.origin, sub.func)
+                if not str(builtin_name_of(resolved) or "").startswith("atomic_"):
+                    continue
+            else:
+                if not sub.func.id.startswith("atomic_"):
+                    continue
+            found.append(sub)
         return found
 
     def returns(self)->List[ast.Return]:
@@ -222,20 +245,23 @@ class BodyScan:
         for stmt in self.body:
             if not self.is_host_statement(stmt):
                 continue
-            for sub in walk_skipping_shape(stmt):
+            for sub in walk_skipping_shape(stmt, self.origin):
                 if isinstance(sub, ast.Name) and sub.id in wrt \
                         and isinstance(sub.ctx, ast.Load):
                     return sub
         return None
 
 
-def walk_skipping_shape(node:ast.AST):
+def walk_skipping_shape(node:ast.AST, origin:Optional[object]=None):
     """The subtree of ``node``, with every ``<expr>.shape`` metadata access pruned.
 
     A `.shape` read is a fact about the launch geometry, not a value read, so both the
     value-read counts and the host-region refusals prune the whole attribute subtree --
     `ast.walk` would descend into the attribute it skipped and count the array name under
-    it, which is exactly the read that never happens.
+    it, which is exactly the read that never happens. When ``origin`` is given, an atomic
+    call is also recognized by the OBJECT its callee names (`builtin_name_of`), not by
+    the spelling -- the same rule `atomic_calls` follows; the aliased form's first
+    argument then stays a write instead of being counted as a read of the loss.
     """
     todo:List[ast.AST] = [node]
     while todo:
@@ -250,7 +276,8 @@ def walk_skipping_shape(node:ast.AST):
             yield current
             todo.append(current.slice)
             continue
-        if isinstance(current, ast.Call) and isinstance(current.func, ast.Name)                 and current.func.id.startswith("atomic_") and current.args:
+        if isinstance(current, ast.Call) and isinstance(current.func, ast.Name) \
+                and current.args and _call_is_atomic_builtin(current, origin):
             # An atomic's first argument is the slot the update lands in: a write, not a
             # read -- counting it would refuse the loss accumulation as a mid-flight read
             # of the loss. The payload arguments still walk (`atomic_add(a, i, x[i]*v)`).
@@ -260,6 +287,15 @@ def walk_skipping_shape(node:ast.AST):
             continue
         yield current
         todo.extend(ast.iter_child_nodes(current))
+
+
+def _call_is_atomic_builtin(call_node:ast.Call, origin:Optional[object])->bool:
+    """True when the call invokes one of the package's atomic builtins, by object."""
+    if origin is None:
+        return call_node.func.id.startswith("atomic_")  # type: ignore[union-attr]
+    from ..kernel.builtin_registry import builtin_name_of
+    resolved:object = resolve_callee(origin, call_node.func)
+    return str(builtin_name_of(resolved) or "").startswith("atomic_")
 
 
 def _assign_targets(stmt:ast.stmt)->List[ast.expr]:

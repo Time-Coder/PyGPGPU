@@ -48,7 +48,15 @@ def vecops():
     if _EXAMPLES_DIR not in sys.path:
         sys.path.insert(0, _EXAMPLES_DIR)
     kernel_import.install()
-    return importlib.import_module("kernel_import.vecops")
+    try:
+        return importlib.import_module("kernel_import.vecops")
+    finally:
+        # The hook is process-global; leaving it installed would make every later
+        # test module's imports flow through it (a merged `.cu` import the suite
+        # never asked for, and a second `install()` in another module would then
+        # re-register over this one). The imported module stays cached in
+        # sys.modules, which is the point of the module-scoped fixture.
+        kernel_import.uninstall()
 
 
 def test_same_sources_resolve_per_backend(vecops):

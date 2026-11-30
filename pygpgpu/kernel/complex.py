@@ -229,7 +229,10 @@ def is_complex_record(dtype:object) -> bool:
 
 def _record_width(dtype:np.dtype) -> Optional[str]:
     """The complex dtype name (`complex64` / `complex128`) a record's parts describe."""
-    width:str = np.dtype(dtype.fields[_MEMBERS[0]][0]).name
+    fields = dtype.fields
+    if fields is None:
+        return None
+    width:str = np.dtype(fields[_MEMBERS[0]][0]).name
     return {"float32": "complex64", "float64": "complex128"}.get(width)
 
 

@@ -7,6 +7,8 @@
 # callee resolves to an object that has a rule, never because its spelling matches.
 from __future__ import annotations
 
+from typing import Dict
+
 import ast
 import builtins as _py
 import math as _math
@@ -29,7 +31,7 @@ from . import DiffRule, refuse, register
 # The names the partial expressions may spell, mapped to the objects they must resolve to.
 # The adjoint namespace gets all of them (under mangled spellings, so a user's own `sqrt`
 # helper cannot shadow one), so a rule works whether or not the user's module imported it.
-INJECTS:dict = {
+INJECTS:Dict[str, object] = {
     "sqrt": _vf.sqrt, "exp": _vf.exp, "exp2": _vf.exp2, "log": _vf.log,
     "sin": _vf.sin, "cos": _vf.cos, "tanh": _vf.tanh, "sign": _vf.sign,
     "rint": _sci.rint, "trunc": _math.trunc,
@@ -272,6 +274,13 @@ _one(_math.fabs, lambda a: _F("sign")(_u(a)))
 _one(_vf.fabs, lambda a: _F("sign")(_u(a)))
 _one(_np.abs, lambda a: _F("sign")(_u(a)))
 _one(_py.abs, lambda a: _F("sign")(_u(a)))
+# `sign` answers the zero partial: it is piecewise-constant like `floor`/`step`, but
+# numpy's own convention is sign'(x) = 0 a.e. (numpy.gradient does the same), and the
+# break set {0} is where every piecewise rule is undefined anyway -- so a zero answer
+# is the convention, not a wrong number. `floor`/`ceil`/`step` are still REFUSED: their
+# breaks are generally reachable (`floor(x)` jumps at every integer), while `sign`'s
+# single break is measure-zero and a kernel body reaching it exactly usually means a
+# comparison the walk refuses upstream. The asymmetry is deliberate.
 _one(_vf.sign, lambda a: _c(0.0))
 def _minmax(a):
     return [(_u(a) <= _v(a)), (_v(a) < _u(a))]

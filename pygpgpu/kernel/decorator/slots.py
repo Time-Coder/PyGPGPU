@@ -33,7 +33,10 @@ def _outer_scope_value(raw:object, t:DeviceType)->object:
     if t in ("c64", "c128"):
         # A complex value comes back as a complex number, never as the record the buffer
         # holds: the caller assigned a `complex`, so that is what the scope gets again.
-        return complex(raw)
+        # The buffer element already IS a numpy complex scalar (`np.complex64(5+6j)`) --
+        # the c64 slot's buffer is a complex array -- so this is the record-to-complex
+        # conversion numpy performs on the read, not a numeric cast of an unknown.
+        return complex(raw)  # ty: ignore[no-matching-overload]
     return float(raw)
 
 

@@ -179,7 +179,19 @@ class HipCompiler:
             if self.print_info:
                 print(f"compiling {parser.base_name} for {arch} ... ", end="", flush=True)
 
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            except subprocess.TimeoutExpired as expired:
+                # A hung compiler must fail the launch, not hang the caller (and a test
+                # suite with it): clang gets five minutes, and the timeout's own output
+                # carries whatever clang printed before it stalled.
+                message = ((expired.stderr or b"") + (expired.stdout or b""))
+                if isinstance(message, bytes):
+                    message = message.decode("utf-8", errors="replace")
+                text:str = message[-2000:]
+                raise RuntimeError(
+                    f"HIP compilation timed out after 300s for {arch} "
+                    f"(clang: {self.clang_path()}):" + chr(10) + text) from None
             if result.returncode != 0:
                 if self.print_info:
                     print("error.", flush=True)

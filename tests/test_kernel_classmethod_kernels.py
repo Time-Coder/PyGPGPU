@@ -78,11 +78,6 @@ def test_the_class_is_the_receiver(bound, runner):
 
 
 def test_the_generated_signature_names_cls(gpu_backend):
-    # The hip backend's shared cache directory is polluted by other modules' sources
-    # (the reader below picks the newest file in it), so the source shape is pinned
-    # where the cache directory is stable. The shape itself is backend-neutral.
-    if gpu_backend == "hip":
-        pytest.skip("the hip cache directory mixes other modules' sources")
     out = np.zeros(4, dtype=np.float32)
     source = _source_of(_bracketable(_Counter.scale), out, backend=gpu_backend)
     assert re.search(r"\w+\* cls", source), source
@@ -91,18 +86,26 @@ def test_the_generated_signature_names_cls(gpu_backend):
 
 def _source_of(bound, *args, backend:str):
     # A bracketed launch writes the generated source; the cache directory the kernel
-    # owns is the cheapest place to read it back from.
+    # owns is the cheapest place to read it back from. The file is chosen by the
+    # KERNEL'S OWN c_name, not by "newest in the directory": the directory carries
+    # every kernel this module's process compiled (the cache is shared by name), and
+    # a newest-file read raced whatever compiled before this test ran -- which is
+    # why the hip backend used to skip here.
     inner = getattr(bound, "__func__", bound)
     cache_dir = inner._cache_dir(backend)
     import glob
     import pathlib
+    import re as _re
     import shutil
     shutil.rmtree(cache_dir, ignore_errors=True)
     bound[backend](*args)
     extension = {"cuda": "cu", "opencl": "cl", "hip": "hip", "metal": "metal"}[backend]
     files = sorted(glob.glob(f"{cache_dir}/*.{extension}"))
     assert files, f"no generated source under {cache_dir}"
-    newest = max(files, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
+    stem = _re.sub(r"\W+", "_", inner.__name__)
+    owned = [path for path in files if stem in pathlib.Path(path).name]
+    picks = owned or files
+    newest = max(picks, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
     return pathlib.Path(newest).read_text(encoding="utf-8")
 
 

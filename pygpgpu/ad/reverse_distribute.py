@@ -31,9 +31,11 @@ from .forward import _root_name
 from .operator_rules import OperatorRefusal, binop_partials, unaryop_partials
 from . import rules as rule_table
 
-# A contribution target: a gradient buffer (param name, index expressions) or a register
-# slot (its name). Grouped and committed per statement, never emitted mid-walk.
-Contribution = Tuple[Tuple[str, object], ast.expr]
+# A contribution's payload is the cotangent expression; the TARGET is one of two shapes,
+# discriminated by the leading tag:
+BufferTarget = Tuple[str, str, ast.expr]     # ("buffer", gradient param name, index expr)
+SlotTarget = Tuple[str, str]                 # ("slot", the register's name)
+Contribution = Tuple[object, ast.expr]       # (BufferTarget | SlotTarget, cotangent)
 
 # Where the cotangent of the kernel's answer comes from, and how it is spelled.
 SEED_ONE = "one"            # k.grad: the loss is THE number, its cotangent is 1.0

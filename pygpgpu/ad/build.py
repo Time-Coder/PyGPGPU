@@ -107,7 +107,8 @@ def _scan_of(kernel:object, tree:Optional[ast.FunctionDef] = None)->BodyScan:
     if tree is None:
         tree = _origin_tree(origin)
     return BodyScan(tree, parameter_names_of(origin),
-                    receiver_param=getattr(kernel, "_self_param", None) or None)
+                    receiver_param=getattr(kernel, "_self_param", None) or None,
+                    origin=origin)
 
 
 def _check_tracked_members(form:"_ADForm",

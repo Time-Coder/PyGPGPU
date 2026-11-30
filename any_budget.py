@@ -33,7 +33,7 @@ from typing import Dict, List, Tuple
 
 #: The ceiling on the hand-written `Any` annotations. It is the count the tree carries
 #: today; a new one has to be paid for by removing an old one.
-BUDGET: int = 85
+BUDGET: int = 70
 
 #: The kinds of file the budget covers.
 SUFFIXES: Tuple[str, ...] = (".py",)
@@ -136,14 +136,17 @@ def walk_file(path: str) -> List[Tuple[int, str, int]]:
             if node.annotation is not None and mentions_any(node.annotation):
                 record(node.annotation, node.lineno)
         elif isinstance(node, ast.Assign):
-            # a type alias: `X = Union[..., Any]`
-            for element in ast.walk(node.value):
-                if isinstance(element, (ast.Tuple, ast.List)):
-                    for inner in element.elts:
-                        if mentions_any(inner):
-                            record(inner, node.lineno)
-                elif mentions_any(element):
-                    record(element, node.lineno)
+            # A type alias: `X = Union[..., Any]`. The value's TOP-LEVEL shape only --
+            # ast.walk here used to descend into nested tuples, so one alias recorded
+            # each `Any` once per nesting level and one `constants.py` alias consumed
+            # ~5 slots instead of its real count. A Union of a Union is still one
+            # annotation; its Any mentions are counted once, by the outermost record.
+            if isinstance(node.value, (ast.Tuple, ast.List)):
+                for inner in node.value.elts:
+                    if mentions_any(inner):
+                        record(inner, node.lineno)
+            elif mentions_any(node.value):
+                record(node.value, node.lineno)
     return found
 
 

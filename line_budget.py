@@ -52,16 +52,13 @@ EXEMPT_FRAGMENTS: Tuple[str, ...] = (
 EXEMPT_EXTENSIONS: Tuple[str, ...] = (".pyi",)
 
 # The backlog: file -> (recorded line count, why it is still over the ceiling).
-# Removing an entry is the act of finishing that split.
-ALLOWLIST: Dict[str, Tuple[int, str]] = {
-    "pygpgpu/kernel/decorator/__init__.py": (330, "wave 2 done: the class is assembled from subject mixins (plan 5.2)"),
-    "pygpgpu/kernel/include/complex.h": (1064, "device header; split last (plan 5.3)"),
-    "pygpgpu/opencl/driver/clinfo.py": (1940, "phase 5 - data modules (plan 5.4.1)"),
-    "pygpgpu/cuda/driver/cuinfo.py": (935, "phase 5 - data modules (plan 5.4.1)"),
-    "pygpgpu/cuda/oop/program_parser/struct_builder.py": (280, "phase 5 - struct-builder mixin (plan 5.4.2)"),
-    "pygpgpu/hip/oop/program_parser/struct_builder.py": (280, "phase 5 - struct-builder mixin (plan 5.4.2)"),
-    "pygpgpu/opencl/oop/program_parser/struct_builder.py": (266, "phase 5 - struct-builder mixin (plan 5.4.2)"),
-}
+# Removing an entry is the act of finishing that split. EMPTY as of 2026-11-30: every
+# file the old entries named was split or slimmed below the ceiling (the struct-builder
+# mixins, the clinfo/cuinfo data modules, the complex.h split all landed), so the
+# allowlist starts clean -- and a file over the ceiling now has nowhere to hide.
+# The check below flags a STALE entry (its file back under the ceiling), so an entry
+# only earns its place while the file is actually over.
+ALLOWLIST: Dict[str, Tuple[int, str]] = {}
 
 
 def source_files(root: str) -> Iterator[Tuple[str, str]]:
@@ -128,11 +125,20 @@ def main(argv: List[str]) -> int:
         print("\nFAILED: the backlog is the ALLOWLIST below in this script.")
         return 1
 
+    # An entry can go stale two ways: the file is gone, or the split landed and the
+    # file is back under the ceiling. Both mean the entry should be removed -- the
+    # first was silent before (a check that only fired for missing files), so the
+    # allowlist could accrete entries for files long since split. Both now fail.
     stale: List[str] = [name for name in ALLOWLIST if not os.path.isfile(os.path.join(root, name))]
-    if stale:
-        print("\nallowlist entries for files that no longer exist (remove them):")
-        for name in sorted(stale):
+    under:List[str] = [name for name, (recorded, _why) in ALLOWLIST.items()
+                       if name not in stale
+                       and line_count(os.path.join(root, name)) <= CEILING]
+    problems:List[str] = sorted(stale) + sorted(under)
+    if problems:
+        print("\nallowlist entries to remove (the file is gone, or back under the ceiling):")
+        for name in problems:
             print("  " + name)
+        return 1
 
     print("OK")
     return 0

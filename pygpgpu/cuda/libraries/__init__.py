@@ -85,10 +85,10 @@ def init_all()->None:
 # this package, because the wrappers need the CUDA driver (and therefore start its
 # background initialization), and a caller who only wants the raw entry points
 # should not pay for that.
-_WRAPPER_NAMES:List[str] = [
-    "gemm", "lt_gemm", "axpy", "scal", "dot", "rfft", "irfft", "csrmv",
-    "ensure_context", "allocate", "free", "to_device", "to_host", "synchronize",
-]
+# Derived from the wrappers package's own __all__, not a hand copy: a wrapper added
+# there is proxied here, and the two lists cannot drift (the kernel_import/tables
+# pattern -- the vocabulary lives where it is implemented).
+_WRAPPER_NAMES:List[str] = list(importlib.import_module(".wrappers", __package__).__all__)
 
 
 def __getattr__(name:str)->object:

@@ -62,6 +62,11 @@ from .hipfft import HIPFFT
 from .hipsolver import HIPSOLVER
 from .hipsparse import HIPSPARSE
 
+# Derived from the wrappers package's own __all__, not a hand copy (the CUDA side's
+# pattern): a wrapper added there is proxied here, and the two lists cannot drift.
+_WRAPPER_NAMES:List[str] = list(
+    importlib.import_module(".wrappers", __package__).__all__)
+
 __all__ = [
     "HIPBLAS",
     "HIPBLASLt",
@@ -89,23 +94,9 @@ __all__ = [
     "hipsolverStatus_t",
     "library_names",
     "driver_for",
-    # the numpy-friendly wrappers, imported on first use
-    "ensure_context",
-    "allocate",
-    "free",
-    "to_device",
-    "to_host",
-    "synchronize",
-    "create_handle",
-    "destroy_handle",
-    "set_stream",
-    "gemm",
-    "lt_gemm",
-    "axpy",
-    "scal",
-    "dot",
-    "rfft",
-    "irfft",
+    # the numpy-friendly wrappers, imported on first use (the names live in
+    # _WRAPPER_NAMES below, derived from the wrappers package)
+    *_WRAPPER_NAMES,
 ]
 
 
@@ -136,11 +127,6 @@ def driver_for(name:str)->type:
 # The wrappers are imported on demand rather than at the import of this package, because
 # they need the HIP driver (and therefore start its background initialization), and a
 # caller who only wants the raw entry points should not pay for that.
-_WRAPPER_NAMES:List[str] = [
-    "ensure_context", "allocate", "free", "to_device", "to_host", "synchronize",
-    "create_handle", "destroy_handle", "set_stream",
-    "gemm", "lt_gemm", "axpy", "scal", "dot", "rfft", "irfft",
-]
 
 
 def __getattr__(name:str)->object:
