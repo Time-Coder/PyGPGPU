@@ -1,17 +1,28 @@
-# Tier-0 CI: zero hardware, the widest guard this repo has.
+# Tier-0 CI: the widest guard this repo has.
 #
-# A GPU-less runner still executes the interpreter backend plus every host-side
-# structural suite -- the Metal codegen and launch-path pins, the driver and library
-# signature tables, the genvec golden values, the probe order, the config and cache
-# contracts -- which is the majority of the suite and every codegen table that
-# previously had no machine watching it but the author's. Device runs stay on the
-# hardware runners (Tier 1); those set PYGPGPU_REQUIRE_DEVICE=1, which turns the
-# device-presence floor (tests/test_device_presence.py) into a hard failure when a
-# runner's GPU disappears, instead of a green, all-skipped report.
+# Every job here is GPU-less by GitHub's design: the hosted runners have no graphics
+# hardware, so the device-parameterized tests skip everywhere (conftest prints which
+# backends were probed, so an all-skipped run is visible as such). What the tier
+# watches instead is everything the device does NOT decide: the interpreter backend,
+# the Metal codegen and launch-path pins, the driver and library signature tables,
+# the genvec golden values, the probe order, the config and cache contracts. Device
+# runs stay on the hardware runners (Tier 1); those set PYGPGPU_REQUIRE_DEVICE=1,
+# which turns the device-presence floor (tests/test_device_presence.py) into a hard
+# failure when a runner's GPU disappears, instead of a green, all-skipped report.
 #
-# The dev extra bundles PySide6 and scikit-image for the example scripts; the one
-# test that touches PySide6 uses `pytest.importorskip`, so Tier-0 installs only what
-# the suite itself needs and that GUI test skips.
+# The matrix covers the three operating systems and two maintained Python lines:
+# - ubuntu + windows at 3.12 are the primary pair (the author's references);
+# - macOS (arm64, an M1) exists for the platform differences the other two cannot
+#   see -- the Metal-first probe order, the darwin path handling -- AND for Metal
+#   itself: `macos-14` is real Apple silicon, `MTLCreateSystemDefaultDevice` returns
+#   a device there, so `pygpgpu.metal` probes available and the Metal smoke runs
+#   against a real GPU. This is the one hosted runner where a device backend is
+#   exercised rather than skipped.
+# - 3.13 at ubuntu-only is the "newer interpreter" line: one extra cell, cheap,
+#   catching a 3.13-only stdlib change before a user does.
+# The dev extra bundles PySide6 and scikit-image for the example scripts; the tests
+# that touch them use `pytest.importorskip`, so CI installs only what the suite
+# itself needs and those tests skip.
 name: check
 
 on:
@@ -22,25 +33,69 @@ on:
 
 jobs:
   check:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }} / ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          # The primary pair: full check + full suite.
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+          # macOS on Apple silicon: the Metal-first probe order, and the one real
+          # GPU device backend a hosted runner can exercise (Metal's smoke path).
+          - os: macos-14
+            python-version: "3.12"
+          # One newer-interpreter cell: the next line after the maintained pair.
+          - os: ubuntu-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
       - name: Install the package and the dev tools
         run: |
           python -m pip install -e .
           python -m pip install "pytest>=8" "ruff>=0.9" "ty>=0.0.60"
       - name: Whole-repo check (ruff, ty, the three budgets)
+        # ruff and ty are version-sensitive tools; pinning the whole-repo check to
+        # the primary pair keeps one canonical verdict instead of four that can
+        # drift apart across OS/toolchain builds. The suite (next step) runs
+        # everywhere.
+        if: matrix.os != 'macos-14' && matrix.python-version == '3.12'
         run: python check.py
       - name: Test suite (python backend + host-side structural suites)
         run: python -m pytest tests -q
+
+  metal-smoke:
+    # Metal on real Apple silicon, exercised on purpose rather than skipped.
+    #
+    # The `check` job's macOS cell already runs the whole suite (Metal's codegen
+    # pins run on every OS; on macOS the device-parameterized Metal tests resolve
+    # a real device and run for real). This job adds what the suite does not carry:
+    # the repo's own Metal end-to-end tour (examples/18_metal_device_check.py),
+    # whose exit code is the contract -- 0 every check passed, 1 a check ran and
+    # failed, 2 no device (which on an M1 runner would itself be a regression,
+    # so it fails too).
+    name: metal on apple silicon (macos-14)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the package
+        run: python -m pip install -e .
+      - name: Metal end-to-end tour (exit 0 = every check passed on a real device)
+        run: python examples/18_metal_device_check.py
+      - name: The numbered tours on Metal (the default-probe scripts pick it first on darwin)
+        run: |
+          python examples/01_basic_kernel.py
+          python examples/09_reduction.py
+          python examples/11_returns_and_scope.py
 
   py37-floor:
     # The 3.7 floor is declared (requires-python) and was tested by the author, but the
@@ -73,4 +128,3 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e .
           python -c "import pygpgpu; from pygpgpu.kernel import kernel; print('3.7 import ok')"
           python -m compileall -q pygpgpu
-
