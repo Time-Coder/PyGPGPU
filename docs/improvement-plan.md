@@ -396,7 +396,15 @@ Line numbers are current as of this date.
   factory's dynamic base, annotated at each site as the pattern's known cost.)**
 - Mixin shared-state contract (FunctionTranslator composes 40 mixins / ~495 distinct
   `self.*` attribute names with no declared contract between them).
-- Evaluate isolating pygf's process-wide numpy.array patch.
+- ~~Evaluate isolating pygf's process-wide numpy.array patch~~ **Closed as
+  not-fixable (2026-11-30, author's finding)**: the patch was attempted and cannot be
+  removed -- numpy has no construction-time dispatch hook. `__array__` covers
+  instance-to-ndarray only; it never fires for `np.array([v1, v2])` (a sequence of
+  vectors), for the VectorArray view whose *elements* must stay vector instances, or
+  for the constructor-level dtype decisions pygf needs. Replacing `numpy.array`
+  process-wide is the only place those can be intercepted, so the patch stays, and
+  the mitigation is the disclosure already shipped (the README third-party section,
+  which documents the side effect for users).
 - Wire `examples/` into pytest behind `gpu_backend`.
 
 ## Observed, not yet chased
