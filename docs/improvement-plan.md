@@ -380,6 +380,20 @@ Line numbers are current as of this date.
 
 ### Long term
 - CUDA/HIP oop convergence to one implementation with per-backend difference points.
+  **(Phase 1 landed 2026-11-30: `pygpgpu/cudahip/` carries factory-built shared
+  implementations for the four highest-similarity files -- `buffer_impl.py` (was 97%
+  identical), `mem_object_impl.py` (94%), `kernel_support_impl.py` (91%),
+  `kernel_async_impl.py` (89%) -- and each backend's module is now a binding that passes
+  its driver object, its runtime's real entry-point names, its id type, and its object
+  base. `cuobject`/`hipobject` (90%) and `_kernel_launch.py` (88%) stay per backend on
+  purpose: their remaining diffs are real behavior (the destroy-swallow in
+  `CUObject._release`, the `no_cached_info` tables, CUDA's enum-wrapped success codes vs
+  HIP's plain ints, `seen_arrays` present only in CUDA's `_process_arg`), where a shared
+  body would trade readable per-backend semantics for symbol indirection.
+  `_kernel_args.py` (65%) and `_kernel_pack.py` (70%) keep CUDA's texture/surface paths.
+  Net: ~450 lines of hand-kept duplicate removed; the next cross-backend fix in these
+  four files is a one-file edit. ty reports four `unsupported-base` warnings -- the
+  factory's dynamic base, annotated at each site as the pattern's known cost.)**
 - Mixin shared-state contract (FunctionTranslator composes 40 mixins / ~495 distinct
   `self.*` attribute names with no declared contract between them).
 - Evaluate isolating pygf's process-wide numpy.array patch.
