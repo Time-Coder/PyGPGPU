@@ -2,12 +2,14 @@
 
 A launch binds the argument buffers by index, sets the pipeline state, dispatches
 the threadgroups, and commits the command buffer. The synchronous call waits for it
-(`waitUntilCompleted`) and copies the written arguments back inline; an asynchronous
-call (`submit`/`async_call`) returns a future at once, and a poller watches the
-command buffer's `status` until the work is done -- Metal reports completion through
-the command buffer's status, not through a separate event object. Metal's command
-queue is serial, so a multi-pass body's consecutive launches run in order with the
-arrays staying on the device between them, exactly as the other backends' streams do.
+(`waitUntilCompleted`) and copies the written arguments back inline; `launch()` returns
+a future at once, and the context's completion watcher polls the command buffer's
+`status` until the work is done -- Metal reports completion through the command
+buffer's status, not through a separate event object.
+
+Each launch takes a queue from the context's pool (`../queue_pool.py`), so two launches
+may run on two queues and overlap, exactly as they do on the other backends' streams. A
+multi-pass body's passes are ordered by its own completion chain, not by a shared queue.
 
 The work size is CUDA's pair, `(blocks_per_grid, threads_per_block)`, as AGENTS.md
 requires of every backend: `blocks` is literally the threadgroup count and
@@ -38,22 +40,17 @@ Two bindings are Metal's own and are load-bearing:
 # `Kernel = MetalKernel`, the dispatch selector tuple, and the release sequence.
 from __future__ import annotations
 import ctypes
-import concurrent.futures
-import threading
-import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import numpy as np
 from ...driver.metal import MetaMetal
 from ...driver.metal import _wait_ready
-from .copyback import (_MTCOMMAND_BUFFER_STATUS_COMPLETED, _POLL_INTERVAL,
-                      _finish_buffer)
+from .copyback import _finish_buffer
 from ...driver.objc import ObjC
-from ....utils import settle_future
+from ....futures import Future
 
 if TYPE_CHECKING:
-    import asyncio
-
     from ..buffer import Buffer
+    from ..context import CommandQueue
     from ..program import Program
     from ..program_info import ArgInfo
 
@@ -187,9 +184,10 @@ class MetalKernel:
                 if not getattr(self.args[name], "dispatch_supplied", False)
                 and getattr(self.args[name], "address", None) != "local"]
 
-    def _bind_args(self, args:Tuple[object, ...],
-                   kwargs:Dict[str, object])->Tuple[List[BoundEntry],
-                                                    List[Tuple["Buffer", object, object]]]:
+    def _bind_args(self, args:Tuple[object, ...], kwargs:Dict[str, object],
+                   cmd_queue:"CommandQueue"
+                   )->Tuple[List[BoundEntry],
+                            List[Tuple["Buffer", object, object]]]:
         """Upload every host-bound argument, paired with its index and its kind.
 
         Answers `(bound, entries)`. Each `bound` entry is `(index, value, is_buffer)`:
@@ -199,9 +197,14 @@ class MetalKernel:
         `(buffer, host_value, need_read_back)` per pointer argument, for the
         completion's copy-backs and claim releases.
 
+        `cmd_queue` is the queue **this launch** runs on, and it is a parameter for
+        that reason: the buffer an argument binds to is the context's, but the copy
+        that fills it travels on the launch's own channel, so a pool with several
+        queues must not read the binding queue off the context.
+
         The entries travel with the launch -- they are this method's answer, never
         state on the kernel -- because two launches of one kernel (two threads, or a
-        caller still reading a future while the next `submit()` starts) must not
+        caller still reading a future while the next `launch()` starts) must not
         overwrite each other's list.
 
         The buffer/bytes distinction is load-bearing, not stylistic: a scalar kernel
@@ -248,8 +251,7 @@ class MetalKernel:
                             f"{type(argument).__name__}")
                     if self.type_checked:
                         arg_info.check_type(argument)
-                    buffer, _event = arg_info.use_buffer(
-                        self._program.context.command_queue, argument)
+                    buffer, _event = arg_info.use_buffer(cmd_queue, argument)
                     # The flag travels with the buffer rather than being re-derived from
                     # `buffer.kernel_flags` after the launch: `need_read_back` is the
                     # shared `ArgInfo` contract every backend reads, and a second
@@ -277,18 +279,9 @@ class MetalKernel:
     def __call__(self, *args:object, **kwargs:object)->None:
         self.__getitem__(None)(*args, **kwargs)
 
-    def submit(self, *args:object, **kwargs:object)->concurrent.futures.Future:
-        """Launch without waiting, returning a ``concurrent.futures.Future``."""
-        return self.__getitem__(None)._launch_async(
-            args, kwargs, concurrent.futures.Future)
-
-    def async_call(self, *args:object, **kwargs:object)->"asyncio.Future":
-        """Launch without waiting, returning an ``asyncio.Future`` to ``await``."""
-        import asyncio
-
-        from ....utils import _asyncio_future_of
-        return self.__getitem__(None)._launch_async(
-            args, kwargs, lambda: _asyncio_future_of(asyncio))
+    def launch(self, *args:object, **kwargs:object)->Future:
+        """Launch without waiting; the future settles once the copy-backs have run."""
+        return self.__getitem__(None).launch(*args, **kwargs)
 
 
 

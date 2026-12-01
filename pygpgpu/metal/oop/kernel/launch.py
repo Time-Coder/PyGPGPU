@@ -1,37 +1,36 @@
 """The launch made on a Metal entry point.
 
 `BoundKernel` is what a caller holds after `kernel[work_sizes]`: the kernel plus its fixed
-work size. It owns the three things a launch does -- bind and encode, commit and wait (or
-hand the wait to a poller), and copy the written arguments home -- and it is the module's
-subject because every path through it is about one of those three.
+work size. It owns the two things a launch does -- bind and encode, and commit -- and the
+blocking call waits here (`waitUntilCompleted`) and copies back on the calling thread.
 
-The synchronous `__call__` waits inline (`waitUntilCompleted`) and copies back on the
-calling thread. `submit`/`async_call` commit and return a future at once, and a poller
-thread watches the command buffer's `status` until the work is done, because Metal reports
-completion through that status rather than through a separate event object.
+The non-blocking half (`launch()`, the deferred form, and how a commit completes) lives in
+`launch_async.py`, mixed into this class. Splitting them keeps each module to one subject:
+what a launch *is*, and what happens to it after the caller has walked away.
+
+Neither half owns a queue. A launch takes one from the context's pool, which is what
+decides whether it overlaps another launch (see `../queue_pool.py`); a blocking call
+returns its queue when the command buffer has finished, and a non-blocking one returns it
+from the completion that finishes the launch.
 """
 from __future__ import annotations
 
 import ctypes
-import concurrent.futures
-import threading
-import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from ...driver.metal import MetaMetal, _wait_ready
 from ...driver.objc import ObjC
-from .copyback import (_MTCOMMAND_BUFFER_STATUS_COMPLETED, _POLL_INTERVAL,
-                       _finish_buffer)
+from .copyback import _finish_buffer
+from .launch_async import _Entries, _BoundKernelAsyncMixin
 from .scalars import BoundEntry, Extents, MTLSize, _axis_extents, _mtl_size
 
 if TYPE_CHECKING:
-    import asyncio
-
     from ..buffer import Buffer
+    from ..context import CommandQueue
     from . import MetalKernel
 
 
-class BoundKernel:
+class BoundKernel(_BoundKernelAsyncMixin):
     """A kernel with its work size fixed: the object a launch is made on."""
 
     def __init__(self, kernel:"MetalKernel",
@@ -39,62 +38,62 @@ class BoundKernel:
         self._kernel = kernel
         self._work_sizes = work_sizes
 
-    def submit(self, *args:object, **kwargs:object)->concurrent.futures.Future:
-        """Launch without waiting, returning a ``concurrent.futures.Future``.
-
-        The bracket form `k["metal"].submit(...)` reaches the launch through this
-        object -- the same surface the other backends' `Kernel.__getitem__`
-        answers -- so the two future styles have to forward from here as well.
-        """
-        return self._launch_async(args, kwargs, concurrent.futures.Future)
-
-    def async_call(self, *args:object, **kwargs:object)->"asyncio.Future":
-        """Launch without waiting, returning an ``asyncio.Future`` to ``await``."""
-        import asyncio
-
-        from ....utils import _asyncio_future_of
-        return self._launch_async(
-            args, kwargs, lambda: _asyncio_future_of(asyncio))
-
     def __call__(self, *args:object, **kwargs:object)->None:
-        """The synchronous launch: encode, commit, wait, copy back, release."""
+        """The synchronous launch: take a queue, encode, commit, wait, copy back."""
         _wait_ready()
         kernel = self._kernel
-        bound, entries = kernel._bind_args(args, kwargs)
-
-        command_buffer:int = kernel.program.context.command_queue.new_command_buffer()
+        context = kernel.program.context
+        completion = context.completion
+        queue: "CommandQueue" = context.get_sync_queue()
+        entries:List[Tuple["Buffer", object, object]] = []
+        # Counted before the command buffer exists: a concurrent `sync()` must not
+        # answer "nothing in flight" while this thread is about to bind the
+        # caller's arrays. A blocking launch is not watched (it waits for its own
+        # buffer), so the counter is how `sync()` learns about it at all.
+        completion.enter_blocking()
         try:
-            self._encode(command_buffer, bound)
-            self._log_launch(kernel)
-            ObjC.send(command_buffer, "commit", (), ctypes.c_void_p)
-            ObjC.send(command_buffer, "waitUntilCompleted", (), ctypes.c_void_p)
-            # The launch has waited, so the copies back can happen inline. The read-back
-            # flag decides the copy home; the claim serial validates the release.
-            error_obj:int = ObjC.send_ptr(command_buffer, "error")
-            encode_error:Optional[BaseException] = None
-            if error_obj:
-                encode_error = RuntimeError(
-                    f"the metal launch failed: {ObjC.describe(error_obj)}")
-            for buffer, host_value, need, claim in self._claim_entries(entries):
-                _finish_buffer(buffer, host_value, need, encode_error,
-                               claim_serial=claim)
-            if MetaMetal.print_info:
-                # One line per argument copied home, after the copy-backs ran -- the
-                # same per-argument accounting OpenCL's `on_completed` reports.
-                arg_names = list(kernel._args.keys())
-                for index, value, is_buffer in bound:
-                    if is_buffer and kernel._args[arg_names[index]].need_read_back:
-                        print(f"copy data to host for argument "
-                              f"'{arg_names[index]}'", flush=True)
-        except BaseException:
-            # The launch failed before (or while) the copy-backs returned the claims:
-            # hand them back here, or every failed launch leaks its buffers. A claim
-            # a copy-back already returned makes this release a no-op.
-            for buffer, _host_value, _need in entries:
-                buffer.unuse(buffer.claim_serial)
-            raise
+            command_buffer:int = queue.new_command_buffer()
+            try:
+                bound, entries = kernel._bind_args(args, kwargs, queue)
+                self._encode(command_buffer, bound)
+                self._log_launch(kernel)
+                ObjC.send(command_buffer, "commit", (), ctypes.c_void_p)
+                ObjC.send(command_buffer, "waitUntilCompleted", (), ctypes.c_void_p)
+                # The launch has waited, so the copies back can happen inline. The
+                # read-back flag decides the copy home; the claim serial validates the
+                # release.
+                error_obj:int = ObjC.send_ptr(command_buffer, "error")
+                encode_error:Optional[BaseException] = None
+                if error_obj:
+                    encode_error = RuntimeError(
+                        f"the metal launch failed: {ObjC.describe(error_obj)}")
+                for buffer, host_value, need, claim in self._claim_entries(entries):
+                    _finish_buffer(buffer, host_value, need, encode_error,
+                                   claim_serial=claim)
+                if MetaMetal.print_info:
+                    # One line per argument copied home, after the copy-backs ran --
+                    # the same per-argument accounting OpenCL's `on_completed` reports.
+                    arg_names = list(kernel._args.keys())
+                    for index, value, is_buffer in bound:
+                        if is_buffer and kernel._args[arg_names[index]].need_read_back:
+                            print(f"copy data to host for argument "
+                                  f"'{arg_names[index]}'", flush=True)
+            except BaseException:
+                # The launch failed before (or while) the copy-backs returned the
+                # claims: hand them back here, or every failed launch leaks its
+                # buffers. A claim a copy-back already returned makes this release a
+                # no-op.
+                for buffer, _host_value, _need in entries:
+                    buffer.unuse(buffer.claim_serial)
+                raise
+            finally:
+                # The command buffer is this call's own object, and it is released
+                # before the queue goes back -- a queue is never handed out while a
+                # buffer that still names it is alive.
+                ObjC.release(int(command_buffer))
         finally:
-            ObjC.release(int(command_buffer))
+            context.release_sync_queue(queue)
+            completion.exit_blocking()
 
     def _log_launch(self, kernel:"MetalKernel")->None:
         """The launch line the other backends print, when verbose output is on.
@@ -110,79 +109,39 @@ class BoundKernel:
               f"'{kernel.program.context.device.name}') with grid_dim={grid3}, "
               f"block_dim={threads3}", flush=True)
 
-    def _launch_async(self, args:Tuple[object, ...],
-                      kwargs:Dict[str, object], future_type:type)->Any:
-        """Launch without waiting; the future settles when the work has finished.
+    def _prepare(self, queue:"CommandQueue", args:Tuple[object, ...],
+                 kwargs:Dict[str, object]
+                 )->Tuple[int, List[BoundEntry], _Entries]:
+        """Bind the arguments and make the command buffer; nothing is committed yet.
 
-        Metal reports completion through the command buffer's `status`, so a poller
-        thread watches it and settles the future when the buffer completes -- the
-        shape the other backends' stream callbacks give them, reached through the
-        one completion mechanism this driver surface exposes without blocks. An
-        encode-time failure never starts a poller: it settles the future directly.
-        """
-        from ....utils import settle_future
+        Answers `(command_buffer, bound, entries)`: the buffer the completion will
+        watch, one `(index, value, is_buffer)` per host-bound argument for the
+        encoder, and one `(buffer, host_value, need_read_back, claim_serial)` per
+        pointer argument -- the flag decides the copy home, the serial the release
+        must carry so it cannot free a claim the buffer no longer holds
+        (see `Buffer.unuse`).
 
-        future:Any = future_type()
-        try:
-            command_buffer, entries = self._enqueue(args, kwargs)
-        except BaseException as encode_error:
-            settle_future(future, encode_error)
-            return future
-
-        def watch() -> None:
-            try:
-                while ObjC.send_int(command_buffer, "status") \
-                        < _MTCOMMAND_BUFFER_STATUS_COMPLETED:
-                    time.sleep(_POLL_INTERVAL)
-                error_obj:int = ObjC.send_ptr(command_buffer, "error")
-                if error_obj:
-                    raise RuntimeError(
-                        f"the metal launch failed: {ObjC.describe(error_obj)}")
-                for buffer, host_value, need, claim in entries:
-                    _finish_buffer(buffer, host_value, need, claim_serial=claim)
-                settle_future(future)
-            except BaseException as error:
-                # A poller failure still settles the future -- an `await` that never
-                # wakes is a hang -- and returns the claims the copy-backs did not.
-                for buffer, _host_value, _need in entries:
-                    buffer.unuse(buffer.claim_serial)
-                settle_future(future, error)
-            finally:
-                # The buffer's work is done whatever the outcome, so every exit path
-                # releases it.
-                ObjC.release(int(command_buffer))
-
-        threading.Thread(target=watch, name="pygpgpu-metal", daemon=True).start()
-        return future
-
-    def _enqueue(self, args:Tuple[object, ...],
-                 kwargs:Dict[str, object])->Tuple[int, List[Tuple["Buffer", object, object, int]]]:
-        """Bind, encode and commit without waiting; answer what completion needs.
-
-        `(command_buffer, entries)`: the buffer a completion waits on or polls, and
-        one `(buffer, host_value, need_read_back, claim_serial)` per pointer
-        argument -- the flag decides the copy home, the serial the release must
-        carry so it cannot free a claim the buffer no longer holds
-        (see `Buffer.unuse`). An encode-time failure releases the buffer here and
-        re-raises, so a caller's `finally` never sees a half-encoded buffer.
+        The bind comes second, inside the `try` that already owns the command
+        buffer: a refused argument leaves the buffer to be released on the failure
+        path, and `_bind_args` returns the claims it made when it refuses, so a
+        failed launch never leaks a buffer either way.
         """
         _wait_ready()
-        kernel = self._kernel
-        bound, entries = kernel._bind_args(args, kwargs)
-        command_buffer:int = kernel.program.context.command_queue.new_command_buffer()
+        command_buffer:int = queue.new_command_buffer()
         try:
-            self._encode(command_buffer, bound)
-            self._log_launch(kernel)
-            ObjC.send(command_buffer, "commit", (), ctypes.c_void_p)
+            bound, entries = self._kernel._bind_args(args, kwargs, queue)
         except BaseException:
-            # An encode-time failure releases the buffer claims here and re-raises,
-            # so a caller's `finally` never sees a half-encoded buffer -- which is
-            # what this method's contract has always promised.
-            for buffer, _host_value, _need in entries:
-                buffer.unuse(buffer.claim_serial)
+            # `_bind_args` returns the claims it made when it raises, so the buffer
+            # is all this step owns.
             ObjC.release(int(command_buffer))
             raise
-        return command_buffer, self._claim_entries(entries)
+        return command_buffer, bound, self._claim_entries(entries)
+
+    def _commit(self, command_buffer:int, bound:List[BoundEntry])->None:
+        """Encode and commit: the half of a launch that can no longer be undone."""
+        self._encode(command_buffer, bound)
+        self._log_launch(self._kernel)
+        ObjC.send(command_buffer, "commit", (), ctypes.c_void_p)
 
     def _encode(self, command_buffer:int, bound:List[BoundEntry])->None:
         """The encode half of a launch, shared by the synchronous and async paths."""
