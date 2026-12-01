@@ -1,0 +1,215 @@
+# The OpenCL graph executor: one `cl_command_buffer_khr` per plan and device.
+#
+# The extension (`cl_khr_command_buffer`, finalized in OpenCL 3.1.2) records a
+# sequence of commands with `clCommandNDRangeKernelKHR` and replays the whole
+# sequence with ONE `clEnqueueCommandBufferKHR` -- the same
+# instantiate-once/replay-many shape the CUDA and HIP executors give the graph.
+# The plan's edges are the extension's OWN edges: each recorded command answers
+# a `cl_sync_point_khr`, and a dependent command's wait list names the sync
+# points of the commands it must follow -- so the audit's DAG maps onto the
+# recorded order directly, and the replay needs no host ordering at all.
+#
+# This module owns the PER-CALL half: upload every array, enqueue the finalized
+# command buffer once, read every written array back. The RECORDING half (the
+# entry-point resolution, the per-node bindings, the command buffer's
+# construction) lives in graph_record.py, together with the facts probed
+# against a real implementation. One of them decides this module's shape too:
+# without `cl_khr_command_buffer_mutable_dispatch` every scalar a node
+# launches with is BAKED into the recording, so the decorator caches one
+# executor per scalar VALUE on this backend (see _signature_of_frozen) and the
+# upload round only refreshes array CONTENTS -- a recorded command names a
+# `cl_mem` handle, whose bytes change freely.
+from __future__ import annotations
+
+from ctypes import pointer
+from typing import Dict, List, Optional, Tuple
+
+from ... import numpy as gnp
+from ...futures import Future
+from ...graph.plan import GraphPlan
+from ...graph.bindings import _deferred_workers, graph_index_of
+from ..driver import CL
+from ..driver.cltypes import cl_event
+from ..driver.clinfo_sig_command_buffer import ptr_cl_command_queue
+from .command_queue import CommandQueue
+from .context import Context
+from .device import Device
+from .event import Event
+from .graph_record import GraphBuffer, _NodeBinding, record_plan
+
+
+def _deliver(caller: Future, completion: object) -> None:
+    """Mirror one future's outcome onto the caller's."""
+    try:
+        result = completion.result()
+    except BaseException as error:
+        caller.set_exception(error)
+    else:
+        caller.set_result(result)
+
+
+class GraphExecOpenCL:
+    """One recorded OpenCL command buffer, bound to one plan and one device.
+
+    `written_params` is the set of graph parameter indexes at least one node
+    WRITES (the audit's IO facts), which decides the read-back round. The
+    first call's arrays freeze the per-parameter byte counts: a later call
+    with a differently-sized array is a signature change and re-instantiates
+    (the decorator's cache keys on the signature, so it builds a new executor
+    instead of reaching this one). `array_params` is the set of graph
+    parameter indexes that carry ARRAYS -- the fact that decides whether a
+    node argument is a pointer or a scalar carrier.
+    """
+
+    def __init__(self, plan: GraphPlan, context: Context, param_names: List[str],
+                 first_values: Tuple[object, ...], written_params: set,
+                 array_params: set) -> None:
+        self.plan: GraphPlan = plan
+        self.context: Context = context
+        self._first_values: Tuple[object, ...] = first_values
+        self._array_params: set = array_params
+        self._written_by: set = written_params
+        self._bindings: List[_NodeBinding] = []
+        self._array_buffers: Dict[int, GraphBuffer] = {}
+        self._buffer, self._bindings, self._array_buffers, self._entry_points = \
+            record_plan(plan, context, param_names, first_values, array_params)
+
+    def invoke(self, values: Tuple[object, ...], nonblocking: bool) -> object:
+        """One graph call: upload, one enqueue, read back, answer a Future.
+
+        The enqueue runs on the context's asynchronous queue (the same pool
+        every non-blocking launch uses), and the read-backs are queued behind
+        the command buffer on the same queue -- so the completion future
+        settles after every copy has landed, the same contract `Kernel.launch`
+        gives. The blocking spelling waits here: by the time `__call__`
+        answers, every copy has landed and the caller's arrays are current
+        (the same contract `Kernel.__call__` gives, and the read-back
+        callbacks are run on THIS thread, since OpenCL's completion callbacks
+        are not ordered against a queue wait).
+        """
+        device: Device = self.context.devices[0]
+        queue: Optional[CommandQueue] = self.context.get_async_queue(device, blocking=False)
+        if queue is None:
+            # Every pooled queue is in flight: finish the call on a worker,
+            # the same shape the kernel path's _launch_when_free gives. A
+            # blocking call waits on the future; a non-blocking one answers
+            # it at once.
+            future: Future = Future()
+
+            def run_when_free() -> None:
+                worker_queue: CommandQueue = self.context.get_async_queue(device, blocking=True)
+                try:
+                    events: List[Event] = self.launch(values, worker_queue)
+                    if not nonblocking:
+                        worker_queue.wait()
+                        self._drain(events)
+                        future.set_result(None)
+                        return
+                except BaseException as error:
+                    future.set_exception(error)
+                    return
+                finally:
+                    self.context.release_async_queue(worker_queue)
+                completion: object = Event.create_future(events)
+
+                def relay(pending: object) -> None:
+                    self.context.release_async_queue(worker_queue)
+
+                completion.add_done_callback(relay)
+                _deliver(future, completion)
+
+            _deferred_workers().submit(run_when_free)
+            if nonblocking:
+                return future
+            future.result()
+            return None
+        try:
+            events: List[Event] = self.launch(values, queue)
+        except BaseException:
+            self.context.release_async_queue(queue)
+            raise
+        if not nonblocking:
+            try:
+                queue.wait()
+                self._drain(events)
+            finally:
+                self.context.release_async_queue(queue)
+            return None
+        completion: object = Event.create_future(events)
+
+        def relay(pending: object) -> None:
+            self.context.release_async_queue(queue)
+
+        completion.add_done_callback(relay)
+        return completion
+
+    @staticmethod
+    def _drain(events: List[Event]) -> None:
+        """Run every registered completion callback on THIS thread, now.
+
+        A copy that lands after the wait hands the caller a buffer whose
+        kernel writes have not been moved home yet: OpenCL's completion
+        callbacks are not ordered against the queue wait, so a synchronous
+        graph call runs them inline, exactly what `Kernel.__call__` does.
+        """
+        for event in events:
+            for callback in list(event.on_completed_callbacks):
+                callback(event, event.status)
+            event.on_completed_callbacks.clear()
+
+    def launch(self, values: List[object], queue: CommandQueue) -> List[Event]:
+        """Upload every array, enqueue the command buffer once, read back.
+
+        The copies run OUTSIDE the command buffer, on the same queue: the
+        uploads are enqueued before it and the read-backs after, and a queue
+        orders its own commands -- so the recorded kernels read the uploaded
+        bytes and the read-back lands after every node has run. The command
+        buffer itself is ONE enqueue carrying the whole DAG.
+        """
+        uploaded: Dict[int, object] = {}
+        upload_events: List[Event] = []
+        for index, node in enumerate(self.plan.nodes):
+            binding: _NodeBinding = self._bindings[index]
+            for name, buffer in binding.array_order:
+                graph_index: int = graph_index_of(node, name)
+                if graph_index in uploaded:
+                    continue
+                value: object = values[graph_index]
+                if isinstance(value, gnp.ndarray):
+                    continue  # device-resident: the recorded handle IS the array's buffer
+                event: object = buffer.buffer.set_data(queue, value)
+                if event is not None:
+                    upload_events.append(event)
+                uploaded[graph_index] = value
+        if upload_events:
+            Event.wait(upload_events)
+
+        event_id = cl_event(0)
+        # The replay is ONE enqueue of the whole recorded DAG. The entry point
+        # goes through the platform's own resolution (an extension function,
+        # not an ICD-loader export) -- the same object the record path used.
+        self._entry_points.enqueue(1, ptr_cl_command_queue(queue.id),
+                                   self._buffer, 0, None, pointer(event_id))
+        replay_event: Event = Event(self.context, event_id,
+                                    CL.clEnqueueCommandBufferKHR)
+
+        # The read-back round: every array at least one node WRITES comes home
+        # once, behind the replay on the same queue. `bind_data` re-points the
+        # read-back at THIS call's array before the copy is enqueued.
+        read_events: List[Event] = []
+        for graph_index, buffer in self._array_buffers.items():
+            if graph_index not in self._written_by:
+                continue
+            host: object = values[graph_index]
+            if isinstance(host, gnp.ndarray):
+                host._mark_device_written(buffer.buffer)
+                continue
+            buffer.buffer.bind_data(host)
+            read_events.append(buffer.buffer.read(queue))
+
+        return [replay_event] + read_events
+
+    def destroy(self) -> None:
+        if self._buffer is not None:
+            self._entry_points.release(self._buffer)
+            self._buffer = None

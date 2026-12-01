@@ -1,0 +1,92 @@
+# The plan a @graph body builds: the nodes, the declared edges, the reduction.
+#
+# A plan is STATIC per graph function: it records which kernel each node
+# launches, which graph parameter feeds each kernel argument, and which edges
+# the body declared (spine self-waits and `with` scopes). Nothing in it depends
+# on argument dtypes or shapes -- those belong to the per-signature graph-exec
+# cache the driver binding builds, not to the body's structure.
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Set
+
+from ..kernel import PyKernel
+
+
+class GraphNode:
+    """One kernel launch recorded from a `@graph` body.
+
+    `arg_params` maps the kernel's own parameter names to the indexes of the
+    graph parameters that feed them -- only the parameters the call site
+    passes explicitly; a scalar default the body omits is absent (and an ARRAY
+    default the body omits is refused at build, because its ordering cannot be
+    declared). `parents` is the declared edge set, as node indexes.
+    """
+
+    def __init__(self, name: str, kernel: PyKernel, work_sizes: Optional[object],
+                 arg_params: Dict[str, int], parents: Set[int],
+                 token: Optional[str] = None) -> None:
+        self.name: str = name
+        self.kernel: PyKernel = kernel
+        self.work_sizes: Optional[object] = work_sizes
+        self.arg_params: Dict[str, int] = arg_params
+        self.parents: Set[int] = set(parents)
+        # The body name the launch's token was bound to (None for a bare call,
+        # whose self-wait is the spine): the audit's refusals name it, so a
+        # missing edge comes with the spelling that declares it.
+        self.token: Optional[str] = token
+
+    def __repr__(self) -> str:
+        return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "
+                f"args={self.arg_params})")
+
+
+class GraphPlan:
+    """The node list and edge set of one `@graph` body, in creation order.
+
+    The order is a topological order by construction: an edge only ever points
+    from an earlier-recorded node to a later one (a token exists only after its
+    node), so no cycle check is needed -- the spelling cannot build a cycle.
+    """
+
+    def __init__(self, nodes: List[GraphNode]) -> None:
+        self.nodes: List[GraphNode] = nodes
+
+    def children(self) -> List[Set[int]]:
+        """The edge set inverted: the direct descendants of each node."""
+        children: List[Set[int]] = [set() for _ in self.nodes]
+        for index, node in enumerate(self.nodes):
+            for parent in node.parents:
+                children[parent].add(index)
+        return children
+
+    def descendants(self, source: int) -> Set[int]:
+        """Every node `source` transitively reaches through declared edges."""
+        seen: Set[int] = set()
+        pending: List[int] = list(self.children()[source])
+        while pending:
+            index: int = pending.pop()
+            if index in seen:
+                continue
+            seen.add(index)
+            pending.extend(self.children()[index])
+        return seen
+
+    def reduce(self) -> None:
+        """Drop the edges a longer path already implies (transitive reduction).
+
+        A direct edge (p -> v) is redundant when v is reachable from p through
+        v's OTHER parents: the path forces v to start no earlier than the
+        direct edge does, so removing it cannot start any node sooner. The
+        audit's reachability checks run on the same reachability either way --
+        reduction only shrinks the edge set the driver layer materializes.
+        """
+        for index, node in enumerate(self.nodes):
+            redundant: Set[int] = set()
+            for parent in node.parents:
+                others: Set[int] = node.parents - {parent}
+                # (p -> v) is implied by a longer path iff p reaches another
+                # parent q of v: p => q => v. The check direction matters --
+                # `parent in descendants(other)` would test the reverse reach.
+                if any(other in self.descendants(parent) for other in others):
+                    redundant.add(parent)
+            node.parents -= redundant

@@ -1,0 +1,353 @@
+# The HIP graph executor: the CUDA executor's structure over ROCm's own ABI.
+#
+# The two graph layers are structurally identical -- the plan is the structure,
+# instantiate once, update the nodes per call, launch once -- and the same
+# ctypes traps apply (a dangling inline pointer, a parameter array that must
+# outlive the update call). What differs is the ABI, and it differs exactly
+# where copying the CUDA layer would break: `hipKernelNodeParams` spells its
+# fields ALPHABETICALLY (`blockDim, extra, func, gridDim, kernelParams,
+# sharedMemBytes`) and carries `dim3` STRUCTS where CUDA spells flat
+# `gridDimX/Y/Z` fields, and every entry point is `hipGraph*` without the
+# `_v2` suffix. The structs come from `hipinfo_sig_graph`, built from ROCm's
+# own headers -- the same rule the hipBLAS enum values follow (HIP's values,
+# never aliased to CUDA's).
+from __future__ import annotations
+
+from ctypes import c_void_p, cast, pointer, POINTER
+from typing import Dict, List, Optional, Tuple
+
+from ... import numpy as gnp
+from ...futures import Future
+from ...graph.plan import GraphPlan
+from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
+                               _extent_of, _extent_source, _fill_scalar,
+                               _fits_layout, _host_pointer, _scalar_slot,
+                               graph_index_of)
+from ..driver import HIP
+from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
+from .buffer import Buffer
+from .context import Context
+from .stream import Stream
+
+
+def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[int, int, int],
+                                                                        Tuple[int, int, int]]:
+    """The (grid, block) triple a node's bracket names, CUDA's pair spelling.
+
+    The graph freezes the launch geometry, so a node's bracket is REQUIRED --
+    the automatic-size machinery reads argument shapes per call, and a shape
+    that changed between calls would either refuse or silently launch the old
+    grid. The graph path demands the bracket be spelled in the body.
+    """
+    if work_sizes is None:
+        raise ValueError(
+            f"the graph node launching '{kernel.raw_func.__name__}' carries no "
+            f"work-size bracket: a graph freezes the launch geometry, so every "
+            f"kernel call inside a @graph body spells one "
+            f"(`kernel[(blocks, threads)](...)`) or "
+            f"`kernel[total](...)` for a bare item count")
+    sizes: object = work_sizes
+    if isinstance(sizes, int) or (isinstance(sizes, tuple) and len(sizes) == 1):
+        # A bare item count: one thread per item, matching the plain path's
+        # spelling (blocks = total, threads = 1).
+        total: int = int(sizes[0]) if isinstance(sizes, tuple) else int(sizes)
+        return (total, 1, 1), (1, 1, 1)
+    if not isinstance(sizes, tuple):
+        raise ValueError(f"the bracket {sizes!r} is not a work size")
+    if len(sizes) == 2 and all(isinstance(part, int) for part in sizes):
+        blocks: int = int(sizes[0])
+        threads: int = int(sizes[1])
+        return (blocks, 1, 1), (threads, 1, 1)
+    raise ValueError(
+        f"the bracket {sizes!r} is not a graph launch shape: a graph node takes "
+        f"`[total]` or `[(blocks, threads)]`")
+
+
+class GraphBuffer:
+    """A device buffer owned by a graph for its whole lifetime.
+
+    Not a pool buffer: the context's buffers are handed out per launch and
+    released on completion, and a graph's baked pointers must survive between
+    calls. The backing `Buffer` is created directly and never returned to a
+    pool; its `_host_ptr` is re-bound per call (`set_data` for the upload,
+    `bind_data` for a read-only argument), which is what points the
+    device-to-host copy of the read-back round at the right array.
+    """
+
+    def __init__(self, context: Context, nbytes: int) -> None:
+        self.buffer: Buffer = context.create_buffer(nbytes)
+        self.nbytes: int = nbytes
+
+
+class _NodeBinding:
+    """One node's per-call binding state: the slots the parameters point at.
+
+    The same lifetime rules the CUDA layer pins: every pointer the parameter
+    array names lives in `pointers` for the graph's lifetime (an inline temp
+    dangles before the launch runs), and the array itself in `param_array`
+    (the driver copies its contents at update time, so it must outlive the
+    call).
+    """
+
+    def __init__(self) -> None:
+        self.scalar_order: List[Tuple[str, object, Optional[int]]] = []
+        self.array_order: List[Tuple[str, GraphBuffer]] = []
+        self.pointers: List[object] = []
+        self.params: hipKernelNodeParams = hipKernelNodeParams()
+        self.params.extra = None
+        self.params.sharedMemBytes = 0
+        self.param_array: Optional[object] = None
+
+
+class GraphExecHIP:
+    """One instantiated HIP graph, bound to one plan and one device.
+
+    `written_params` is the set of graph parameter indexes at least one node
+    WRITES (the audit's IO facts), which decides the read-back round. The
+    first call's arrays freeze the per-parameter byte counts: a later call
+    with a differently-sized array is a signature change and re-instantiates
+    (the decorator's cache keys on the signature, so it builds a new executor
+    instead of reaching this one). `array_params` is the set of graph
+    parameter indexes that carry ARRAYS -- the fact that decides whether a
+    node argument is a pointer or a scalar carrier.
+    """
+
+    def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
+                 first_values: Tuple[object, ...], written_params: set,
+                 array_params: set) -> None:
+        self.plan: "GraphPlan" = plan
+        self.context: Context = context
+        self._graph: int = 0
+        self._exec: int = 0
+        self._nodes: List[int] = []
+        self._bindings: List[_NodeBinding] = []
+        self._array_buffers: Dict[int, GraphBuffer] = {}
+        self._written_by: set = written_params
+        self._array_params: set = array_params
+        self._resolve_device_kernels()
+        self._array_extents: Dict[int, Tuple[int, object]] = \
+            _array_extents_from_values(plan, param_names, first_values)
+        self._instantiate()
+
+    def _resolve_device_kernels(self) -> None:
+        """Resolve every node's compiled oop Kernel before anything else reads it."""
+        for node in self.plan.nodes:
+            node.device_kernel: object = self._device_kernel(node)
+
+    def invoke(self, values: Tuple[object, ...], nonblocking: bool) -> object:
+        """One graph call: update, upload, launch, read back, answer a Future.
+
+        The launch runs on the context's asynchronous queue (the same pool
+        every non-blocking launch uses), and the read-backs are queued behind
+        the graph on the same stream -- so the completion future settles after
+        every copy has landed, the same contract `Kernel.launch` gives.
+        """
+        stream: Optional[Stream] = self.context.get_async_stream(blocking=False)
+        if stream is None:
+            # Every pooled queue is in flight: queue behind them, like the
+            # kernel path's _launch_when_free. The worker binds the context
+            # (a driver call from a fresh thread needs it) before the first
+            # driver call it makes.
+            future: Future = Future()
+
+            def run_when_free() -> None:
+                self.context.make_current()
+                queued: Stream = self.context.get_async_stream(blocking=True)
+                try:
+                    self.launch(values, queued)
+                except BaseException as error:
+                    future.set_exception(error)
+                finally:
+                    self.context.release_async_stream(queued)
+                future.set_result(None)
+
+            _deferred_workers().submit(run_when_free)
+            return future
+        try:
+            self.launch(values, stream)
+        except BaseException:
+            self.context.release_async_stream(stream)
+            raise
+        future: object = stream.create_future()
+
+        def relay(done: object) -> None:
+            self.context.release_async_stream(stream)
+
+        future.add_done_callback(relay)
+        return future
+
+    # ---------- instantiation ----------
+
+    def _instantiate(self) -> None:
+        context = self.context
+        context.make_current()
+        self._graph = _new_graph()
+        id_by_index: Dict[int, int] = {}
+        self._nodes = []
+        for index, node in enumerate(self.plan.nodes):
+            parent_ids: List[int] = [id_by_index[parent]
+                                     for parent in sorted(node.parents)]
+            binding: _NodeBinding = _NodeBinding()
+            grid, block = _dispatch_of(node.work_sizes, node.kernel)
+            device_kernel: object = node.device_kernel
+            binding.params.func = device_kernel.id
+            binding.params.gridDim = hipDim3(grid[0], grid[1], grid[2])
+            binding.params.blockDim = hipDim3(block[0], block[1], block[2])
+            kernel_params: List[c_void_p] = []
+            for name, arg_info in device_kernel.args.items():
+                if not arg_info.is_ptr:
+                    slot: object = _scalar_slot(arg_info.base_type_str)
+                    source_array: Optional[int] = _extent_source(node, name)
+                    binding.scalar_order.append((name, slot, source_array))
+                    holder: object = pointer(slot)
+                    binding.pointers.append(holder)
+                    kernel_params.append(cast(holder, c_void_p))
+                else:
+                    buffer: GraphBuffer = self._array_buffer(graph_index_of(node, name))
+                    binding.array_order.append((name, buffer))
+                    # The c_void_p holder is PERSISTENT (see binding.pointers):
+                    # an inline temp would dangle before the launch ran.
+                    holder: object = pointer(c_void_p(buffer.buffer.id.value))
+                    binding.pointers.append(holder)
+                    kernel_params.append(cast(holder, c_void_p))
+            binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
+            binding.params.kernelParams = cast(binding.param_array, POINTER(c_void_p))
+            node_id: int = _add_kernel_node(self._graph, binding.params, parent_ids)
+            id_by_index[index] = node_id
+            self._nodes.append(node_id)
+            self._bindings.append(binding)
+        self._exec = _instantiate(self._graph)
+
+    def _device_kernel(self, node: object) -> object:
+        """The compiled oop Kernel one node launches, from PyKernel's cache.
+
+        The decorator's device path warm-launches every node's kernel with the
+        graph's own arguments BEFORE building the executor (a real bracketed
+        launch is what compiles the kernel and fills the cache), so by the
+        time this runs the entry exists. The layout check keeps a cache entry
+        whose parameter list does not fit the node's mapping (a shape extent
+        the body's arguments no longer carry) from being mistaken for this
+        node's kernel.
+        """
+        kernel: object = node.kernel
+        device_key: str = self.context.device.name
+        for cache_key, entry in kernel._cache.items():
+            if cache_key.startswith(f"hip|{device_key}|") \
+                    and _fits_layout(entry[0], node, self._array_params):
+                return entry[0]
+        raise RuntimeError(
+            f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
+            f"kernel for this device: a @graph's device path warm-launches the "
+            f"kernels its body calls first -- if you reach this, the warm-up "
+            f"missed this node")
+
+    def _array_buffer(self, graph_index: int) -> GraphBuffer:
+        if graph_index not in self._array_buffers:
+            nbytes, _dtype = self._array_extents[graph_index]
+            self._array_buffers[graph_index] = GraphBuffer(self.context, nbytes)
+        return self._array_buffers[graph_index]
+
+    # ---------- per call ----------
+
+    def launch(self, values: List[object], stream: Stream) -> None:
+        """Update every node's parameters, upload, launch once, read back.
+
+        The whole graph is ONE enqueue: the upload round runs before it (gnp
+        arrays already on the device skip it), the read-back round is queued
+        behind it on the same stream, so a future attached to this stream's
+        completion settles after every copy has landed.
+        """
+        context = self.context
+        context.make_current()
+        uploaded: Dict[int, object] = {}
+        self._stream: Stream = stream
+        for index, node in enumerate(self.plan.nodes):
+            binding: _NodeBinding = self._bindings[index]
+            kernel_params: List[c_void_p] = []
+            for name, slot, source_array in binding.scalar_order:
+                # A body scalar comes from the caller; a shape/stride extent
+                # the translator derived comes from its SOURCE ARRAY's shape
+                # (the same derivation the plain launch path bakes in).
+                if source_array is None:
+                    _fill_scalar(slot, values[node.arg_params[name]])
+                else:
+                    array_value: object = values[source_array]
+                    _fill_scalar(slot, _extent_of(name, array_value))
+            for slot_position, (_name, _slot, _source) in enumerate(binding.scalar_order):
+                kernel_params.append(cast(binding.pointers[slot_position], c_void_p))
+            array_base: int = len(binding.scalar_order)
+            for slot_position, (name, buffer) in enumerate(binding.array_order):
+                graph_index: int = node.arg_params[name]
+                value: object = values[graph_index]
+                if graph_index not in uploaded:
+                    self._upload(buffer, value)
+                    uploaded[graph_index] = value
+                kernel_params.append(cast(binding.pointers[array_base + slot_position],
+                                          c_void_p))
+            binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
+            binding.params.kernelParams = cast(binding.param_array, POINTER(c_void_p))
+            HIP.hipGraphExecKernelNodeSetParams(self._exec, self._nodes[index],
+                                                pointer(binding.params))
+        HIP.hipGraphLaunch(self._exec, stream.id)
+        # The read-back round: every array at least one node WRITES comes home
+        # once, behind the launch on the SAME stream -- a completion attached
+        # to the stream therefore covers the copies too.
+        for graph_index, buffer in self._array_buffers.items():
+            if graph_index not in self._written_by:
+                continue
+            host: object = values[graph_index]
+            if isinstance(host, gnp.ndarray):
+                # Device-resident: the array's deferred machinery pulls the
+                # bytes home when the host reads them (to_host on the gnp).
+                host._mark_device_written(buffer.buffer)
+            else:
+                buffer.buffer.read(stream, host_ptr=_host_pointer(host))
+
+    def _upload(self, buffer: GraphBuffer, value: object) -> None:
+        """Queue one array's bytes to the graph's buffer on the launch queue.
+
+        The launch queue is the right queue: the upload must complete before
+        the graph's kernels read the buffer, and a stream orders them.
+        """
+        if isinstance(value, gnp.ndarray):
+            return  # device-resident: the graph reads the array's own buffer
+        buffer.buffer.set_data(self._stream, value)
+
+    def destroy(self) -> None:
+        if self._exec:
+            HIP.hipGraphExecDestroy(self._exec)
+            self._exec = 0
+        if self._graph:
+            HIP.hipGraphDestroy(self._graph)
+            self._graph = 0
+
+
+# ---------- raw driver wrappers (one error-checked call each) ----------
+
+def _new_graph() -> int:
+    from ..driver.hiptypes import CUgraph
+    graph_id: CUgraph = CUgraph()
+    HIP.hipGraphCreate(pointer(graph_id), 0)
+    return graph_id.value or 0
+
+
+def _add_kernel_node(graph_id: int, params: hipKernelNodeParams,
+                     parent_ids: List[int]) -> int:
+    from ..driver.hiptypes import CUgraph, CUgraphNode
+    node_id: CUgraphNode = CUgraphNode()
+    graph: CUgraph = CUgraph(graph_id)
+    if parent_ids:
+        parents: Tuple[CUgraphNode, ...] = tuple(CUgraphNode(pid) for pid in parent_ids)
+        parents_array = (CUgraphNode * len(parents))(*parents)
+        HIP.hipGraphAddKernelNode(pointer(node_id), graph, parents_array,
+                                  len(parents), pointer(params))
+    else:
+        HIP.hipGraphAddKernelNode(pointer(node_id), graph, None, 0, pointer(params))
+    return node_id.value or 0
+
+
+def _instantiate(graph_id: int) -> int:
+    from ..driver.hiptypes import CUgraph, CUgraphExec
+    exec_id: CUgraphExec = CUgraphExec()
+    HIP.hipGraphInstantiateWithFlags(pointer(exec_id), CUgraph(graph_id), 0)
+    return exec_id.value or 0

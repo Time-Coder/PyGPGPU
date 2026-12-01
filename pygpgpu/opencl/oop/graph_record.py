@@ -1,0 +1,336 @@
+# The OpenCL graph executor's RECORDING half: resolving the extension's entry
+# points, building the per-node bindings, and writing one command per plan
+# node into a `cl_command_buffer_khr`.
+#
+# The per-call half (upload / one enqueue / read-back) lives in graph_exec.py;
+# this module owns everything that runs ONCE per (plan, backend, device,
+# argument signature), at executor construction. The three facts probed
+# against a real implementation (pocl carries the extension at version 0.9.4
+# without listing it in CL_DEVICE_EXTENSIONS -- the symbol resolution is the
+# honest probe, not the extension string) shape every call here:
+# (1) the recording calls take `command_queue = NULL` (0.9.x semantics: the
+#     buffer's own queue list is used; passing a queue answers
+#     CL_INVALID_COMMAND_QUEUE), (2) a mutable handle out-parameter is refused
+#     by a runtime without `cl_khr_command_buffer_mutable_dispatch` (answers
+#     CL_INVALID_VALUE), and (3) one command per KERNEL HANDLE: a body that
+#     launches one kernel twice must give each record its own handle
+#     (`clCreateKernel` on the program; `clCloneKernel` crashes inside pocl
+#     once the normal launch path has run -- an access violation with no
+#     python frame involved).
+from __future__ import annotations
+
+from ctypes import c_size_t, c_int32, c_uint64, pointer, sizeof
+from typing import Dict, List, Optional, Tuple
+
+from ...graph.plan import GraphPlan
+from ...graph.bindings import (_array_extents_from_values,
+                               _extent_of, _extent_source, _fill_scalar,
+                               _fits_layout, _scalar_slot,
+                               graph_index_of)
+from ..driver import CL
+from ..driver.cltypes import cl_kernel, cl_mem, cl_int
+from ..driver.clinfo_sig_command_buffer import (
+    cl_command_buffer_khr, cl_mutable_command_khr, cl_sync_point_khr,
+    CL_COMMAND_BUFFER_SIMULTANEOUS_USE_KHR,
+)
+from .buffer import Buffer
+from .command_queue import CommandQueue
+from .context import Context
+from .platform import Platform
+
+
+class _PlatformEntryPoints:
+    """The resolved extension entry points one graph executor calls.
+
+    Resolution goes through `Platform.extension_function_for`, which answers
+    None for a runtime that does not implement the function -- that is the
+    capability probe, and the executor refuses with the device's extension
+    state named when a needed point is absent.
+    """
+
+    def __init__(self, platform: Platform, need_mutable: bool) -> None:
+        self.create: object = platform.extension_function_for("clCreateCommandBufferKHR")
+        if self.create is None:
+            raise NotImplementedError(
+                "the graph driver binding for 'opencl' needs the "
+                "cl_khr_command_buffer extension and this platform does not "
+                "export clCreateCommandBufferKHR (its device extension list "
+                "decides what a probe reports)")
+        self.finalize: object = platform.extension_function_for("clFinalizeCommandBufferKHR")
+        self.enqueue: object = platform.extension_function_for("clEnqueueCommandBufferKHR")
+        self.command_ndrange: object = platform.extension_function_for("clCommandNDRangeKernelKHR")
+        self.release: object = platform.extension_function_for("clReleaseCommandBufferKHR")
+        self.update_mutable: Optional[object] = \
+            platform.extension_function_for("clUpdateMutableCommandsKHR")
+        if need_mutable and self.update_mutable is None:
+            raise NotImplementedError(
+                "this graph needs per-call argument updates and the platform "
+                "does not implement cl_khr_command_buffer_mutable_dispatch "
+                "(clUpdateMutableCommandsKHR does not resolve): a graph whose "
+                "node scalars change between calls needs that extension; "
+                "arrays work without it because their cl_mem handles are "
+                "recorded once and the upload round refreshes their contents")
+
+
+def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[int, int, int],
+                                                                        Tuple[int, int, int]]:
+    """The (global, local) triple a node's bracket names, CUDA's pair spelling.
+
+    The graph freezes the launch geometry, so a node's bracket is REQUIRED --
+    the automatic-size machinery reads argument shapes per call, and a shape
+    that changed between calls would either refuse or silently launch the old
+    grid. The graph path demands the bracket be spelled in the body.
+    """
+    if work_sizes is None:
+        raise ValueError(
+            f"the graph node launching '{kernel.raw_func.__name__}' carries no "
+            f"work-size bracket: a graph freezes the launch geometry, so every "
+            f"kernel call inside a @graph body spells one "
+            f"(`kernel[(blocks, threads)](...)`) or "
+            f"`kernel[total](...)` for a bare item count")
+    sizes: object = work_sizes
+    if isinstance(sizes, int) or (isinstance(sizes, tuple) and len(sizes) == 1):
+        # A bare item count: one work item per item.
+        total: int = int(sizes[0]) if isinstance(sizes, tuple) else int(sizes)
+        return (total, 1, 1), (1, 1, 1)
+    if not isinstance(sizes, tuple):
+        raise ValueError(f"the bracket {sizes!r} is not a work size")
+    if len(sizes) == 2 and all(isinstance(part, int) for part in sizes):
+        blocks: int = int(sizes[0])
+        threads: int = int(sizes[1])
+        return (blocks, 1, 1), (threads, 1, 1)
+    raise ValueError(
+        f"the bracket {sizes!r} is not a graph launch shape: a graph node takes "
+        f"`[total]` or `[(blocks, threads)]`")
+
+
+class GraphBuffer:
+    """A device buffer owned by a graph for its whole lifetime.
+
+    Not a pool buffer: the context's buffers are handed out per launch and
+    released on completion, and a recorded command's `cl_mem` must survive
+    between calls. The backing `Buffer` is created directly and never returned
+    to a pool; `set_data` re-records the host pointer per call, which is what
+    points the read-back round at the right array.
+    """
+
+    def __init__(self, context: Context, nbytes: int) -> None:
+        self.buffer: Buffer = context.create_buffer(None, nbytes, 0)
+        self.nbytes: int = nbytes
+
+
+class _NodeBinding:
+    """One node's recorded state: the cl_mem handles and scalar slots it baked.
+
+    The recorded command's arguments are frozen (see the module docstring),
+    so a binding holds the ctypes carriers the recorded kernel handle was
+    bound with: one `_scalar_slot` per scalar parameter (a per-call update
+    re-fills it through mutable dispatch when the extension is present) and
+    one `cl_mem` per pointer parameter (its contents are refreshed by the
+    upload round; the handle never changes).
+
+    The scalar slots live here for the graph's lifetime -- `clSetKernelArg`
+    copied the value into the recorded command, so a carrier that died would
+    leave nothing to update; and when mutable dispatch IS present, the update
+    needs a live carrier to point `arg_value` at.
+    """
+
+    def __init__(self) -> None:
+        self.scalar_order: List[Tuple[str, object, Optional[int]]] = []
+        self.array_order: List[Tuple[str, GraphBuffer]] = []
+        self.mutable_command: Optional[cl_mutable_command_khr] = None
+
+
+def _array_extents(plan: GraphPlan, param_names: List[str],
+                   first_values: Tuple[object, ...]) -> Dict[int, Tuple[int, object]]:
+    """The per-parameter byte counts, from the first call's values."""
+    return _array_extents_from_values(plan, param_names, first_values)
+
+
+def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
+                first_values: Tuple[object, ...], array_params: set
+                ) -> Tuple[cl_command_buffer_khr, List[_NodeBinding],
+                           Dict[int, GraphBuffer], _PlatformEntryPoints]:
+    """Record one command per plan node; answer the finalized buffer and state.
+
+    The order is the plan's topological order, and each command's wait list
+    names the sync points of the nodes it follows -- the extension's OWN
+    edges, so the replay needs no host ordering. The recording queue is
+    spelled None on every command (0.9.x runtimes answer
+    CL_INVALID_COMMAND_QUEUE for a non-NULL queue, and 1.0 defines NULL as
+    "the buffer's own queue list" -- one spelling for both). The whole
+    recording runs on a synchronous queue taken and released here: a command
+    buffer is created against the queue list it will replay on.
+    """
+    entry_points: _PlatformEntryPoints = _PlatformEntryPoints(context.platform,
+                                                              need_mutable=False)
+    # Resolve every node's compiled kernel FIRST: `_array_extents_from_values`
+    # reads `node.device_kernel` for the pointer-argument facts, the same
+    # attribute the CUDA and HIP executors set.
+    for node in plan.nodes:
+        node.device_kernel: object = _device_kernel(node, context, array_params)
+    array_extents: Dict[int, Tuple[int, object]] = \
+        _array_extents_from_values(plan, param_names, first_values)
+    array_buffers: Dict[int, GraphBuffer] = {}
+
+    def array_buffer(graph_index: int) -> GraphBuffer:
+        if graph_index not in array_buffers:
+            nbytes, _dtype = array_extents[graph_index]
+            array_buffers[graph_index] = GraphBuffer(context, nbytes)
+        return array_buffers[graph_index]
+
+    device: object = context.devices[0]
+    queue: CommandQueue = context.get_sync_queue(device)
+    try:
+        # Properties: [CL_COMMAND_BUFFER_FLAGS_KHR, SIMULTANEOUS_USE, 0]. A
+        # replayable graph is a simultaneous-use one by definition -- the
+        # decorator's cache hands the same executor every same-signature
+        # call, and nothing here waits between calls.
+        properties = (c_uint64 * 3)(0x1293, CL_COMMAND_BUFFER_SIMULTANEOUS_USE_KHR, 0)
+        error_code = c_int32(0)
+        buffer_id: cl_command_buffer_khr = \
+            entry_points.create(1, _queue_ptr(queue), properties, pointer(error_code))
+        if error_code.value != 0 or not buffer_id:
+            raise RuntimeError(f"clCreateCommandBufferKHR failed: {error_code.value}")
+
+        bindings: List[_NodeBinding] = []
+        sync_points: Dict[int, int] = {}
+        for index, node in enumerate(plan.nodes):
+            binding: _NodeBinding = _NodeBinding()
+            handle: cl_kernel = _fresh_kernel(node.device_kernel)
+            _bind_node(node, binding, handle, array_buffer, first_values)
+            parent_syncs: List[int] = [sync_points[parent]
+                                       for parent in sorted(node.parents)]
+            wait_array = (cl_sync_point_khr * len(parent_syncs))(*parent_syncs) \
+                if parent_syncs else None
+            sync_out = cl_sync_point_khr(0)
+            grid, block = _dispatch_of(node.work_sizes, node.kernel)
+            global_size = (c_size_t * 3)(grid[0], grid[1], grid[2])
+            local_size = (c_size_t * 3)(block[0], block[1], block[2])
+            entry_points.command_ndrange(
+                buffer_id,
+                None,  # the buffer's own queue list
+                None,  # properties
+                handle,
+                3,
+                None,  # global_work_offset
+                global_size,
+                local_size,
+                len(parent_syncs),
+                wait_array,
+                pointer(sync_out),
+                None,  # mutable_handle: only with the mutable-dispatch extension
+            )
+            if sync_out.value == 0:
+                raise RuntimeError(
+                    f"clCommandNDRangeKernelKHR failed recording "
+                    f"'{node.name}' (sync point 0, no error surfaced by the "
+                    f"runtime -- pocl answers errors on the next call)")
+            sync_points[index] = sync_out.value
+            bindings.append(binding)
+        entry_points.finalize(buffer_id)
+        return buffer_id, bindings, array_buffers, entry_points
+    finally:
+        context.release_sync_queue(queue)
+
+
+def _queue_ptr(queue: CommandQueue) -> object:
+    from ..driver.clinfo_sig_command_buffer import ptr_cl_command_queue
+    return ptr_cl_command_queue(queue.id)
+
+
+def _fresh_kernel(device_kernel: object) -> cl_kernel:
+    """One independent kernel handle for one recorded command.
+
+    A command buffer records one command per KERNEL HANDLE, and a body that
+    launches one kernel twice would otherwise record the same handle twice
+    -- pocl 0.9.x collapses those into ONE command (measured: the second
+    record answers success with a sync point, and neither errors nor
+    writes). A fresh `clCreateKernel` on the node's program carries an EMPTY
+    argument storage, which is exactly what a record needs: the arguments
+    the node binds are the ones ITS record bakes. The recorded command
+    retains the handle, and `clReleaseCommandBufferKHR` drops that reference
+    with the buffer.
+    """
+    program: object = device_kernel.program
+    error_code = cl_int(0)
+    handle: cl_kernel = CL.clCreateKernel(program.id,
+                                          device_kernel.name.encode("utf-8"),
+                                          pointer(error_code))
+    if error_code.value != 0:
+        raise RuntimeError(
+            f"clCreateKernel for '{device_kernel.name}' failed: "
+            f"{error_code.value}")
+    return handle
+
+
+def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
+               array_buffer, first_values: Tuple[object, ...]) -> None:
+    """Bind every node argument onto the handle the record names.
+
+    Arrays go through the graph's own `cl_mem` handles; scalars through
+    ctypes carriers the binding keeps alive. A scalar extent the translator
+    derived is filled from the FIRST call's array (the shapes a graph
+    freezes -- a differently-shaped call is a new signature and
+    re-instantiates), a body scalar from the first call's value: both are
+    facts the decorator hands over, and a runtime with mutable dispatch
+    would refresh them per call instead.
+    """
+    device_kernel: object = node.device_kernel
+    names: List[str] = list(device_kernel.args)
+    for name, arg_info in device_kernel.args.items():
+        index: int = names.index(name)
+        if arg_info.is_ptr:
+            graph_index: int = graph_index_of(node, name)
+            buffer: GraphBuffer = array_buffer(graph_index)
+            binding.array_order.append((name, buffer))
+            mem_id: cl_mem = cl_mem(buffer.buffer.id.value)
+            CL.clSetKernelArg(handle, index, sizeof(cl_mem), pointer(mem_id))
+        else:
+            source_array: Optional[int] = _extent_source(node, name)
+            slot: object = _scalar_slot(arg_info.base_type_str)
+            if source_array is None:
+                # A body scalar: the graph parameter the call passed it as.
+                _fill_scalar(slot, first_values[node.arg_params[name]])
+            else:
+                # A shape/stride extent: derived from its source array's
+                # first-call shape (the plain launch path bakes the same
+                # derivation).
+                array_value: object = first_values[source_array]
+                _fill_scalar(slot, _extent_of(name, array_value))
+            binding.scalar_order.append((name, slot, source_array))
+            CL.clSetKernelArg(handle, index, sizeof(type(slot)), pointer(slot))
+
+
+def _device_kernel(node: object, context: Context, array_params: set) -> object:
+    """The compiled oop Kernel one node launches, from PyKernel's cache.
+
+    The decorator's device path warm-launches every node's kernel with the
+    graph's own arguments BEFORE building the executor (a real bracketed
+    launch is what compiles the kernel and fills the cache), so by the time
+    this runs the entry exists. The layout check keeps a cache entry whose
+    parameter list does not fit the node's mapping (a shape extent the
+    body's arguments no longer carry) from being mistaken for this node's
+    kernel. The entry must belong to THIS context: a graph records on one
+    platform's runtime, and another platform's kernel handle is a foreign
+    pointer its runtime never saw.
+    """
+    kernel: object = node.kernel
+    # The cache key spells the device NAME (`_resolve_device` answers
+    # `devices[i].name`, and the compiled entry is keyed on it), and the
+    # graph's context may hold several devices -- any one of them whose
+    # entry fits is this node's kernel, because the recording runs on the
+    # context's platform runtime.
+    device_names: List[str] = [device.name for device in context.devices]
+    for cache_key, entry in kernel._cache.items():
+        if not cache_key.startswith("opencl|"):
+            continue
+        if cache_key.split("|")[1] not in device_names:
+            continue
+        if _fits_layout(entry[0], node, array_params):
+            return entry[0]
+    raise RuntimeError(
+        f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
+        f"kernel for this device: a @graph's device path warm-launches the "
+        f"kernels its body calls first -- if you reach this, the warm-up "
+        f"missed this node")

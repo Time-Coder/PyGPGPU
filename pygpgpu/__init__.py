@@ -61,11 +61,19 @@ from .kernel import (
     inline,
     kernel,
 )
+# The future a non-blocking launch answers -- one class for both consumption
+# styles: `future.result()` blocks, `await future` bridges onto the loop.
+# See pygpgpu/futures.py for the contract.
+from .futures import Future
 # The dual-sided device builtins are plain functions, so they are exported here directly:
 # `from pygpgpu import get_global_id, atomic_add`. Inside a @kernel body the translator
 # recognizes each one by the object it resolves to and emits the device call.
 from .kernel.builtins import *  # noqa: F403
 from .kernel.builtins import __all__ as _builtin_names
+
+# The @graph decorator: a body of kernel launches, walked once into a fixed DAG
+# and audited against its arrays; the python backend runs the same body serially.
+from .graph import graph
 
 # The device-side library function registry: a way to name a device function that already
 # exists (a compiler intrinsic, or a `__device__` function in a header) and call it from a
@@ -228,8 +236,12 @@ __all__ = [
     # kernel
     "kernel", "PyKernel", "DEFAULT_BACKEND_ORDER",
     "list_devices", "get_device", "available_devices",
+    # the future a non-blocking launch answers (see pygpgpu/futures.py)
+    "Future",
     # the `with inline, kernel(...)` block head; `kernel` is that same callable
     "inline",
+    # the @graph decorator (a fixed DAG of kernel launches; see pygpgpu/graph)
+    "graph",
     # the process-wide settings (print_info, type_map, default_device, kernel_import)
     "config", "Config",
     # device builtins (dual-sided functions; see pygpgpu/kernel/builtins.py)

@@ -200,6 +200,10 @@ ignore = [
 "examples/06_handwritten_kernels.py" = ["E402"]
 # The same shape in the multi-backend example: the merged-module import follows install().
 "examples/15_kernel_import.py" = ["E402"]
+# The @graph refusal tests: the bodies deliberately contain undefined names,
+# unused token bindings and unreachable shapes -- the walk must refuse them,
+# and the refusal fixtures are never executed.
+"tests/test_graph_*.py" = ["F821", "F841"]
 
 # ---------------------------------------------------------------------------
 # ty -- Python type checking. Run: python -m ty check

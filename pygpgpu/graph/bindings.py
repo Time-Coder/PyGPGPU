@@ -1,0 +1,202 @@
+# The backend-neutral half of a graph executor: the scalar/extent helpers, the
+# layout match, and the pool a stream-starved launch queues behind.
+#
+# The CUDA and HIP executors are structurally identical -- what differs is the
+# ABI (the node-params struct and the entry-point names), and both reach the
+# SAME neutral facts from here: the extents a translator derives from its
+# arrays, the ctypes carriers one scalar parameter needs, the layout match
+# that keeps a wrong cache entry from being mistaken for a node's kernel, and
+# the byte counts the graph's own buffers are sized with. Everything here is a
+# pure function of its arguments -- no graph state -- which is what makes it
+# shareable: the executors own the graph lifecycle and the per-call bindings,
+# and this module owns the arithmetic.
+from __future__ import annotations
+
+from ctypes import (c_double, c_float, c_int8, c_int16, c_int32, c_int64,
+                    c_ubyte, c_uint32, c_uint64, c_ushort, c_void_p)
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from .. import numpy as gnp
+from .plan import GraphPlan
+
+
+def _extent_source(node: object, name: str) -> Optional[int]:
+    """The graph parameter an extent scalar derives from, or None for a body scalar.
+
+    The translator names the extents it derives after the array they bound:
+    `_out_shape0` is `out.shape[0]`, `_out_tail1` is the sub-array extent
+    after a partial index, `_out_stride2` a flattening stride. The prefix is
+    the mangled array name (`naming.device_name`), which for the plain
+    identifiers a graph body names is the name itself. Anything that does not
+    parse as an extent of a mapped parameter is a body scalar the caller
+    passed.
+    """
+    for kernel_param, graph_index in node.arg_params.items():  # ty: ignore[unresolved-attribute]
+        prefix: str = f"_{kernel_param}_shape"
+        if name.startswith(prefix):
+            suffix: str = name[len(prefix):]
+            if suffix.isdigit() and _is_reshapeable(node, kernel_param):
+                return graph_index
+        tail_prefix: str = f"_{kernel_param}_tail"
+        if name.startswith(tail_prefix) or name.startswith(f"_{kernel_param}_stride"):
+            if _is_reshapeable(node, kernel_param):
+                return graph_index
+    return None
+
+
+def _is_reshapeable(node: object, kernel_param: str) -> bool:
+    """Whether the extent's array is itself a graph parameter the values carry."""
+    return kernel_param in node.arg_params  # ty: ignore[unresolved-attribute]
+
+
+def _extent_of(name: str, array_value: object) -> object:
+    """The number one extent parameter carries, from its source array's shape."""
+    shape: Tuple[int, ...] = tuple(array_value.shape)  # ty: ignore[unresolved-attribute]
+    if "_shape" in name:
+        dim: int = int(name.rsplit("_shape", 1)[1])
+        return int(shape[dim])
+    if "_tail" in name:
+        count: int = int(name.rsplit("_tail", 1)[1])
+        return int(np.prod(shape[count:], dtype=np.int64)) if count < len(shape) else 1
+    if "_stride" in name:
+        # The row-major stride of the flattening (the plain path spells it the
+        # same way): strides over the remaining axes, fastest first.
+        stride_marker: str = name.rsplit("_stride", 1)[1]
+        if stride_marker.isdigit():
+            axis: int = int(stride_marker)
+            strides: Tuple[int, ...] = _contiguous_strides(shape)
+            return int(strides[axis]) if axis < len(strides) else 1
+        return 1
+    raise NotImplementedError(f"the extent '{name}' has no derivation")
+
+
+def graph_index_of(node: object, name: str) -> int:
+    """The graph parameter index one kernel argument reads (the decorator's mapping)."""
+    return node.arg_params[name]  # ty: ignore[unresolved-attribute]
+
+
+def _contiguous_strides(shape: Tuple[int, ...]) -> Tuple[int, ...]:
+    """The C-contiguous strides of a shape, fastest axis first (elements, not bytes)."""
+    strides: List[int] = []
+    running: int = 1
+    for extent in reversed(shape):
+        strides.append(running)
+        running *= extent
+    return tuple(strides)
+
+
+def _array_extents_from_values(plan: GraphPlan, param_names: List[str],
+                               values: Tuple[object, ...]) -> Dict[int, Tuple[int, np.dtype]]:
+    """`(nbytes, dtype)` per graph ARRAY parameter, from the first call's values.
+
+    A graph parameter is an ARRAY when some node's compiled kernel declares a
+    pointer argument fed by it -- pointer-ness lives on the compiled layout,
+    which the warm-up left in the kernel's cache; a parameter that only feeds
+    scalars gets no buffer and never takes part in the copy rounds. The plan's
+    nodes must have `device_kernel` resolved BEFORE this runs.
+    """
+    wanted: set = set()
+    for node in plan.nodes:
+        device_kernel: object = node.device_kernel  # ty: ignore[unresolved-attribute]
+        for name, arg_info in device_kernel.args.items():  # ty: ignore[unresolved-attribute]
+            if arg_info.is_ptr and name in node.arg_params:
+                wanted.add(node.arg_params[name])
+    extents: Dict[int, Tuple[int, np.dtype]] = {}
+    for graph_index in sorted(wanted):
+        value: object = values[graph_index]
+        if isinstance(value, gnp.ndarray):
+            extents[graph_index] = (value.data.nbytes, value.dtype)
+        elif isinstance(value, np.ndarray):
+            extents[graph_index] = (value.nbytes, value.dtype)
+        else:
+            raise TypeError(
+                f"the graph parameter '{param_names[graph_index]}' feeds a kernel's "
+                f"pointer argument but the call passed a "
+                f"{type(value).__name__}: an array argument is an array")
+    return extents
+
+
+def _fits_layout(device_kernel: object, node: object, array_params: set) -> bool:
+    """Whether a cache entry's parameter list fits the node's declared mapping.
+
+    A magic-loop kernel's signature carries the shape extents of its arrays
+    (`_out_shape0`), which the translator derives from the body's own
+    arguments. The entry a warm launch left fits when its POINTER arguments
+    are exactly the mapped parameters that carry ARRAYS, in declaration
+    order -- the scalar extents trail them and the launch fills their slots
+    per call. Array-ness is the decorator's first-call fact (a graph
+    parameter can be a scalar one node passes as a value); the kernel's own
+    parameter order comes from its raw function, because the PyKernel
+    carries no parsed layout.
+    """
+    from .vet import _positional_params
+    raw_order: List[str] = _positional_params(node.kernel.raw_func)  # ty: ignore[unresolved-attribute]
+    expected: List[str] = [name for name in raw_order
+                           if name in node.arg_params  # ty: ignore[unresolved-attribute]
+                           and node.arg_params[name] in array_params]  # ty: ignore[unresolved-attribute]
+    entry_pointers: List[str] = [name for name, arg in device_kernel.args.items()  # ty: ignore[unresolved-attribute]
+                                 if arg.is_ptr]
+    return entry_pointers == expected
+
+
+_SCALAR_SLOT_TYPES: Dict[str, Callable] = {
+    "char": c_int8, "uchar": c_ubyte,
+    "short": c_int16, "ushort": c_ushort,
+    "int": c_int32, "uint": c_uint32,
+    "long": c_int64, "ulong": c_uint64,
+    "float": c_float, "double": c_double,
+}
+
+
+def _scalar_slot(base_type: str) -> object:
+    """The ctypes carrier one scalar parameter's value lives in."""
+    try:
+        return _SCALAR_SLOT_TYPES[base_type]()
+    except KeyError:
+        raise NotImplementedError(
+            f"a graph node's scalar parameter of type '{base_type}' has no ctypes "
+            f"carrier yet") from None
+
+
+def _fill_scalar(slot: object, value: object) -> None:
+    """One scalar slot per call: the value the node's parameters point at."""
+    if isinstance(value, (bool, np.bool_)):
+        slot.value = int(value)  # ty: ignore[unresolved-attribute]
+    elif isinstance(value, (int, np.integer)):
+        slot.value = int(value)  # ty: ignore[unresolved-attribute]
+    elif isinstance(value, (float, np.floating)):
+        slot.value = float(value)  # ty: ignore[unresolved-attribute]
+    elif isinstance(value, np.void):
+        # A structure value travels through its raw bytes (the plain path's
+        # from_buffer_copy spelling); a slot for one is a ctypes record.
+        ctypes_type: type = type(slot)
+        slot = ctypes_type.from_buffer_copy(value.tobytes())  # ty: ignore[unresolved-attribute]
+    else:
+        slot.value = value  # ty: ignore[unresolved-attribute]
+
+
+def _host_pointer(host: object) -> c_void_p:
+    """The host pointer one device-to-host copy writes into."""
+    if not host.flags["C_CONTIGUOUS"]:  # ty: ignore[unresolved-attribute]
+        raise ValueError(
+            "a graph's output array must be contiguous: the read-back copies "
+            "straight into the caller's memory")
+    return host.ctypes.data_as(c_void_p)  # ty: ignore[unresolved-attribute]
+
+
+# The worker pool a stream-starved launch queues behind (shared by both
+# backends; the continuation work is one launch, so a few workers serve every
+# graph in the process).
+
+_WORKERS: Optional[object] = None
+
+
+def _deferred_workers() -> object:
+    from concurrent import futures as _futures
+    global _WORKERS
+    if _WORKERS is None:
+        _WORKERS = _futures.ThreadPoolExecutor(max_workers=4,
+                                               thread_name_prefix="pygpgpu-graphs")
+    return _WORKERS
