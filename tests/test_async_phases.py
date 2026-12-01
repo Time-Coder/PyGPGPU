@@ -1,4 +1,4 @@
-"""The asynchronous forms of a multi-loop body: every pass runs, in order, off-thread."""
+"""The non-blocking launch of a multi-loop body: every pass runs, in order, off-thread."""
 import asyncio
 import numpy as np
 from pygpgpu import kernel
@@ -25,27 +25,27 @@ def two_passes_tail(x: np.ndarray, n: int):
     return float(x[0])
 
 
-def test_submit_runs_every_pass(gpu_backend):
+def test_launch_runs_every_pass(gpu_backend):
     """A multi-pass body chained from the backend's completion events, not a thread."""
     out = np.zeros(4, dtype=np.float32)
-    future = two_passes_async[gpu_backend].submit(out, 3)
+    future = two_passes_async[gpu_backend].launch(out, 3)
     future.result(timeout=120)
     np.testing.assert_array_equal(out, np.array([4.0, 5.0, 6.0, 7.0], dtype=np.float32))
 
 
-def test_submit_runs_the_tail_after_the_last_pass(gpu_backend):
+def test_launch_runs_the_tail_after_the_last_pass(gpu_backend):
     x = np.array([1.0, 2.0, 3.0], dtype=np.float32)
-    result = two_passes_tail[gpu_backend].submit(x, 1).result(timeout=120)
+    result = two_passes_tail[gpu_backend].launch(x, 1).result(timeout=120)
     assert float(result) == 4.0
     np.testing.assert_array_equal(x, np.array([4.0, 6.0, 8.0], dtype=np.float32))
 
 
-def test_async_call_runs_every_pass(gpu_backend):
+def test_awaiting_the_launch_runs_every_pass(gpu_backend):
     out = np.zeros(4, dtype=np.float32)
     target = two_passes_async[gpu_backend]
 
-    async def launch():
-        return await target.async_call(out, 4)
+    async def launch_async():
+        return await target.launch(out, 4)
 
-    asyncio.run(launch())
+    asyncio.run(launch_async())
     np.testing.assert_array_equal(out, np.array([5.0, 6.0, 7.0, 8.0], dtype=np.float32))

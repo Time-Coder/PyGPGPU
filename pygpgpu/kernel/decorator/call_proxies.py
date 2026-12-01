@@ -6,18 +6,15 @@ from .binding import _bind_arguments, _native_argument_errors
 from .devices import _parse_selector, _parse_work_item
 if TYPE_CHECKING:
     from . import PyKernel
-    # `asyncio` names annotations only (`async_call`'s return type), which are lazy
-    # under `from __future__ import annotations` -- so the plain-launch import path
-    # never loads it.
-    import asyncio
 import ast
-import concurrent.futures
 from typing import (
     Any,
     Dict,
     Optional,
     Tuple,
 )
+
+from ...futures import Future
 
 
 
@@ -70,7 +67,7 @@ class _KernelCall(_KernelBase[_P]):
         ``__call__`` and the two async spellings (through ``_launch``) used to carry
         the rule as two copies whose comment had drifted -- and the copies had drifted
         in substance too: ``_launch`` lacked the instance-method peel ``__call__`` had,
-        so a class-form ``Klass.method["cuda"].submit(instance, ...)`` consumed the
+        so a class-form ``Klass.method["cuda"].launch(instance, ...)`` consumed the
         receiver as a skipped parameter and launched with none. This is the one home
         for the rule, peel included; the classmethod conditions here are the bracket
         flavor's (an explicit leading class is peeled inside the branch), which differ
@@ -101,23 +98,18 @@ class _KernelCall(_KernelBase[_P]):
         return instance, _bind_arguments(self._kernel.raw_func, args, kwargs or {},
                                          skip_first=self._kernel._is_method)
 
-    def _launch(self, launch:str, args:Tuple[object, ...],
+    def _dispatch_launch(self, launch:str, args:Tuple[object, ...],
                 kwargs:Optional[Dict[str, object]]=None)->object:
-        """Shared body of the three launch styles, honouring the bracket selectors."""
+        """Shared body of the two launch styles, honouring the bracket selectors."""
         instance, call_args = self._bind_call(args, kwargs)
         return self._kernel._invoke(
             instance, call_args, self._backend, self._device,
             self._global_size, self._local_size, launch=launch)
 
     @_native_argument_errors
-    def submit(self, *args:object, **kwargs:object)->concurrent.futures.Future:
-        """Non-blocking launch of the bracketed form, e.g. ``k["cuda"].submit(...)``."""
-        return self._launch("submit", args, kwargs)
-
-    @_native_argument_errors
-    def async_call(self, *args:object, **kwargs:object)->asyncio.Future:
-        """Non-blocking asyncio launch of the bracketed form, e.g. ``k["cuda"].async_call(...)``."""
-        return self._launch("async", args, kwargs)
+    def launch(self, *args:object, **kwargs:object)->Future:
+        """Non-blocking launch of the bracketed form, e.g. ``k["cuda"].launch(...)``."""
+        return self._dispatch_launch("launch", args, kwargs)
 
 
 class _BoundKernelMethod(_KernelBase[_P]):
@@ -193,20 +185,12 @@ class _BoundKernelMethod(_KernelBase[_P]):
         return self._kernel._invoke(self._instance, call_args, None, None, None, None)
 
     @_native_argument_errors
-    def submit(self, *args:object, **kwargs:object)->concurrent.futures.Future:
-        """Non-blocking launch: ``instance.kernel_method.submit(...)``."""
+    def launch(self, *args:object, **kwargs:object)->Future:
+        """Non-blocking launch: ``instance.kernel_method.launch(...)``."""
         call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args, kwargs,
                                                     skip_first=True)
         return self._kernel._invoke(self._instance, call_args, None, None, None, None,
-                                    launch="submit")
-
-    @_native_argument_errors
-    def async_call(self, *args:object, **kwargs:object)->asyncio.Future:
-        """Non-blocking asyncio launch: ``instance.kernel_method.async_call(...)``."""
-        call_args:Tuple[object, ...] = _bind_arguments(self._kernel.raw_func, args, kwargs,
-                                                    skip_first=True)
-        return self._kernel._invoke(self._instance, call_args, None, None, None, None,
-                                    launch="async")
+                                    launch="launch")
 
 
 # The name a host region's rewritten `return` raises, and the exception carrying its

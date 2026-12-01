@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from _helpers.test_metal_launch_path_helpers import (
     _NoDeviceProgram,
+    _NoQueue,
     _translate,
     vecadd,
 )
@@ -139,7 +140,10 @@ def test_a_dispatch_parameter_cannot_appear_in_the_bindable_arguments() -> None:
     kernel.dispatch_parameters = ["_mtl_thread_position"]
 
     with pytest.raises(RuntimeError) as refused:
-        kernel._bind_args((object(), object()), {})
+        # The queue is the launch's own (`_bind_args` takes it so a pooled launch
+        # binds on the channel it runs on); the overlap check runs before it is used,
+        # which is why a placeholder is enough to reach the refusal.
+        kernel._bind_args((object(), object()), {}, _NoQueue())
     message = str(refused.value)
     assert "_mtl_thread_position" in message
     assert "must not be bound" in message

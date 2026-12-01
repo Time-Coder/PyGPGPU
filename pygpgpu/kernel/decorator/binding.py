@@ -73,8 +73,8 @@ def resolve_receiver_call(kernel:object, args:Tuple[object, ...],
     """Resolve one launch's receiver and bind its arguments -- the rule all three
     PyKernel entry points share.
 
-    The rule used to live as three verbatim copies (`__call__`, `submit`,
-    `async_call`) whose comments had already drifted. One home:
+    The rule used to live as two verbatim copies (`__call__`,
+    `launch`) whose comments had already drifted. One home:
 
     - a classmethod kernel reaches here two ways that both leave every argument an
       argument: through the descriptor, where the class is bound already, and through

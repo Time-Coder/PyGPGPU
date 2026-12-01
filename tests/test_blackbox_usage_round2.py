@@ -24,25 +24,25 @@ def add_one(a: np.ndarray, out: np.ndarray):
         out[i] = a[i] + 1.0
 
 
-def test_awaiting_an_async_call_answers_the_written_array(gpu_backend):
-    """`await k.async_call(...)` must not resolve before the read-back has landed."""
+def test_awaiting_the_launch_answers_the_written_array(gpu_backend):
+    """`await k.launch(...)` must not resolve before the read-back has landed."""
     import asyncio
 
     a = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
 
     async def run():
-        await add_one[gpu_backend].async_call(a, out)
+        await add_one[gpu_backend].launch(a, out)
 
     asyncio.run(run())
     np.testing.assert_array_equal(out, a + 1.0)
 
 
-def test_submit_then_result_answers_the_written_array(gpu_backend):
-    """`k.submit(...).result()` -- a plain concurrent future -- same guarantee."""
+def test_launch_then_result_answers_the_written_array(gpu_backend):
+    """`k.launch(...).result()` -- the same future, blocked on -- same guarantee."""
     a = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
-    add_one[gpu_backend].submit(a, out).result()
+    add_one[gpu_backend].launch(a, out).result()
     np.testing.assert_array_equal(out, a + 1.0)
 
 

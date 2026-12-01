@@ -36,7 +36,9 @@ def wait_target(target: Target) -> None:
     elif target.backend == "opencl":
         context_for(target).sync()
     else:
-        # Metal's launch waits on its own command buffer, so the queue is already idle.
+        # Metal: the context's own wait for the launches it has in flight. A
+        # non-blocking launch is still running when it returns, so there is no
+        # "already idle" queue to assume here.
         context_for(target).sync()
 
 

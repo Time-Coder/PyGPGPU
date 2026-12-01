@@ -24,9 +24,10 @@ work item the serial loop is currently standing in, atomics are plain read-modif
 family delegates to the host-side :mod:`pygpgpu.vec_types.funcs`. Things that are
 meaningful only with real parallel work items -- local (shared) memory -- raise.
 
-``submit`` and ``async_call`` run the launch on a :class:`ThreadPoolExecutor` and return
-a ``concurrent.futures.Future`` / ``asyncio.Future`` respectively. One launch is still
-serial; concurrent launches are separate threads, so they must not share output arrays."""
+``launch()`` runs the launch on a :class:`ThreadPoolExecutor` and answers a
+:class:`pygpgpu.futures.Future` -- block on ``.result()`` or ``await`` it. One launch is
+still serial; concurrent launches are separate threads, so they must not share output
+arrays."""
 # This module is the facade of a split: every name it used to define is re-exported
 # from the part module that now owns it, so `python_backend.<name>` and
 # `from pygpgpu.kernel.python_backend import <name>` keep working unchanged.
@@ -61,8 +62,6 @@ from .frame import (
     PythonFrame,
     _POOL,
     _POOL_LOCK,
-    _asyncio_future,
-    _current_loop,
     _pool,
     shutdown_thread_pool,
 )

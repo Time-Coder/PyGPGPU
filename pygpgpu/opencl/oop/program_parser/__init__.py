@@ -165,11 +165,10 @@ class ProgramParser(_StructBuilderMixin, TSParserMixin):
 
         content = """from typing import override, overload, Tuple
 import ctypes
-import concurrent.futures
-import asyncio
 import numpy as np
 from numpy.typing import NDArray
 
+from pygpgpu.futures import Future
 from pygpgpu.opencl import *
 
 """
@@ -186,10 +185,7 @@ class Kernel_{kernel_name}(KernelWrapper):
     def __call__(self, {args_declare})->None: ...
 
     @override
-    def submit(self, {args_declare})->concurrent.futures.Future: ...
-    
-    @override
-    def async_call(self, {args_declare})->asyncio.Future: ...
+    def launch(self, {args_declare})->Future: ...
 
     def __getitem__(self, work_sizes:Tuple[int, int])->Kernel_{kernel_name}: ...
 

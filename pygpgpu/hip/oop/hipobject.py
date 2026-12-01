@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from ctypes import c_int, c_size_t, c_void_p, cast, pointer, POINTER
-from typing import Dict, Union, TYPE_CHECKING
+from typing import Dict, Optional, Union, TYPE_CHECKING
 from abc import ABC, abstractmethod
+import queue
+import threading
 import weakref
 
 from ..driver import HIPInfo
@@ -10,6 +12,71 @@ from ..driver import HIPInfo
 if TYPE_CHECKING:
     from .context import Context
     from .device import Device
+
+
+class _DriverReclaimer:
+    """One daemon thread that performs every collected object's driver destroy.
+
+    A weakref finalizer runs on WHATEVER thread drops the last reference, and
+    one of those threads is the driver's own callback thread (the callbacks
+    this package registers on a stream run python there, and an allocation on
+    that thread can trigger a garbage collection). Calling the driver from
+    that thread while the main thread is inside another driver call WEDGES the
+    runtime: the callback thread holds the GIL through the finalizer's python
+    frames and then waits for the runtime's internal lock, while the main
+    thread holds that lock and needs the GIL to return -- a cycle with no
+    escape. Measured on ROCm 7.2: `hipEventDestroy` on the callback thread
+    against `hipMemcpyHtoDAsync` on the main thread spins forever.
+
+    The finalizer therefore only ENQUEUES `(ordinal, release_func, obj_id)`
+    and this thread performs the call. A ctypes call releases the GIL for the
+    duration of the native call, so the reclaimer never holds the GIL across a
+    driver call and the cycle cannot form. Each call first selects the owning
+    device -- `hipSetDevice` is per-thread state, so this never disturbs the
+    launching threads' selection (and must not go through `Context.make_current`,
+    whose class-level current-context cache is shared across threads).
+    """
+
+    _queue: "queue.SimpleQueue" = queue.SimpleQueue()
+    _started: bool = False
+    _lock: threading.Lock = threading.Lock()
+
+    @classmethod
+    def submit(cls, ordinal: Optional[int], release_func: object,
+               obj_id: Union[c_void_p, int]) -> None:
+        cls._queue.put((ordinal, release_func, obj_id))
+        cls._ensure_thread()
+
+    @classmethod
+    def _ensure_thread(cls) -> None:
+        if cls._started:
+            return
+        with cls._lock:
+            if cls._started:
+                return
+            thread = threading.Thread(target=cls._loop,
+                                      name="pygpgpu-hip-reclaim", daemon=True)
+            thread.start()
+            cls._started = True
+
+    @classmethod
+    def _loop(cls) -> None:
+        from ..driver import HIP
+        current_ordinal: Optional[int] = None
+        while True:
+            ordinal, release_func, obj_id = cls._queue.get()
+            try:
+                if ordinal is not None and ordinal != current_ordinal:
+                    HIP.hipSetDevice(ordinal)
+                    current_ordinal = ordinal
+                release_func(obj_id)
+            except BaseException:
+                # A destroy of a handle the runtime no longer knows (or of one
+                # a failed device switch left out of scope) is not fatal: the
+                # object died either way, and the error's only reader was the
+                # finalizer. Re-select the device next time, since the runtime
+                # state after a failure is not worth assuming.
+                current_ordinal = None
 
 
 class HIPObject(ABC):
@@ -43,7 +110,21 @@ class HIPObject(ABC):
     def __init__(self, id:Union[int, c_void_p]):
         self._id:Union[int, c_void_p] = id
         self._info:Dict[str, object] = {}
-        self._finalizer = weakref.finalize(self, self._release, self._id)
+        # The device this handle belongs to, for the reclaimer's per-device
+        # selection: `hipSetDevice` is per-thread state, and a destroy must
+        # run against the handle's own device. `None` means "the caller had
+        # no device selected" (a context-less creation), which the reclaimer
+        # answers with its current selection.
+        self._device_ordinal:Optional[int] = None
+        try:
+            from .context import Context
+            current: Optional[Context] = Context.current()
+            if current is not None:
+                self._device_ordinal = current.device.id
+        except BaseException:
+            pass
+        self._finalizer = weakref.finalize(self, self._release_with_device,
+                                           self._device_ordinal, self._id)
         HIPObject._instances[self.__hash__()] = self
 
         self._context = None
@@ -158,8 +239,26 @@ class HIPObject(ABC):
         pass
 
     @classmethod
-    def _release(cls, obj_id:Union[c_void_p, int]):
+    def _release(cls, obj_id:Union[c_void_p, int]) -> None:
+        """Enqueue the destroy for the reclaimer thread -- never call the driver here.
+
+        This runs as a weakref finalizer, which may be on the driver's own
+        callback thread; a direct driver call there wedges the runtime against
+        the main thread's in-flight call (see `_DriverReclaimer`). The device
+        is unknown on this spelling (finalizers registered before the ordinal
+        capture existed), so the reclaimer keeps its current selection.
+        """
         release_func = cls._release_func()
-        if obj_id and release_func is not None:
-            release_func(obj_id)
+        if not obj_id or release_func is None:
+            return
+        _DriverReclaimer.submit(None, release_func, obj_id)
+
+    @classmethod
+    def _release_with_device(cls, ordinal:Optional[int],
+                             obj_id:Union[c_void_p, int]) -> None:
+        """`_release` with the creating thread's device ordinal attached."""
+        release_func = cls._release_func()
+        if not obj_id or release_func is None:
+            return
+        _DriverReclaimer.submit(ordinal, release_func, obj_id)
         

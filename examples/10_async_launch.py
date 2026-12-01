@@ -1,16 +1,16 @@
 """10_async_launch.py -- launch a @kernel function without blocking.
 
-A decorated kernel accepts the same two non-blocking methods as a handwritten
-one:
+A decorated kernel accepts the same non-blocking method as a handwritten one:
 
-    k.submit(...)      -> concurrent.futures.Future
-    k.async_call(...)  -> asyncio.Future
+    k.launch(...)  -> pygpgpu.futures.Future
 
-Both return as soon as the launch is enqueued. The output arrays are written
-back by the completion callback, so a future must resolve before its results are
-read. The bracket selectors work exactly as on a normal call, so
-`k["opencl"].submit(...)` picks a backend and `k[(total, local)].submit(...)`
-fixes the work size.
+It returns as soon as the launch is enqueued, and the same future can be
+consumed both ways: `future.result()` blocks the calling thread, and
+`await future` inside a running event loop waits without blocking it. The
+output arrays are written back by the completion callback, so a future must
+resolve before its results are read. The bracket selectors work exactly as on
+a normal call, so `k["opencl"].launch(...)` picks a backend and
+`k[(total, local)].launch(...)` fixes the work size.
 
 This example names the OpenCL backend explicitly so it is deterministic on a
 machine with several backends. The asyncio path below is deliberately limited to
@@ -46,26 +46,26 @@ def main():
     saxpy[BACKEND](x, y, out, 2.0)
     print("blocking call      :", bool(np.allclose(out, expect)))
 
-    # 2. concurrent.futures: launch, then wait
+    # 2. launch, then block on the future
     out2 = np.zeros_like(x)
-    future = saxpy[BACKEND].submit(x, y, out2, 2.0)
+    future = saxpy[BACKEND].launch(x, y, out2, 2.0)
     future.result()
-    print("submit             :", bool(np.allclose(out2, expect)))
+    print("launch + result()  :", bool(np.allclose(out2, expect)))
 
     # 3. several launches in flight at once
     outs = [np.zeros_like(x) for _ in range(4)]
-    futures = [saxpy[BACKEND].submit(x, y, o, 2.0) for o in outs]
+    futures = [saxpy[BACKEND].launch(x, y, o, 2.0) for o in outs]
     for f in futures:
         f.result()
     print("4 in flight        :", all(bool(np.allclose(o, expect)) for o in outs))
 
-    # 4. asyncio: await the launch instead of blocking on it
+    # 4. asyncio: await the same future instead of blocking on it
     async def run():
         out3 = np.zeros_like(x)
-        await saxpy[BACKEND].async_call(x, y, out3, 2.0)
+        await saxpy[BACKEND].launch(x, y, out3, 2.0)
         return bool(np.allclose(out3, expect))
 
-    print("asyncio            :", asyncio.run(run()))
+    print("await              :", asyncio.run(run()))
 
 
 if __name__ == "__main__":

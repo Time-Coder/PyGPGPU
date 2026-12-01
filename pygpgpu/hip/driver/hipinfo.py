@@ -10,6 +10,7 @@ from .hiptypes import (
     CUarray, CUtexObject, ptr_CUmodule, ptr_CUfunction, ptr_CUdeviceptr, ptr_CUstream, ptr_CUevent,
     ptr_CUarray, ptr_CUtexObject, CUstreamCallback
 )
+from .hipinfo_sig_graph import SIGNATURES as _SIG_GRAPH
 
 
 class HIPInfo:
@@ -186,6 +187,10 @@ func_signatures = {
                                   "kind": c_int, "stream": CUstream},
                          "restype": c_int},
     "hipMemcpy3DAsync": {"args": {"p": c_void_p, "stream": CUstream}, "restype": c_int},
+
+    # The graph family lives beside the rest (its structs and their layout
+    # come from ROCm's headers -- see hipinfo_sig_graph for the ABI notes).
+    **_SIG_GRAPH,
 }
 
 

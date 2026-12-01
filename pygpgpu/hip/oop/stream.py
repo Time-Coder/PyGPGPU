@@ -1,15 +1,13 @@
 from __future__ import annotations
 from ctypes import pointer, c_uint, c_void_p
-from typing import Union, Callable, Set
+from typing import Callable, Set
 from typing_extensions import override
-import asyncio
-from concurrent import futures
 
 from .hipobject import HIPObject
 from .event import Event
 from ..driver import CUstream, CUstreamCallback
 from ..driver import HIP, HIPInfo, hipError
-from ...utils import settle_future
+from ...futures import Future
 
 
 class Stream(HIPObject):
@@ -72,17 +70,18 @@ class Stream(HIPObject):
     def status(self)->int:
         return int(HIP.hipStreamQuery(self.id))
 
-    def create_future(self, future_type:type)->Union[asyncio.Future, futures.Future]:
-        future:Union[asyncio.Future, futures.Future] = future_type()
+    def create_future(self)->Future:
+        future = Future()
 
         def on_completed(stream:Stream, error_code:int):
-            # Runs on a driver thread; settle_future hands the completion to the
-            # event loop so a bare `await future` wakes up.
+            # Runs on a driver thread; the future is a `pygpgpu.futures.Future`,
+            # whose await half schedules this completion onto the awaiting loop
+            # itself.
             if error_code != hipError.SUCCESS:
-                settle_future(future, RuntimeError(
+                future.set_exception(RuntimeError(
                     str(error_code) + ": " + HIPInfo.error_codes[error_code]))
             else:
-                settle_future(future)
+                future.set_result(None)
         
         if self.finished:
             on_completed(self, self.status)

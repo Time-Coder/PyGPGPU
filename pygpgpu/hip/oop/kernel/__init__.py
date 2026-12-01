@@ -2,8 +2,6 @@ from __future__ import annotations
 from ctypes import c_size_t, pointer, sizeof, Structure, byref, memmove, c_void_p, cast
 from ctypes import Union as ctypes_union
 from functools import partial
-import concurrent.futures
-import asyncio
 import threading
 from typing import Dict, List, TYPE_CHECKING, Union, Tuple, Optional
 from typing_extensions import override
@@ -21,6 +19,7 @@ from ..stream import Stream
 from ..mem_object import MemObject
 from ..program_parser import ProgramParser
 from ....utils import detect_work_size, join_with_and, local_size_for_global, device_limits, product
+from ....futures import Future
 from ._kernel_args import _KernelArgsMixin
 from ._kernel_pack import _KernelPackMixin
 from ._kernel_launch import _KernelLaunchMixin, _release_failed_launch
@@ -117,12 +116,9 @@ class Kernel(_KernelArgsMixin, _KernelPackMixin, _KernelLaunchMixin, _KernelAsyn
             self._release_stream(stream, async_launch=False)
 
 
-    def submit(self, *args, **kwargs)->concurrent.futures.Future:
-        return self._launch_async(args, kwargs, concurrent.futures.Future)
-
-
-    def async_call(self, *args, **kwargs)->asyncio.Future:
-        return self._launch_async(args, kwargs, asyncio.Future)
+    def launch(self, *args, **kwargs)->Future:
+        """Launch without waiting; the future settles once every read-back has landed."""
+        return self._launch_async(args, kwargs)
 
 
     def _call(self, args, kwargs, async_launch:bool=False)->Stream:
@@ -251,10 +247,9 @@ __all__ = [
     "_structure_bytes",
     "_take_geometry",
     "args",
-    "async_call",
     "complex_of_dtype",
     "context",
+    "launch",
     "name",
     "program",
-    "submit",
 ]

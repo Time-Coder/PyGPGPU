@@ -14,7 +14,7 @@ matching the rest of the repository.
 - `07` uses the low-level OOP API, on the default OpenCL device;
 - `08` compares backends only across the backends actually present on your machine — a missing one is skipped, so it always produces results;
 - `09` uses only `@kernel` plus atomics, so any single backend works;
-- `10` uses `submit`/`async_call` on a decorated kernel (any backend);
+- `10` uses `launch()` on a decorated kernel (any backend);
 - `11` needs no GPU at all: it runs entirely on the pure-Python backend;
 - `15` needs whichever device backends it finds: `vecops` has one source per backend, and a missing runtime only makes that backend's bracket unavailable;
 - `17` needs a Metal device to launch anything, and on a machine without one it
@@ -33,8 +33,8 @@ matching the rest of the repository.
 | [07_low_level_oop.py](07_low_level_oop.py) | Low-level OOP API: Platforms/Device/Context/Buffer/Program/Kernel |
 | [08_compare_backends.py](08_compare_backends.py) | The same kernel benchmarked on OpenCL / CUDA / HIP |
 | [09_reduction.py](09_reduction.py) | Array-sum reduction: per-element atomics, strided private sums, and a local-memory tree reduction |
-| [10_async_launch.py](10_async_launch.py) | Non-blocking launches of a `@kernel` function: `submit` / `async_call` |
-| [11_python_backend.py](11_python_backend.py) | The pure-Python backend: `k["python"]`, magic loop vs gid-style, plus `submit`/`async_call` |
+| [10_async_launch.py](10_async_launch.py) | Non-blocking launches of a `@kernel` function: `launch()` |
+| [11_python_backend.py](11_python_backend.py) | The pure-Python backend: `k["python"]`, magic loop vs gid-style, plus `launch()` |
 | [11_returns_and_scope.py](11_returns_and_scope.py) | Return values (as parameters, first return wins) and outer-scope variables (parameterized, `nonlocal` written back) |
 | [12_print_in_kernel.py](12_print_in_kernel.py) | `print()` inside a kernel: translated to device `printf` with python's exact rendering |
 | [13_image.py](13_image.py) | One backend-neutral `Image` type: a kernel indexes it like an array (`src[y, x]`), translated into `tex2D`/`surf2Dwrite` on CUDA and `read_imagef`/`write_imagef` on OpenCL, and executed by a host implementation on the `python` backend so all three agree element for element |

@@ -16,6 +16,10 @@ CUfunction = c_void_p
 CUdeviceptr = c_uint64
 CUstream = c_void_p
 CUevent = c_void_p
+# The graph family's opaque handles (CUDA 12.6, include/cuda.h).
+CUgraph = c_void_p
+CUgraphNode = c_void_p
+CUgraphExec = c_void_p
 
 ptr_float: TypeAlias = POINTER(c_float)
 ptr_ptr_void: TypeAlias = POINTER(c_void_p)

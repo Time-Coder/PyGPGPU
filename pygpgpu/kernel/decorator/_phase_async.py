@@ -1,4 +1,4 @@
-"""Chaining the passes of a multi-loop body for submit()/async_call().
+"""Chaining the passes of a multi-loop body for the non-blocking launch().
 
 The passes are dependent launches: each one's host region reads the previous pass's
 read-backs and the next launch cannot start before it. The chain is driven by the
@@ -9,9 +9,10 @@ stream callback may not call the driver API, and the next pass is a driver call.
 from __future__ import annotations
 import concurrent.futures
 import ast
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 from ._phase_readback import flush_deferred
+from ...futures import Future
 
 
 # Shared by every multi-pass submission of the process: the continuation work is small
@@ -24,41 +25,21 @@ _CHAIN_WORKERS: concurrent.futures.ThreadPoolExecutor = concurrent.futures.Threa
 class _PhaseAsyncMixin:
 
     def _launch_phases_async(self, plan: object, args: Tuple[object, ...],
-                             instance: object, launch: str) -> object:
-        """Run every pass of a multi-loop body asynchronously, in order.
+                             instance: object) -> object:
+        """Run every pass of a multi-loop body without blocking, in order.
 
-        Returns the same future shape the single-pass asynchronous path returns: a
-        ``concurrent.futures.Future`` for ``submit`` and an ``asyncio.Future`` for
-        ``async_call``, settled with the call's result once the last pass and its tail
-        have finished.
+        Returns the same future shape a single-pass non-blocking launch returns: a
+        ``pygpgpu.futures.Future``, settled with the call's result once the last pass
+        and its tail have finished.
         """
-        is_asyncio: bool = launch == "async"
+        deliver: Future = Future()
         total: int = len(plan.active_kernels)
-        if is_asyncio:
-            # Imported here so the plain-launch import path never loads asyncio (this
-            # module itself is imported eagerly, as a mixin of the decorator).
-            import asyncio
-            try:
-                caller_loop: Optional[object] = asyncio.get_running_loop()
-            except RuntimeError:
-                caller_loop = None
-            deliver: object = caller_loop.create_future() if caller_loop is not None \
-                else asyncio.Future()
-        else:
-            caller_loop = None
-            deliver: object = concurrent.futures.Future()
 
         def settle_result(result: object) -> None:
-            if is_asyncio and caller_loop is not None:
-                caller_loop.call_soon_threadsafe(self._deliver_result, deliver, result)
-            else:
-                self._deliver_result(deliver, result)
+            self._deliver_result(deliver, result)
 
         def settle_error(error: BaseException) -> None:
-            if is_asyncio and caller_loop is not None:
-                caller_loop.call_soon_threadsafe(self._deliver_error, deliver, error)
-            else:
-                self._deliver_error(deliver, error)
+            self._deliver_error(deliver, error)
 
         def finish() -> None:
             """The tail: it runs once the last pass's read-backs have landed."""
@@ -110,7 +91,7 @@ class _PhaseAsyncMixin:
                 phase_kernel: object = plan.active_kernels[position]
                 bound = (phase_kernel[plan.phase_geometry]
                          if plan.phase_geometry is not None else phase_kernel)
-                inner: object = bound.submit(*phase_args)
+                inner: object = bound.launch(*phase_args)
             except BaseException as error:  # noqa: BLE001
                 settle_error(error)
                 return

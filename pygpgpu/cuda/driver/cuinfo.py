@@ -19,6 +19,7 @@ from .cuinfo_types import (
 from .cuinfo_errors import error_codes
 from .cuinfo_sig_array import SIGNATURES as _SIG_ARRAY
 from .cuinfo_sig_device import SIGNATURES as _SIG_DEVICE
+from .cuinfo_sig_graph import SIGNATURES as _SIG_GRAPH
 from .cuinfo_sig_launch import SIGNATURES as _SIG_LAUNCH
 from .cuinfo_sig_module import SIGNATURES as _SIG_MODULE
 
@@ -39,4 +40,5 @@ class CUInfo:
         **_SIG_ARRAY,
         **_SIG_MODULE,
         **_SIG_LAUNCH,
+        **_SIG_GRAPH,
     }

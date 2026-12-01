@@ -4,8 +4,7 @@ from typing import Dict, TYPE_CHECKING, Tuple, overload
 from ..driver import cl_kernel
 from .clobject import CLObject
 from .program_info import ArgInfo
-import concurrent.futures
-import asyncio
+from ...futures import Future
 
 if TYPE_CHECKING:
     from .program import Program
@@ -51,9 +50,7 @@ class Kernel(CLObject):
     
     def __call__(self, *args, **kwargs)->None: ...
 
-    def submit(self, *args, **kwargs)->concurrent.futures.Future: ...
-    
-    def async_call(self, *args, **kwargs)->asyncio.Future: ...
+    def launch(self, *args, **kwargs)->Future: ...
 
     def __getitem__(self, work_sizes:Tuple[int, int])->Kernel: ...
 

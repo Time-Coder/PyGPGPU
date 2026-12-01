@@ -162,13 +162,14 @@ def context_for(target: Target) -> object:
 def copy_queue(target: Target) -> object:
     """Take an execution channel for one copy, from the asynchronous pool.
 
-    Copies are asynchronous like an asynchronous launch, so they draw from the same
-    non-blocking pool the ``submit``/``async_call`` launches use. The caller must return
+    Copies are asynchronous like a non-blocking launch, so they draw from the same
+    pool ``launch()`` draws from. The caller must return
     it with :func:`release_copy_queue` once the copy's event completes.
     """
     if target.backend == "metal":
-        # Metal's launch path waits on its own command buffer and its buffers are shared
-        # memory, so there is no pool to draw from and nothing to hand back.
+        # Nothing to draw from: a Metal copy writes straight into the binding's
+        # StorageModeShared bytes, so it is a host memcpy rather than work queued on a
+        # channel. `release_copy_queue` therefore has nothing to hand back either.
         return None
     context = context_for(target)
     if target.backend == "cuda":

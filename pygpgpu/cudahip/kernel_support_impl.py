@@ -7,11 +7,9 @@
 # import sites do not change.
 from __future__ import annotations
 
-import asyncio
 import concurrent.futures
 import threading
 from typing import Optional
-
 import numpy as np
 
 
@@ -47,7 +45,7 @@ def build_kernel_support(thread_prefix:str)->type:
         """Lazily create the worker pool that completes asynchronous launches.
 
         A launch that finds every pooled stream busy is finished here instead of on
-        the caller's thread, so submit()/async_call() never block. The pool is created
+        the caller's thread, so launch() never blocks. The pool is created
         on first use so importing the backend stays free of threads.
         """
         nonlocal _executor
@@ -59,12 +57,7 @@ def build_kernel_support(thread_prefix:str)->type:
 
     @staticmethod
     def _set_future_error(future:object, error:BaseException)->None:
-        """Deliver an exception to an asyncio or concurrent future from any thread."""
-        if isinstance(future, asyncio.Future):
-            loop = future.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(future.set_exception, error)
-                return
+        """Deliver an exception to a launch future from any thread."""
         future.set_exception(error)
 
     @staticmethod
@@ -75,14 +68,7 @@ def build_kernel_support(thread_prefix:str)->type:
         except BaseException as caught:
             error = caught
         if error is None:
-            if isinstance(future, asyncio.Future):
-                loop = future.get_loop()
-                if loop.is_running():
-                    loop.call_soon_threadsafe(future.set_result, None)
-                else:
-                    future.set_result(None)
-            else:
-                future.set_result(None)
+            future.set_result(None)
         else:
             _Support._set_future_error(future, error)
         return error

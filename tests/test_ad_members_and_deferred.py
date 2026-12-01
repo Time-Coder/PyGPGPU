@@ -242,14 +242,14 @@ def test_grad_submit_returns_a_future(gpu_backend):
 
     x = _tracked()
     target = gnp.zeros(8, np.float32)
-    future = squared_error.grad()[gpu_backend].submit(x, target)
+    future = squared_error.grad()[gpu_backend].launch(x, target)
     future.result()
     # The gradient buffers travel as the launch arguments; `.grad` holds them, and the
     # future resolving is what makes them safe to read.
     np.testing.assert_allclose(_host(x.grad), 2.0 * _host(x), rtol=1e-5)
 
 
-def test_value_and_grad_refuses_submit():
+def test_value_and_grad_refuses_launch():
     """`value_and_grad` answers the loss VALUE, which a deferred launch cannot carry."""
     @kernel
     def squared_error(x, target):
@@ -261,10 +261,10 @@ def test_value_and_grad_refuses_submit():
     x = _tracked()
     target = gnp.zeros(8, np.float32)
     with pytest.raises(SyntaxError, match="deferred"):
-        squared_error.value_and_grad().submit(x, target)
+        squared_error.value_and_grad().launch(x, target)
 
 
-def test_vjp_refuses_submit():
+def test_vjp_refuses_launch():
     """vjp's forward is synchronous and its pullback is a closure: no deferred spelling."""
     @kernel
     def twice(x, out):
@@ -275,7 +275,7 @@ def test_vjp_refuses_submit():
     x = _tracked()
     out = gnp.zeros(8, np.float32)
     with pytest.raises(SyntaxError, match="deferred"):
-        twice.vjp().submit(x, out)
+        twice.vjp().launch(x, out)
 
 
 def test_tape_still_records_around_deferred_calls(gpu_backend):

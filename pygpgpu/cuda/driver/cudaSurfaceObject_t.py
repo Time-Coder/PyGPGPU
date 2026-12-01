@@ -7,6 +7,7 @@ import imageio.v3 as iio
 
 from ...constants import KernelFlags
 from .image_shape import extents_from_data, extents_from_shape, split_channels
+from .cudaTextureObject_t import AddressMode
 
 
 class cudaSurfaceObject_t:
@@ -33,8 +34,8 @@ class cudaSurfaceObject_t:
     def __init__(self, data:Union[str, np.ndarray, None]=None,
                  shape:Optional[Tuple[int, ...]]=None,
                  dtype:Any=np.float32,
-                 address_mode:Optional[Any]=None):
-        self._address_mode:Optional[Any] = address_mode
+                 address_mode:AddressMode=None):
+        self._address_mode:AddressMode = address_mode
         # A surface is both read and written by kernels, which is what the static
         # analysis reports for it; declaring it here keeps that intent explicit.
         self._kernel_flags:KernelFlags = KernelFlags.Readed | KernelFlags.Writed
@@ -105,7 +106,7 @@ class cudaSurfaceObject_t:
         return self._dtype
 
     @property
-    def address_mode(self)->Optional[Any]:
+    def address_mode(self)->AddressMode:
         return self._address_mode
 
     @property

@@ -167,7 +167,7 @@ Layer.scaled(x)          # cls 就是接收者: 类成员就是 kernel 参数
 
 类型注解是可选的(它们服务于编辑器与类型检查器, 不参与翻译): 设备类型来自调用时的实参, kernel 按类型签名分别特化。
 
-**classmethod kernel 以类为接收者。** `@kernel` 也可以装饰 `@classmethod`, 两种顺序都行——`cls` 就是接收者, `cls.<attr>` 读取(标量、数组, 甚至循环上界)与 `cls.<helper>(...)` 的设备调用, 和实例方法上的 `self.<attr>` 完全一致。`@kernel @classmethod` 与 `@classmethod @kernel` 绑定方式相同: 调用写 `Layer.scaled(x)`, `cls.version = 9` 重绑类属性并在启动后回到调用方(持有该类的别名能看到), `submit()`/`async_call()` 也以同样方式落地。
+**classmethod kernel 以类为接收者。** `@kernel` 也可以装饰 `@classmethod`, 两种顺序都行——`cls` 就是接收者, `cls.<attr>` 读取(标量、数组, 甚至循环上界)与 `cls.<helper>(...)` 的设备调用, 和实例方法上的 `self.<attr>` 完全一致。`@kernel @classmethod` 与 `@classmethod @kernel` 绑定方式相同: 调用写 `Layer.scaled(x)`, `cls.version = 9` 重绑类属性并在启动后回到调用方(持有该类的别名能看到), `launch()` 也以同样方式落地。
 
 **输出数组用返回值表示。** kernel 用 numpy 创建结果并 `return` 它——形状与 dtype 由 numpy 自己决定, 调用方拿到的是普通 ndarray; 不需要预先分配 `out` 参数。魔法循环之外创建的对象在宿主上创建一次、由所有工作项共享; 循环之内创建的是每个工作项私有的设备端对象。两者都可以返回, 每条 `return` 语句可以有各自的形状, 第一个 return 的工作项获胜。
 
@@ -408,7 +408,7 @@ vecadd.vecadd["opencl"][(3907, 256)](a, a, out, np.int32(len(a)))   # 后端 + w
 - **子函数** —— kernel 里调用的子函数不需要装饰器、不需要注解, 在调用点按实参类型单态化, 子函数再调子函数递归支持。([03](examples/03_nd_loop_and_class_method.py))
 - **设备函数的递归** —— 一个子函数或方法自调用本身, 在每个后端都被自动编译成循环: 尾调用、调用者消费的结果(`r = f(...)` 之后接语句, 或 `return g(f(...))` 且递归调用位于任意参数位置), 以及每层被替换的结构体参数(光线追踪的弹射光线)。循环无法排序的形状——包裹表达式读取逐层不同的值、或一个表达式里两次自调用——会被拒绝并给出原因; CUDA 与 HIP 通过原生递归承接这些形状。([光线追踪](examples/ray_tarcing_in_one_weekend/render.py))
 - **访问外层作用域变量** —— 函数体读取的外层变量成为 kernel 参数, 改变后下一次调用立即生效; 用 `nonlocal`/`global` 声明的标量在调用后写回原作用域。([11_returns_and_scope.py](examples/11_returns_and_scope.py))
-- **异步启动** —— 同一个装饰函数上有 `submit()`(`concurrent.futures.Future`)与 `await k.async_call(...)`(`asyncio.Future`), 中括号同样适用。([10](examples/10_async_launch.py))
+- **异步启动** —— `k.launch(...)` 在每个后端上都返回同一个 future(`pygpgpu.futures.Future`), 既能用 `.result()` 阻塞等待, 也能在事件循环里 `await k.launch(...)`; 中括号同样适用。([10](examples/10_async_launch.py))
 - **宿主库，一套拼写** — cuBLAS/hipBLAS、cuBLASLt/hipBLASLt 和 cuFFT/hipFFT 每对后端绑定一次，在两侧都以同样的行主序 numpy 布局调用（`pygpgpu.cuda_libraries.gemm(a, b, out)`、`pygpgpu.hip_libraries.gemm(a, b, out)`）；状态码代为检查，设备内存走后端 kernel 已在用的那条路。
 - **随机数** —— kernel 函数体用熟悉的拼写取随机数（`random.random()`、`random.expovariate(...)`、`np.random.gamma(...)` 等）；种子与 work item 由发射方掌握，辅助函数取随机数既不传 `tid` 也不传 `seed`。每个 work item 一条自己的序列，基准种子从主机生成器的状态提取。([21](examples/21_random_numbers.py))
 

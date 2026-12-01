@@ -27,6 +27,15 @@ class _NoDeviceProgram:
     id = 0
 
 
+class _NoQueue:
+    """A stand-in for a launch's command queue, for tests that never reach it.
+
+    `MetalKernel._bind_args` takes the queue the launch runs on, because a pooled
+    launch binds on the channel it will travel on. A test that only exercises the
+    checks made *before* the first binding can pass this and stay device-free.
+    """
+
+
 def _translate(func: Any, n_args: int) -> FunctionTranslator:
     types = [infer_ctype(np.zeros(8, np.float32)) for _ in range(n_args)]
     translator = FunctionTranslator(func, types, "metal", lambda name: None, {},

@@ -177,14 +177,14 @@ def test_a_class_member_store_comes_home(runner):
     assert _ClassWriter.version == 9
 
 
-def test_the_member_store_survives_an_async_launch():
+def test_the_member_store_survives_a_non_blocking_launch():
     instance = _InstanceWriter()
     out = np.zeros(4, dtype=np.float32)
-    instance.run.submit(out).result()
+    instance.run.launch(out).result()
     assert instance.count == 3
 
 
-def test_an_object_argument_member_store_survives_submit():
+def test_an_object_argument_member_store_survives_launch():
     class _Bag:
         def __init__(self) -> None:
             self.base = 1.0
@@ -195,15 +195,15 @@ def test_an_object_argument_member_store_survives_submit():
 
     bag = _Bag()
     body = kernel(_body)
-    # Every backend except the interpreter: the settle callback of a submit() must
+    # Every backend except the interpreter: the settle callback of a launch() must
     # run the object binding the synchronous path runs, or the member store the
     # device made never reached the caller's object (pinned after the audit found
-    # exactly that gap on the single-pass submit path).
+    # exactly that gap on the single-pass non-blocking path).
     for backend in ("cuda", "opencl"):
         if not any(str(device).startswith(backend) for device in _available()):
             continue
         bag.base = 1.0
-        body[backend].submit(bag, np.zeros(4, dtype=np.float32)).result()
+        body[backend].launch(bag, np.zeros(4, dtype=np.float32)).result()
         assert bag.base == 7.0
 
 
@@ -452,13 +452,13 @@ def test_a_cls_named_receiver_kernel_launches_without_the_wrapper(runner):
     np.testing.assert_allclose(out, np.full(4, 4.0, dtype=np.float32))
 
 
-def test_the_class_form_submit_passes_the_receiver():
-    """`Klass.method[backend].submit(instance, ...)` launches with the receiver.
+def test_the_class_form_launch_passes_the_receiver():
+    """`Klass.method[backend].launch(instance, ...)` launches with the receiver.
 
-    Regression: `_KernelCall._launch` lacked the instance-method peel `__call__` had,
-    so the class form's submit consumed the receiver as a skipped parameter and
-    launched with none. Both spellings now go through one `_bind_call`, peel
-    included.
+    Regression: `_KernelCall._dispatch_launch` lacked the instance-method peel
+    `__call__` had, so the class form's launch consumed the receiver as a skipped
+    parameter and launched with none. Both spellings now go through one
+    `_bind_call`, peel included.
     """
 
     class _Scaler:
@@ -473,5 +473,5 @@ def test_the_class_form_submit_passes_the_receiver():
     x = np.arange(4, dtype=np.float32)
     for backend in _available():
         out = np.zeros(4, dtype=np.float32)
-        _Scaler.apply[backend].submit(_Scaler(), x, out).result()
+        _Scaler.apply[backend].launch(_Scaler(), x, out).result()
         np.testing.assert_allclose(out, 3.0 * x)

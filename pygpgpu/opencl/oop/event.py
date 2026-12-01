@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from .clobject import CLObject
 from ctypes import pointer, c_void_p
-import concurrent.futures
-import asyncio
 from typing import Dict, Optional, Callable, List, TYPE_CHECKING, Union, Set
 from typing_extensions import override
 
@@ -20,7 +18,7 @@ from ..driver import (
     ErrorCode
 )
 
-from ...utils import settle_future
+from ...futures import Future
 
 if TYPE_CHECKING:
     from .context import Context
@@ -85,8 +83,8 @@ class Event(CLObject):
             return (cl_event * len(events))(*[event.id for event in events])
 
     @staticmethod
-    def create_future(events:List[Event], future_type:type)->Union[concurrent.futures.Future, asyncio.Future]:
-        future = future_type()
+    def create_future(events:List[Event])->Future:
+        future = Future()
         error_messages:List[str] = []
         copied_events:List[Event] = events.copy()
 
@@ -96,12 +94,13 @@ class Event(CLObject):
                 error_messages.append(event.error_message)
 
             if not copied_events:
-                # Runs on a driver thread; settle_future hands the completion to
-                # the event loop so a bare `await future` wakes up.
+                # Runs on a driver thread; the future is a
+                # `pygpgpu.futures.Future`, whose await half schedules this
+                # completion onto the awaiting loop itself.
                 if not error_messages:
-                    settle_future(future)
+                    future.set_result(None)
                 else:
-                    settle_future(future, RuntimeError("\n\n".join(error_messages)))
+                    future.set_exception(RuntimeError("\n\n".join(error_messages)))
 
         if not events:
             future.set_result(None)

@@ -31,7 +31,7 @@ class _PykernelOuterMixin:
         parameterizing it instead of inlining it. A declared `nonlocal`/`global` scalar
         travels as a one-element buffer, because the device writes through the pointer;
         the buffer is copied back into the scope once the launch has completed (see
-        _write_back_outer and _with_returns). An outer array is passed as itself, and the
+        _write_back_outer). An outer array is passed as itself, and the
         backend's read/write analysis reads it back when the kernel wrote it.
         """
         args:List[object] = []

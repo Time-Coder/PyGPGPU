@@ -7,7 +7,6 @@ from .analysis import (
     prepare_structure_classes,
 )
 from .frame import (
-    _asyncio_future,
     _pool,
     PythonFrame,
 )
@@ -23,6 +22,7 @@ from types import CodeType
 from typing import Callable, List, Optional, Tuple
 import numpy as np
 from ..host_runtime import get_host_frame, set_host_frame
+from ...futures import Future
 from ...utils import local_size_for_global
 
 
@@ -31,8 +31,8 @@ class PythonKernel:
     """Execution engine of one ``@kernel`` function on the python backend.
 
     Mirrors the interface of a compiled backend kernel closely enough for
-    :meth:`PyKernel._invoke` to treat it as one: ``call`` / ``submit`` / ``async_call``
-    with an optional ``(global, local)`` work size.
+    :meth:`PyKernel._invoke` to treat it as one: ``call`` / ``launch`` with an
+    optional ``(global, local)`` work size.
     """
 
     def __init__(self, func: Callable, is_method: bool, self_param: str = "",
@@ -90,10 +90,17 @@ class PythonKernel:
             self._run, instance, args, global_size, local_size)
         if launch == "call":
             return work()
-        if launch == "submit":
-            return _pool().submit(work)
-        if launch == "async":
-            return _asyncio_future(_pool().submit(work))
+        if launch == "launch":
+            future: Future = Future()
+
+            def run() -> None:
+                try:
+                    future.set_result(work())
+                except BaseException as error:
+                    future.set_exception(error)
+
+            _pool().submit(run)
+            return future
         raise ValueError(f"unknown launch style '{launch}'")
 
     # ----- execution -----

@@ -282,9 +282,9 @@ class _PykernelCallMixin:
             # pass had queued, and read whatever the bytes happened to be.
             device_obj.default_context.sync()
         elif backend == "metal":
-            # Metal's launch waits on its own command buffer, so every launch that
-            # returned has already completed; the queue is serial, which makes that
-            # wait cover the launches before it too.
+            # Metal has no context-wide barrier either: a non-blocking launch is still
+            # running when it returns, and a pooled context may have several in flight at
+            # once, so the context's own wait for them is what a pass boundary needs.
             device_obj.default_context.sync()
 
 

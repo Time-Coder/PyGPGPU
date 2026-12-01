@@ -235,17 +235,14 @@ def test_a_scalar_where_an_array_is_annotated_fails_at_the_launch(gpu_backend):
     assert "not an array parameter" in str(caught.value)
 
 
-def test_submit_and_async_call_use_the_same_binding(backend):
-    """The non-blocking entry points bind arguments the same way, so they fail alike."""
+def test_launch_binds_arguments_like_the_call(backend):
+    """The non-blocking entry point binds arguments the same way, so it fails alike."""
     x = np.zeros(4, dtype=np.float32)
     kern = _target(kernel_three, backend)
     expected: str = _message(lambda: _misuse(plain_three)(1, 2, 3, 4), "plain_three")
-    with pytest.raises(TypeError) as submit_error:
-        kern.submit(x, x, x, 4)
-    with pytest.raises(TypeError) as async_error:
-        kern.async_call(x, x, x, 4)
-    assert str(submit_error.value).replace("kernel_three()", "<kernel>()") == expected
-    assert str(async_error.value).replace("kernel_three()", "<kernel>()") == expected
+    with pytest.raises(TypeError) as launch_error:
+        kern.launch(x, x, x, 4)
+    assert str(launch_error.value).replace("kernel_three()", "<kernel>()") == expected
 
 
 # ---------------------------------------------------------------------------

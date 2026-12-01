@@ -259,21 +259,20 @@ class _RunLaunchMixin:
         # dependent launches, and its chain is driven by the backend's own completion
         # events rather than by a thread that waits (see _phase_async). A single-phase
         # body (the common case) launches whole.
-        if launch in ("submit", "async"):
+        if launch == "launch":
             if len(plan.active_kernels) > 1:
                 # Dependent passes: each waits for the previous one's completion event,
                 # so the chain is driven by the backend's futures, not by a waiting
                 # thread (see _phase_async).
-                return self._launch_phases_async(plan, args, instance, launch)
+                return self._launch_phases_async(plan, args, instance)
             plan.bound_async = (plan.active_kernels[0][plan.phase_geometry]
                            if plan.phase_geometry is not None else plan.active_kernels[0])
-            plan.future:object = (plan.bound_async.submit(*plan.launch_args) if launch == "submit"
-                             else plan.bound_async.async_call(*plan.launch_args))
+            plan.future:object = plan.bound_async.launch(*plan.launch_args)
             # The statements after the loop are the host tail: a body whose answer is
             # `return <expression>` after the loop has no claim word at all -- the
             # translator withheld it because no work item ever claims -- so the value
             # only exists once the tail has run. The synchronous path runs it inline
-            # below; the asynchronous path runs it when the future settles, exactly
+            # below; the non-blocking path runs it when the future settles, exactly
             # where its read-backs have landed. A body with no tail and nothing to
             # write back settles with no extra work.
             plan.tail_statements:List[ast.stmt] = list(

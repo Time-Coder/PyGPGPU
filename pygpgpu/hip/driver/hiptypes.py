@@ -16,6 +16,12 @@ CUdeviceptr = c_ulonglong
 CUmodule = c_void_p
 CUfunction = c_void_p
 CUstream = c_void_p
+# The graph family's opaque handles: `hipGraph_t`/`hipGraphNode_t`/
+# `hipGraphExec_t` are all `struct ...*` in the ROCm header (a pointer), so a
+# void pointer is the carrier -- the same spelling every other handle uses.
+CUgraph = c_void_p
+CUgraphNode = c_void_p
+CUgraphExec = c_void_p
 CUevent = c_void_p
 
 ptr_CUmodule = POINTER(CUmodule)

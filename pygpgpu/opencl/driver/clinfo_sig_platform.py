@@ -1,6 +1,6 @@
 """CL function signatures: the platform family."""
 from ctypes import (
-    c_uint, c_int, c_void_p, c_ulong, c_size_t,
+    c_uint, c_int, c_void_p, c_ulong, c_size_t, c_char_p,
 )
 from typing import Any, Dict
 
@@ -20,6 +20,20 @@ from .clinfo_errors import (
 )
 
 SIGNATURES:Dict[str, Any] = {
+        # void* clGetExtensionFunctionAddressForPlatform(cl_platform_id platform,
+        #     const char* func_name);
+        #
+        # The ICD loader's own export (cl_khr_icd): every extension's entry
+        # points resolve through it, per platform. A platform that does not
+        # implement the extension answers NULL.
+        "clGetExtensionFunctionAddressForPlatform": {
+            "args": {
+                "platform": cl_platform_id,
+                "func_name": c_char_p,
+            },
+            "restype": c_void_p,
+        },
+
         "clGetPlatformInfo": {
             "args": {
                 "platform": cl_platform_id,

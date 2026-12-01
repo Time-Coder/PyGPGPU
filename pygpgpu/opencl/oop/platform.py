@@ -40,6 +40,11 @@ class Platform(CLObject):
         # on a machine that plainly had a device. The fetch is one critical section instead,
         # so the second thread waits and then sees the finished tuple.
         self.__device_lock = threading.RLock()
+        # Extension entry points resolved through
+        # clGetExtensionFunctionAddressForPlatform, keyed by function name.
+        # `False` is the "not resolved yet" marker; a resolved-but-absent
+        # extension stores None (see extension_function_for).
+        self.__extension_functions:Dict[str, object] = {}
     
     @property
     def extensions(self)->List[str]:
@@ -186,3 +191,36 @@ class Platform(CLObject):
     @staticmethod
     def _release_func()->object:
         return None
+
+    def extension_function_for(self, name:str)->Optional[object]:
+        """The platform's callable for one extension entry point, or None.
+
+        `cl_khr_command_buffer`'s functions are NOT in the ICD loader's export
+        table: an extension's entry points are fetched per platform through
+        `clGetExtensionFunctionAddressForPlatform`, and a platform that does
+        not implement the extension answers NULL. The returned address is
+        bound with the signature table's ctypes types once and cached on the
+        platform (a resolution is a driver call; the answer is stable for the
+        platform's lifetime).
+        """
+        cached:Optional[object] = self.__extension_functions.get(name, False)
+        if cached is not False:
+            return cached  # False = not yet resolved; None = resolved, absent
+
+        from ctypes import CFUNCTYPE, cast
+        from ..driver.clinfo import CLInfo
+        signature:Optional[Dict[str, object]] = CLInfo.func_signatures.get(name)
+        if signature is None:
+            raise KeyError(f"no signature table entry for the extension function '{name}'")
+
+        address = CL.clGetExtensionFunctionAddressForPlatform(self.id, name.encode("utf-8"))
+        function:Optional[object] = None
+        if address:
+            # The signature table's argtypes/restype make the bound pointer a
+            # checked callable, the same contract bind_entry_point gives a
+            # core entry point.
+            proto = CFUNCTYPE(signature["restype"],
+                              *list(signature["args"].values()))
+            function = cast(address, proto)
+        self.__extension_functions[name] = function
+        return function

@@ -30,6 +30,7 @@ from .clinfo_query_types import (
     sampler_info_types,
 )
 from .clinfo_sig_context import SIGNATURES as _SIG_CONTEXT
+from .clinfo_sig_command_buffer import SIGNATURES as _SIG_COMMAND_BUFFER
 from .clinfo_sig_device import SIGNATURES as _SIG_DEVICE
 from .clinfo_sig_enqueue import SIGNATURES as _SIG_ENQUEUE
 from .clinfo_sig_event import SIGNATURES as _SIG_EVENT
@@ -61,6 +62,14 @@ class CLInfo:
         **_SIG_ENQUEUE,
         **_SIG_EVENT,
         **_SIG_MISC,
+        # The cl_khr_command_buffer family: extension entry points, resolved
+        # per platform through clGetExtensionFunctionAddressForPlatform (the
+        # ICD loader does not export them). The driver's Func call path binds
+        # a resolved function the same way it binds a core one, so a platform
+        # that carries the extension launches through this table unchanged
+        # and one that does not answers None at the resolution (see
+        # Platform.extension_function_for).
+        **_SIG_COMMAND_BUFFER,
     }
 
     platform_info_types = platform_info_types

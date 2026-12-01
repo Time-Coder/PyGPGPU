@@ -94,6 +94,13 @@ class ErrorCode(IntEnum):
     CL_D3D11_RESOURCE_ALREADY_ACQUIRED_KHR    = -1008
     CL_D3D11_RESOURCE_NOT_ACQUIRED_KHR        = -1009
     CL_INVALID_GL_SHAREGROUP_REFERENCE_KHR    = -1000
+    # cl_khr_command_buffer (OpenCL 3.1.2 finalized the extension; cl_ext.h
+    # numbers these beside the other KHR codes).
+    CL_INVALID_COMMAND_BUFFER_KHR             = -1138
+    CL_INVALID_SYNC_POINT_WAIT_LIST_KHR       = -1139
+    CL_INCOMPATIBLE_COMMAND_QUEUE_KHR         = -1140
+    # cl_khr_command_buffer_mutable_dispatch
+    CL_INVALID_MUTABLE_COMMAND_KHR            = -1141
 
     @classmethod
     def dtype(cls):

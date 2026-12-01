@@ -59,34 +59,31 @@ def test_metal_is_a_zero_copy_backend_and_exposes_what_that_needs() -> None:
     assert not hasattr(Buffer, "__slots__")
 
 
-def test_the_async_forms_reach_the_bound_launch() -> None:
-    """`submit`/`async_call` on an unbracketed kernel launch with an automatic grid.
+def test_the_launch_reaches_the_bound_launch() -> None:
+    """`launch()` on an unbracketed kernel launches with an automatic grid.
 
-    `@kernel` offers those on every backend, so Metal answers with a launch rather
+    `@kernel` offers it on every backend, so Metal answers with a launch rather
     than an AttributeError: a `MetalKernel` is bracketed (its `BoundKernel` carries
-    the work size), and the async forms bracket `None` -- the same automatic
+    the work size), and the non-blocking form brackets `None` -- the same automatic
     one-threadgroup grid a synchronous call takes -- before launching. This pins the
     plumbing a machine without a Metal device can see: the refusal is gone, and the
     failure the launch meets (no device) surfaces through the future, the way a real
     failure on hardware would.
     """
-    import concurrent.futures
-
+    from pygpgpu.futures import Future
     from pygpgpu.metal.oop.kernel import MetalKernel
 
     kernel = MetalKernel(None, "k")
-    submit_future = kernel.submit()
-    assert isinstance(submit_future, concurrent.futures.Future)
-    with pytest.raises(BaseException) as submit_error:
-        submit_future.result(timeout=10)
-    assert not isinstance(submit_error.value, NotImplementedError)
+    future = kernel.launch()
+    assert isinstance(future, Future)
+    with pytest.raises(BaseException) as launch_error:
+        future.result(timeout=10)
+    assert not isinstance(launch_error.value, NotImplementedError)
     # The failure surfaces through the future; retrieve it so the interpreter does
     # not log "Future exception was never retrieved" after the test returns.
-    _ = submit_future.exception()
+    _ = future.exception()
 
-    async_future = kernel.async_call()
-    # `async_call` answers an asyncio future, whose `exception()` never raises.
-    assert hasattr(async_future, "exception")
-    # The launch failure travels on it the same way; retrieving the exception is
-    # what stops the loop from logging "exception was never retrieved" later.
-    assert async_future.exception() is not None
+    # The same future blocks AND awaits: `exception()` reads a settled failure
+    # without raising, and `__await__` is what an event loop drives.
+    assert future.exception() is not None
+    assert hasattr(future, "__await__")

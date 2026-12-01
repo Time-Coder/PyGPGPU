@@ -12,7 +12,7 @@ for small inputs -- and it is a reference implementation of the launch semantics
   replacement of "one work item per element". The domain comes from `@kernel(domain="data")`
   or from a `(total, local)` bracket.
 
-`submit` / `async_call` work here too, on a ThreadPoolExecutor (one launch is still
+`launch()` works here too, on a ThreadPoolExecutor (one launch is still
 serial; concurrent launches must write different arrays).
 
 Run:
@@ -51,20 +51,20 @@ def main():
     assert np.allclose(out, expect)
     print("saxpy['python']            OK")
 
-    # 2) submit -> concurrent.futures.Future (executed on a thread pool)
+    # 2) launch -> pygpgpu.futures.Future (executed on a thread pool, blocked on here)
     out2 = np.zeros_like(x)
-    future = saxpy["python"].submit(x, y, out2, 2.0)
+    future = saxpy["python"].launch(x, y, out2, 2.0)
     future.result()
     assert np.allclose(out2, expect)
-    print("saxpy['python'].submit     OK")
+    print("saxpy['python'].launch     OK")
 
-    # 3) async_call -> asyncio.Future
+    # 3) the same future, awaited inside a running loop instead of blocked on
     async def run():
         out3 = np.zeros_like(x)
-        await saxpy["python"].async_call(x, y, out3, 2.0)
+        await saxpy["python"].launch(x, y, out3, 2.0)
         return bool(np.allclose(out3, expect))
 
-    print("saxpy['python'].async_call", "OK" if asyncio.run(run()) else "FAILED")
+    print("saxpy['python'] await      OK" if asyncio.run(run()) else "FAILED")
 
     # 4) gid-style kernel: the declaration supplies the domain, so the body runs once
     #    per element and the atomics add up exactly (serial execution, no races)

@@ -4,7 +4,6 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from ..translator import ReturnSiteLayout
 import ast
-import concurrent.futures
 from typing import (
     Dict,
     List,
@@ -12,7 +11,7 @@ from typing import (
     Tuple,
 )
 import numpy as np
-from ...utils import _current_loop
+from ...futures import Future
 from .slots import (
     _return_value,
 )
@@ -142,69 +141,6 @@ class _PykernelReturnsMixin:
         return tuple(values) if layout["is_tuple"] else values[0]
 
 
-    def _with_returns(self, future:object,
-                      return_state:Dict[str, object],
-                      returns:Optional[Dict[str, object]],
-                      full:List[object],
-                      outer_state:Optional[Dict[str, object]]=None,
-                      created:Optional[Dict[str, object]]=None)->object:
-        """Wrap an asynchronous launch so its future resolves to the returned value.
-
-        The backend future resolves once every read-back has completed (see the kernel
-        classes), so by the time this callback runs the slots hold the winner's values.
-        A backend future may be bound to a loop other than the caller's (the python
-        backend installs one when none is running), so an asyncio result is delivered
-        through a fresh future on the caller's running loop when there is one, and is
-        otherwise completed in place on whatever loop the backend future uses.
-        """
-        # Imported here so the plain-launch import path never loads asyncio (this
-        # module is imported eagerly, as a mixin of the decorator).
-        import asyncio
-        is_asyncio:bool = isinstance(future, asyncio.Future)
-        deliver:object = concurrent.futures.Future()
-        try:
-            caller_loop:object = asyncio.get_running_loop()
-        except RuntimeError:
-            caller_loop = None
-        if is_asyncio:
-            deliver = caller_loop.create_future() if caller_loop is not None else future
-
-        def settle(*_args:object)->None:
-            error:Optional[BaseException] = None
-            try:
-                error = future.exception()
-            except BaseException as caught:  # cancelled, or never resolved
-                error = caught
-
-            def apply() -> None:
-                if deliver.done():
-                    return
-                if error is not None:
-                    deliver.set_exception(error)
-                else:
-                    # Write-back happens here, after the launch has completed and its
-                    # buffers have been read back, so a declared outer scalar holds the
-                    # value the kernel left in it by the time the caller sees the result.
-                    if outer_state is not None:
-                        self._write_back_outer(outer_state)
-                    deliver.set_result(self._finish_returns(return_state, returns, full, created)
-                                       if return_state else None)
-
-            if is_asyncio:
-                try:
-                    future.get_loop().call_soon_threadsafe(apply)
-                except RuntimeError:
-                    pass  # the loop was closed before the launch finished
-                return
-            apply()
-
-        if future.done():
-            settle()
-        else:
-            future.add_done_callback(settle)
-        return deliver
-
-
     def _with_tail(self, future:object,
                    tail_statements:List[ast.stmt],
                    args:Tuple[object, ...], instance:object,
@@ -218,7 +154,7 @@ class _PykernelReturnsMixin:
                    full:List[object],
                    created:Optional[Dict[str, object]]=None,
                    object_binding:object=None)->object:
-        """Wrap an asynchronous launch so its future resolves the way a call would.
+        """Wrap a non-blocking launch so its future resolves the way a call would.
 
         The synchronous launch runs the host tail (the statements after the last
         loop, whose `return` is often the answer) and writes the outer scalars back
@@ -226,10 +162,16 @@ class _PykernelReturnsMixin:
         backend future resolves once every read-back has completed, so the settle
         callback runs the tail there and finishes exactly as the inline path does.
         A body with neither a tail nor a write-back (and no device claim) never
-        reaches this method. The backend future resolves from the driver's callback,
-        and the tail must not race it: the value is delivered through a fresh future
-        (a concurrent one, or one on the caller's loop for asyncio), settled only
-        after the tail has run.
+        reaches this method. The backend future resolves from the driver's
+        callback, and the tail must not race it: the value is delivered through a
+        fresh `pygpgpu.futures.Future`, settled only after the tail has run.
+
+        The tail is PYTHON, and it runs on the thread that settles the backend
+        future -- a driver completion callback, the Metal poller, a phase worker,
+        or the python backend's pool. That is this future class's documented
+        callback semantics (`add_done_callback` runs inline on the settling
+        thread); a caller who needs the loop's thread awaits instead, and
+        `Future.__await__` bridges the value there.
 
         `object_binding` is the pairing that copies an object argument's member
         stores back onto the caller's objects; the synchronous path runs it beside
@@ -238,16 +180,7 @@ class _PykernelReturnsMixin:
         """
         tail_writable:Dict[str, np.ndarray] = {
             entry["name"]: entry["buffer"] for entry in outer_writable}
-        import asyncio
-        is_asyncio:bool = isinstance(future, asyncio.Future)
-        try:
-            caller_loop:object = asyncio.get_running_loop()
-        except RuntimeError:
-            caller_loop = None
-        deliver:object = (caller_loop.create_future()
-                          if is_asyncio and caller_loop is not None
-                          else (asyncio.Future(loop=_current_loop())
-                                if is_asyncio else concurrent.futures.Future()))
+        deliver:Future = Future()
 
         def settle(*_args:object)->None:
             error:Optional[BaseException] = None
@@ -255,68 +188,40 @@ class _PykernelReturnsMixin:
                 error = future.exception()
             except BaseException as caught:  # cancelled, or never resolved
                 error = caught
-
-            def settle_error() -> None:
-                if not deliver.done():
-                    deliver.set_exception(error)
-
-            def apply() -> None:
-                if error is not None:
-                    if is_asyncio:
-                        try:
-                            future.get_loop().call_soon_threadsafe(settle_error)
-                        except RuntimeError:
-                            pass  # the loop was closed before the launch finished
-                    else:
-                        settle_error()
-                    return
-                try:
-                    tail_result:object = self._run_host_region(
-                        tail_statements, args, instance,
-                        carried_slots, gap_slots, created_objects=created_objects,
-                        outer_state=outer_state, writable_outer=tail_writable)
-                    self._write_back_outer(outer_state)
-                    # An object argument's member stores come home through the same
-                    # binding the synchronous path runs (see ObjectBinding.write_back):
-                    # without it every member store an asynchronous launch made was
-                    # lost -- the device read its copy, and the caller's object kept
-                    # its old value.
-                    if object_binding is not None and object_binding.written:
-                        object_binding.write_back()
-                    # The receiver struct's members come home through the holder the
-                    # launch packed (see _write_back_receiver); the plan is gone here,
-                    # so the pairing the launch left on the kernel is what this reads.
-                    self._write_back_receiver(None)
-                    if return_state and int(return_state["claim"][0]):
-                        # A work item reached an in-loop return first: python's
-                        # "first return wins".
-                        result:object = self._finish_returns(
-                            return_state, returns, full, created)
-                    elif tail_result is not None:
-                        result = tail_result
-                    else:
-                        result = (self._finish_returns(return_state, returns, full, created)
-                                  if return_state else None)
-                except BaseException as tail_error:
-                    if is_asyncio:
-                        try:
-                            future.get_loop().call_soon_threadsafe(
-                                self._deliver_error, deliver, tail_error)
-                        except RuntimeError:
-                            pass
-                    else:
-                        self._deliver_error(deliver, tail_error)
-                    return
-                if is_asyncio:
-                    try:
-                        future.get_loop().call_soon_threadsafe(
-                            self._deliver_result, deliver, result)
-                    except RuntimeError:
-                        pass  # the loop was closed before the launch finished
+            if error is not None:
+                self._deliver_error(deliver, error)
+                return
+            try:
+                tail_result:object = self._run_host_region(
+                    tail_statements, args, instance,
+                    carried_slots, gap_slots, created_objects=created_objects,
+                    outer_state=outer_state, writable_outer=tail_writable)
+                self._write_back_outer(outer_state)
+                # An object argument's member stores come home through the same
+                # binding the synchronous path runs (see ObjectBinding.write_back):
+                # without it every member store an asynchronous launch made was
+                # lost -- the device read its copy, and the caller's object kept
+                # its old value.
+                if object_binding is not None and object_binding.written:
+                    object_binding.write_back()
+                # The receiver struct's members come home through the holder the
+                # launch packed (see _write_back_receiver); the plan is gone here,
+                # so the pairing the launch left on the kernel is what this reads.
+                self._write_back_receiver(None)
+                if return_state and int(return_state["claim"][0]):
+                    # A work item reached an in-loop return first: python's
+                    # "first return wins".
+                    result:object = self._finish_returns(
+                        return_state, returns, full, created)
+                elif tail_result is not None:
+                    result = tail_result
                 else:
-                    self._deliver_result(deliver, result)
-
-            apply()
+                    result = (self._finish_returns(return_state, returns, full, created)
+                              if return_state else None)
+            except BaseException as tail_error:
+                self._deliver_error(deliver, tail_error)
+                return
+            self._deliver_result(deliver, result)
 
         if future.done():
             settle()

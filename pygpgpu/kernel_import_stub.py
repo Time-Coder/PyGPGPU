@@ -1,8 +1,8 @@
 """Stub generation for modules imported through `kernel_import`.
 
 A merged module's stub is the union of its backends' declarations: one
-`class Kernel_<name>(KernelImportWrapper)` per kernel, one `__call__`/`submit`/
-`async_call` per distinct parameter list (marked `@overload` when there is more than one),
+`class Kernel_<name>(KernelImportWrapper)` per kernel, one `__call__`/`launch`
+per distinct parameter list (marked `@overload` when there is more than one),
 `__getitem__` overloads covering the device string and the bracket ranks, and one
 `<name>: Kernel_<name>` line per kernel at the end. Structures come from the first file
 that declares each one. The result is written next to the module's first source, so an
@@ -16,11 +16,10 @@ from typing import Dict, List, Optional, Tuple
 
 _STUB_HEADER = """from typing import override, overload, Tuple
 import ctypes
-import concurrent.futures
-import asyncio
 import numpy as np
 from numpy.typing import NDArray
 
+from pygpgpu.futures import Future
 from pygpgpu.kernel_import import KernelImportWrapper
 
 """
@@ -102,7 +101,7 @@ def _distinct_parameter_lists(
 
 
 def _call_block(parameters:List[Tuple[str, str]], backend_note:str, overload:bool)->str:
-    """The three launch declarations for one parameter list."""
+    """The two launch declarations for one parameter list."""
     # The annotation's backend only decides how a scalar type is spelled; the parameter
     # list itself came from that backend's declaration.
     backend:str = backend_note.split(",")[0].strip()
@@ -111,17 +110,13 @@ def _call_block(parameters:List[Tuple[str, str]], backend_note:str, overload:boo
     if overload:
         note:str = f"  # {backend_note}" if backend_note else ""
         call:str = f"    @overload\n    def __call__(self, {arg_list})->None: ...{note}\n\n"
-        submit:str = ("    @overload\n    def submit(self, "
-                      f"{arg_list})->concurrent.futures.Future: ...\n\n")
-        async_call:str = ("    @overload\n    def async_call(self, "
-                          f"{arg_list})->asyncio.Future: ...\n\n")
+        launch:str = ("    @overload\n    def launch(self, "
+                      f"{arg_list})->Future: ...\n\n")
     else:
         call = f"    @override\n    def __call__(self, {arg_list})->None: ...\n\n"
-        submit = ("    @override\n    def submit(self, "
-                  f"{arg_list})->concurrent.futures.Future: ...\n\n")
-        async_call = ("    @override\n    def async_call(self, "
-                      f"{arg_list})->asyncio.Future: ...\n\n")
-    return call + submit + async_call
+        launch = ("    @override\n    def launch(self, "
+                  f"{arg_list})->Future: ...\n\n")
+    return call + launch
 
 
 def generate_pyi_for(sources:Dict[str, str], backends:Dict[str, object],

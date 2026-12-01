@@ -8,13 +8,15 @@
 # path). `Tape.__enter__` fills the slot; the check reads it.
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 # The Tape currently recording, set on enter and cleared on exit. One slot, not a
 # thread-local: a `with Tape():` block owns the launches of the code inside it, the same
 # way a global flag owns a region, and a nested tape is refused rather than silently
-# shadowed.
-active:Optional[Any] = None
+# shadowed. Typed `object` rather than an import of the Tape class: this module must
+# never pull `pygpgpu.ad` onto the plain-launch import path, and the one call site
+# narrows (`tape.record`) through the duck-typed surface `Tape` answers.
+active:Optional[object] = None
 
 
 def record(kernel:object, args:Tuple[object, ...], kwargs:Dict[str, object],
@@ -25,6 +27,6 @@ def record(kernel:object, args:Tuple[object, ...], kwargs:Dict[str, object],
     keeps the origin's signature, so a method kernel's backward launch needs the
     receiver prepended -- the same prepend the AD forms make for a bound instance.
     """
-    tape:Optional[Any] = active
+    tape:Optional[object] = active
     if tape is not None:
-        tape.record(kernel, args, kwargs, instance)
+        tape.record(kernel, args, kwargs, instance)  # ty: ignore[unresolved-attribute]

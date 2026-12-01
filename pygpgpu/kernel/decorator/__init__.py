@@ -1,6 +1,5 @@
 from __future__ import annotations
 import ast
-import concurrent.futures
 import copy
 import functools
 import inspect
@@ -25,7 +24,8 @@ from typing import (
 import numpy as np
 from typing_extensions import ParamSpec
 from ...vec_types.layout import pack
-from ...utils import local_size_for_global, detect_work_size, device_limits, blocks_to_global, _current_loop
+from ...utils import local_size_for_global, detect_work_size, device_limits, blocks_to_global
+from ...futures import Future
 from ..python_backend import PythonKernel, analyse
 from .. import structs
 from ..translator import (
@@ -155,10 +155,6 @@ if TYPE_CHECKING:
     # `Image` is imported inside the functions that use it (it is a heavy module and this
     # package keeps backend imports lazy), so an annotation needs the name here instead.
     from ...image import Image
-    # `asyncio` names only an annotation (`async_call`'s return type): the annotation is
-    # lazy under `from __future__ import annotations`, so the import lives here and the
-    # plain-launch import path never loads asyncio.
-    import asyncio
 
 
 if TYPE_CHECKING:
@@ -277,30 +273,20 @@ class PyKernel(_KernelBase[_P], _PykernelCallMixin, _PykernelInvokeMixin,
 
 
     @_native_argument_errors
-    def submit(self, *args:object, **kwargs:object)->concurrent.futures.Future:
-        """Launch without waiting, returning a ``concurrent.futures.Future``.
+    def launch(self, *args:object, **kwargs:object)->Future:
+        """Launch without waiting, returning a :class:`pygpgpu.futures.Future`.
 
         Same arguments and same backend/work-size selection as calling the kernel
         directly; the difference is that this returns as soon as the launch is
         enqueued instead of blocking until the kernel finishes and its results
-        are read back. The future completes when every transfer has landed, so
-        the output arrays are only safe to read from its result (or after
-        ``.result()``/``.wait()``).
+        are read back. The future completes when every transfer has landed and
+        the host tail has run, so the output arrays are only safe to read from
+        its result (or after ``.result()``). The same future blocks with
+        ``.result()`` and can be ``await``-ed inside a running event loop; see
+        :mod:`pygpgpu.futures` for the contract.
         """
         instance, call_args = resolve_receiver_call(self, args, kwargs)
-        return self._invoke(instance, call_args, None, None, None, None, launch="submit")
-
-
-    @_native_argument_errors
-    def async_call(self, *args:object, **kwargs:object)->asyncio.Future:
-        """Launch without waiting, returning an ``asyncio.Future``.
-
-        The asyncio counterpart of ``submit``; use ``await`` on the result. The
-        kernel is enqueued immediately, so awaiting only waits for completion,
-        and the returned future resolves once the read-back has finished.
-        """
-        instance, call_args = resolve_receiver_call(self, args, kwargs)
-        return self._invoke(instance, call_args, None, None, None, None, launch="async")
+        return self._invoke(instance, call_args, None, None, None, None, launch="launch")
 
 
     def __repr__(self)->str:
@@ -336,9 +322,7 @@ __all__ = [
     "_store_outer",
     "_sync_device",
     "_type_map_key",
-    "_with_returns",
     "_with_tail",
     "_write_back_outer",
-    "async_call",
-    "submit",
+    "launch",
 ]

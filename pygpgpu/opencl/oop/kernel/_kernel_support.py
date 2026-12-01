@@ -1,6 +1,5 @@
 # The dtype and async helpers the kernel modules share.
 from __future__ import annotations
-import asyncio
 import concurrent.futures
 import threading
 from typing import Optional, Tuple
@@ -85,7 +84,7 @@ def _async_workers()->concurrent.futures.ThreadPoolExecutor:
     """Lazily create the worker pool that completes asynchronous launches.
 
     A launch that finds every pooled queue busy is finished here rather than on
-    the caller's thread, so submit()/async_call() never block.
+    the caller's thread, so launch() never blocks.
     """
     global _async_executor
     with _async_executor_lock:
@@ -97,31 +96,19 @@ def _async_workers()->concurrent.futures.ThreadPoolExecutor:
 
 
 def _set_error(future:object, error:BaseException)->None:
-    """Deliver an exception to an asyncio or concurrent future from any thread."""
-    if isinstance(future, asyncio.Future):
-        loop = future.get_loop()
-        if loop.is_running():
-            loop.call_soon_threadsafe(future.set_exception, error)
-            return
+    """Deliver an exception to a launch future from any thread."""
     future.set_exception(error)
 
 
 
 def _deliver(future:object, pending:concurrent.futures.Future)->Optional[BaseException]:
-    """Move a completed stream future onto the caller's future; return any error."""
+    """Move a completed completion future onto the caller's future; return any error."""
     try:
         error = pending.exception()
     except BaseException as caught:
         error = caught
     if error is None:
-        if isinstance(future, asyncio.Future):
-            loop = future.get_loop()
-            if loop.is_running():
-                loop.call_soon_threadsafe(future.set_result, None)
-            else:
-                future.set_result(None)
-        else:
-            future.set_result(None)
+        future.set_result(None)
     else:
         _set_error(future, error)
     return error

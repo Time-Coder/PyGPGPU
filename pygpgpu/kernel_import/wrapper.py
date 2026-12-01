@@ -17,7 +17,7 @@ class KernelImportWrapper:
     The bracket language is the decorator's own (see pygpgpu.kernel.decorator): a string
     selects a backend ("cuda", "opencl:gfx1036", or a bare device substring), a tuple of
     one or two entries states the work size in CUDA's `(blocks, threads)` terms, and
-    brackets stack in any order. `submit`/`async_call` launch without blocking. A call
+    brackets stack in any order. `launch()` starts without blocking. A call
     without a bracket walks the documented probe order and takes the first backend whose
     declaration accepts the arguments.
     """
@@ -288,13 +288,9 @@ class KernelImportWrapper:
     def __call__(self, *args:object, **kwargs:object)->object:
         return self._ready_kernel(args, kwargs)(*args, **kwargs)
 
-    def submit(self, *args:object, **kwargs:object)->object:
+    def launch(self, *args:object, **kwargs:object)->object:
         """Non-blocking launch; the bracket language matches the call."""
-        return self._ready_kernel(args, kwargs).submit(*args, **kwargs)
-
-    def async_call(self, *args:object, **kwargs:object)->object:
-        """Non-blocking asyncio launch; the bracket language matches the call."""
-        return self._ready_kernel(args, kwargs).async_call(*args, **kwargs)
+        return self._ready_kernel(args, kwargs).launch(*args, **kwargs)
 
 
 class _MergedModuleLoader:

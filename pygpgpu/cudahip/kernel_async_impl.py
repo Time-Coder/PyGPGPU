@@ -8,6 +8,8 @@ from __future__ import annotations
 import concurrent.futures
 from typing import Callable
 
+from ..futures import Future
+
 
 def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
                        workers:Callable[[], object], deliver:Callable,
@@ -18,7 +20,7 @@ def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
 
     class _KernelAsyncMixin:
 
-        def _launch_async(self, args, kwargs, future_type:type):
+        def _launch_async(self, args, kwargs):
             """Launch without waiting, drawing from the asynchronous stream pool.
 
             The launch itself is what must not block, so when every pooled stream is
@@ -27,7 +29,7 @@ def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
             time (see _before_call), before any hand-off, so mutating an array
             afterwards cannot change what is eventually launched.
             """
-            future = future_type()
+            future = Future()
             context = self._program.context
             # This may run on any thread, so the context has to be bound before the first
             # driver call (`get_async_stream` itself is one).
@@ -36,7 +38,7 @@ def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
 
             if stream is None:
                 # Every stream is in flight: queue the launch behind them.
-                workers().submit(self._launch_when_free, future, args, kwargs, future_type)
+                workers().submit(self._launch_when_free, future, args, kwargs)
                 return future
 
             try:
@@ -46,11 +48,11 @@ def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
                 future.set_exception(error)
                 return future
 
-            self._attach_completion(stream, future, future_type)
+            self._attach_completion(stream, future)
             return future
 
 
-        def _launch_when_free(self, future, args, kwargs, future_type:type)->None:
+        def _launch_when_free(self, future, args, kwargs)->None:
             """Worker-thread half of an asynchronous launch that had to wait."""
             context = self._program.context
             # A worker thread may never have launched before, so bind the context here too.
@@ -68,16 +70,16 @@ def build_kernel_async(DRIVER:object, LAUNCH_NAME:str, LOG_NAME:str,
                 set_future_error(future, error)
                 return
 
-            self._attach_completion(stream, future, future_type)
+            self._attach_completion(stream, future)
 
 
-        def _attach_completion(self, stream, future:object, future_type:type)->None:
+        def _attach_completion(self, stream, future:object)->None:
             """Mirror the stream's completion onto ``future`` and return the stream."""
             def relay(pending:concurrent.futures.Future)->None:
                 deliver(future, pending)
                 self._release_stream(stream, async_launch=True)
 
-            stream.create_future(future_type).add_done_callback(relay)
+            stream.create_future().add_done_callback(relay)
 
 
         def _launch_on(self, stream, args, kwargs)->None:

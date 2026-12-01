@@ -8,6 +8,12 @@ import imageio.v3 as iio
 from ...constants import KernelFlags
 from .image_shape import extents_from_data, extents_from_shape, split_channels
 
+# The sampling rules a caller names: the driver's own enums, which the object
+# setup translates into the `CUDA_TEXTURE_DESC` fields. `int` is what both
+# answer as (an IntEnum member), and it is what the C struct's fields carry.
+AddressMode = Optional[int]
+FilterMode = Optional[int]
+
 
 class cudaTextureObject_t:
     """A 2D image to sample in a kernel, named exactly as the device type.
@@ -39,11 +45,11 @@ class cudaTextureObject_t:
                  shape:Optional[Tuple[int, ...]]=None,
                  dtype:Any=np.float32,
                  normalized:bool=True,
-                 address_mode:Optional[Any]=None,
-                 filter_mode:Optional[Any]=None):
+                 address_mode:AddressMode=None,
+                 filter_mode:FilterMode=None):
         self._normalized:bool = normalized
-        self._address_mode:Optional[Any] = address_mode
-        self._filter_mode:Optional[Any] = filter_mode
+        self._address_mode:AddressMode = address_mode
+        self._filter_mode:FilterMode = filter_mode
         self._kernel_flags:KernelFlags = KernelFlags.Readed
 
         if isinstance(data, str):
@@ -122,11 +128,11 @@ class cudaTextureObject_t:
         return self._normalized
 
     @property
-    def address_mode(self)->Optional[Any]:
+    def address_mode(self)->AddressMode:
         return self._address_mode
 
     @property
-    def filter_mode(self)->Optional[Any]:
+    def filter_mode(self)->FilterMode:
         return self._filter_mode
 
     @property

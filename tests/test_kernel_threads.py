@@ -116,15 +116,15 @@ def test_several_worker_threads_launch_independently(gpu_backend):
     ]
 
 
-def test_submit_from_a_worker_thread_binds_the_context(gpu_backend):
-    """The asynchronous path is a driver call too, so it binds before the first one."""
+def test_launch_from_a_worker_thread_binds_the_context(gpu_backend):
+    """The non-blocking path is a driver call too, so it binds before the first one."""
     if gpu_backend == "python":
         pytest.skip("the interpreter has no device context to bind")
     thread_single[gpu_backend](np.arange(4, dtype=np.float32), np.zeros(4, dtype=np.float32))
 
     def call():
         out = np.zeros(4, dtype=np.float32)
-        future = thread_single[gpu_backend].submit(np.arange(4, dtype=np.float32), out)
+        future = thread_single[gpu_backend].launch(np.arange(4, dtype=np.float32), out)
         future.result()
         return out
 

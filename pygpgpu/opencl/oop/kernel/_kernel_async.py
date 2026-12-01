@@ -1,5 +1,6 @@
 # The async forms: the worker pool, the futures, the queue release.
 from __future__ import annotations
+from ....futures import Future
 from ._kernel_support import _async_workers, _bridge, _set_error
 from ..command_queue import CommandQueue
 from ..event import Event
@@ -7,20 +8,20 @@ from ..event import Event
 
 class _KernelAsyncMixin:
 
-    def _launch_async(self, args, kwargs, future_type:type):
+    def _launch_async(self, args, kwargs):
         """Launch without waiting, drawing from the asynchronous queue pool.
 
         When every pooled queue is busy this returns a pending future at once and
         finishes the launch on a worker thread once a queue frees up, so the
         caller never blocks.
         """
-        future = future_type()
+        future = Future()
         context = self._program.context
         device = self._pending_device() or context.devices[0]
         queue = context.get_async_queue(device, blocking=False)
 
         if queue is None:
-            _async_workers().submit(self._launch_when_free, future, args, kwargs, future_type)
+            _async_workers().submit(self._launch_when_free, future, args, kwargs)
             return future
 
         try:
@@ -30,12 +31,12 @@ class _KernelAsyncMixin:
             future.set_exception(error)
             return future
 
-        _bridge(Event.create_future(events, future_type), future,
+        _bridge(Event.create_future(events), future,
                 lambda: self._release_queue(queue, async_launch=True))
         return future
 
 
-    def _launch_when_free(self, future, args, kwargs, future_type:type)->None:
+    def _launch_when_free(self, future, args, kwargs)->None:
         """Worker-thread half of an asynchronous launch that had to wait."""
         context = self._program.context
         device = context.devices[0]
@@ -52,7 +53,7 @@ class _KernelAsyncMixin:
             _set_error(future, error)
             return
 
-        _bridge(Event.create_future(events, future_type), future,
+        _bridge(Event.create_future(events), future,
                 lambda: self._release_queue(queue, async_launch=True))
 
 

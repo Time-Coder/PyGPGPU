@@ -151,28 +151,25 @@ class _ADForm:
                 f"`{self._spell()}(...)(args)`")
         return self._launch_form(args, kwargs)
 
-    def submit(self, *args:object, **kwargs:object)->object:
+    def launch(self, *args:object, **kwargs:object)->object:
         """Launch without waiting, returning the adjoint launch's future.
 
         The fused forms run ONE adjoint kernel per call -- forward recomputed inside it,
         reverse walked after -- so the future resolving IS "settled after the last adjoint
         pass": the gradient buffers are only valid once `.result()` has landed, and the
         buffers themselves travel as the launch arguments, not as the future's value.
+        The future is a :class:`pygpgpu.futures.Future`, which blocks with
+        ``.result()`` and can be ``await``-ed.
         """
-        return self._deferred(args, kwargs, "submit")
+        return self._deferred(args, kwargs)
 
-    def async_call(self, *args:object, **kwargs:object)->object:
-        """The asyncio counterpart of `submit`; await the returned future."""
-        return self._deferred(args, kwargs, "async")
-
-    def _deferred(self, args:Tuple[object, ...], kwargs:Dict[str, object],
-                  launch:str)->object:
+    def _deferred(self, args:Tuple[object, ...], kwargs:Dict[str, object])->object:
         if self.fresh:
             raise self._error(
                 "the configuring call takes keywords only: the first call names the "
                 "derivative and the second is the kernel's own call -- spell "
                 f"`{self._spell()}(...)(args)`")
-        return self._launch_form(args, kwargs, launch=launch)
+        return self._launch_form(args, kwargs, launch="launch")
 
     def _spell(self)->str:
         return "k.grad"
@@ -214,10 +211,8 @@ class _ADForm:
             call_args = [self.instance] + call_args
         call_args.extend(extra)
         bracket:object = adjoint[self.backend] if self.backend else adjoint
-        if launch == "submit":
-            return bracket.submit(*call_args)
-        if launch == "async":
-            return bracket.async_call(*call_args)
+        if launch == "launch":
+            return bracket.launch(*call_args)
         return bracket(*call_args)
 
     def _forward(self, args:Tuple[object, ...], kwargs:Dict[str, object])->object:
@@ -326,7 +321,7 @@ class ValueAndGradForm(GradForm):
         if launch != "call":
             raise self._error(
                 "value_and_grad answers the loss VALUE the launch computes, which a "
-                "deferred launch cannot carry: use grad().submit(...) and read the loss "
+                "deferred launch cannot carry: use grad().launch(...) and read the loss "
                 "separately, or the synchronous spelling")
         arguments:List[Tuple[str, object]] = self._bind(args, kwargs)
         wrt:List[str] = self._resolve_wrt(arguments)

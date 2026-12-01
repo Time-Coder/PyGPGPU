@@ -312,43 +312,43 @@ def test_gid_style_return(gpu_backend, runner):
     assert float(runner(gid_style_return, x)) == 5.0
 
 
-def test_submit_returns_the_value(backend):
+def test_launch_returns_the_value(backend):
     x = np.array([3.25, 8.0], dtype=np.float32)
     target = return_float["python"] if backend == "python" else return_float[backend]
-    assert float(target.submit(x).result(timeout=120)) == 3.25
+    assert float(target.launch(x).result(timeout=120)) == 3.25
 
 
-def test_async_call_returns_the_value(backend):
+def test_awaiting_the_launch_returns_the_value(backend):
     x = np.array([4.75, 8.0], dtype=np.float32)
     target = return_float["python"] if backend == "python" else return_float[backend]
     assert float(asyncio.run(_await_launch(target, x))) == 4.75
 
 
 async def _await_launch(target, x):
-    """Launch from inside the loop, which is how async_call is meant to be called."""
-    return await target.async_call(x)
+    """Launch from inside the loop, which is how `await` is meant to be used."""
+    return await target.launch(x)
 
 
-def test_submit_honours_the_bracket_work_size(gpu_backend):
-    """A bracketed async launch states a grid, not the automatic one.
+def test_launch_honours_the_bracket_work_size(gpu_backend):
+    """A bracketed non-blocking launch states a grid, not the automatic one.
 
     The async path used to launch the bare kernel, whose automatic size ignores the
     bracket: on a backend whose automatic grid covers the array this read as
     correct, but on Metal -- where "automatic" is one threadgroup of one thread --
-    a bracketed `submit` silently visited one work item of the whole domain. The
-    bracket has to reach the async launch the same way it reaches a call.
+    a bracketed launch silently visited one work item of the whole domain. The
+    bracket has to reach the non-blocking launch the same way it reaches a call.
     """
     x = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], dtype=np.float32)
     target = doubled[gpu_backend]
     # The bracket is (blocks, threads); 2 blocks of 4 threads covers all 8 elements.
-    result = target[(2, 4)].submit(x).result(timeout=120)
+    result = target[(2, 4)].launch(x).result(timeout=120)
     # Only the work items the grid visits double their element; the launch covers
     # the whole array, and the first element's doubled value is what the body returned.
     assert float(result) == 2.0
     assert x[7] == 16.0
 
 
-def test_async_call_honours_the_bracket_work_size(gpu_backend):
+def test_awaiting_the_launch_honours_the_bracket_work_size(gpu_backend):
     x = np.array([2.0, 4.0, 6.0, 8.0], dtype=np.float32)
     target = doubled[gpu_backend]
     result = asyncio.run(_await_launch(target[(2, 2)], x))

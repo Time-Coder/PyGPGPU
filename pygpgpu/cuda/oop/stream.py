@@ -1,14 +1,12 @@
 from __future__ import annotations
 from ctypes import pointer, c_uint, c_void_p
-from typing import Union, Callable, Set
+from typing import Callable, Set
 from typing_extensions import override
-import asyncio
-from concurrent import futures
 
 from .cuobject import CUObject
 from .event import Event
 from ..driver import CUstream, CUDA, CUstream_flags, CUevent_wait_flags, CUresult, CUstreamCallback, CUInfo
-from ...utils import settle_future
+from ...futures import Future
 
 
 class Stream(CUObject):
@@ -74,17 +72,18 @@ class Stream(CUObject):
     def status(self)->CUresult:
         return CUresult(CUDA.cuStreamQuery(self.id))
 
-    def create_future(self, future_type:type)->Union[asyncio.Future, futures.Future]:
-        future:Union[asyncio.Future, futures.Future] = future_type()
+    def create_future(self)->Future:
+        future = Future()
 
         def on_completed(stream:Stream, error_code:CUresult):
-            # The callback runs on a driver thread; settle_future hands the
-            # completion to the event loop so a bare `await future` wakes up.
+            # The callback runs on a driver thread; the future is a
+            # `pygpgpu.futures.Future`, whose await half schedules this
+            # completion onto the awaiting loop itself.
             if error_code != CUresult.CUDA_SUCCESS:
-                settle_future(future, RuntimeError(
+                future.set_exception(RuntimeError(
                     str(error_code) + ": " + CUInfo.error_codes[error_code]))
             else:
-                settle_future(future)
+                future.set_result(None)
         
         if self.finished:
             on_completed(self, self.status)

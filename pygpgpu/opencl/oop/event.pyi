@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 from .clobject import CLObject
-import concurrent.futures
-import asyncio
 from typing import Optional, List, TYPE_CHECKING, Callable, Union, overload, Any
 
 from ..driver import (
@@ -13,6 +11,7 @@ from ..driver import (
     ErrorCode,
     CL
 )
+from ...futures import Future
 
 if TYPE_CHECKING:
     from .context import Context
@@ -29,7 +28,7 @@ class Event(CLObject):
     def wait(events:List[Event])->None: ...
 
     @staticmethod
-    def create_future(events:List[Event], future_type:type)->Union[concurrent.futures.Future, asyncio.Future]: ...
+    def create_future(events:List[Event])->Future: ...
 
     @staticmethod
     def events_ptr(events:List[Event])->ptr_cl_event: ...
