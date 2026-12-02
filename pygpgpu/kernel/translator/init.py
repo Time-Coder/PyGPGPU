@@ -322,6 +322,10 @@ class _InitMixin:
             self.required_image_surfaces:Set[str] = set()
             self.atomic_targets:Set[str] = set()
             self._tmp_counter:int = 0
+            # print() on Metal: the record table and stride the host renderer reads.
+            self.has_print:bool = False
+            self.print_leaf_formats:List[str] = []
+            self.print_stride:int = 1
             self.local_buffers:List[Tuple[str, str, int]] = []
             self.return_type:Optional[object] = None
             # A device helper's `return a, b` (see _visit_return): the element types, in
@@ -468,8 +472,7 @@ class _InitMixin:
             for arg, t in zip(args, param_types):
                 # Annotations are accepted but ignored: the device type comes from the
                 # actual argument at call time (see infer_ctype), because one kernel is
-                # specialized per argument-type signature. Keeping them lets the same
-                # function be read by editors and type checkers.
+                # specialized per argument-type signature.
                 scope[arg.arg] = t
                 self.params.append((arg.arg, t))
             for attr, t in self.self_attr_types.items():
@@ -481,11 +484,8 @@ class _InitMixin:
             # An object ARGUMENT's ndarray members: the member left the synthesized
             # structure and travels as its own parameter named `_<param>_<member>`,
             # appended after the positional arguments -- the same position the launch
-            # packs them at (see _prepare_launch, which appends the arrays after
-            # plan.args). `param_types` is the positional types only, so each member's
-            # own type is what `argument_values` carried into `infer_ctype` -- the
-            # launch reads it back off the same map (`object_array_members` names the
-            # arrays; the *type* is taken from the appended param_types tail).
+            # packs them at (see _prepare_launch). `param_types` is the positional
+            # types only, so each member's own type is the appended tail's entry.
             if self.object_array_members:
                 tail:List[object] = param_types[len(args):]
                 position:int = 0

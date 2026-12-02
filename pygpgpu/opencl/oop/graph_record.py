@@ -289,7 +289,13 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
         else:
             source_array: Optional[int] = _extent_source(node, name)
             slot: object = _scalar_slot(arg_info.base_type_str)
-            if source_array is None:
+            if name in node.arg_consts:
+                # A build-time scalar the call site passed directly
+                # (`fill[(4,)](out, 2.0)`): the plan's own snapshot, already
+                # frozen with the recording -- exactly what this backend's
+                # frozen-argument executor bakes for every scalar.
+                _fill_scalar(slot, node.arg_consts[name])
+            elif source_array is None:
                 # A body scalar: the graph parameter the call passed it as.
                 _fill_scalar(slot, first_values[node.arg_params[name]])
             else:

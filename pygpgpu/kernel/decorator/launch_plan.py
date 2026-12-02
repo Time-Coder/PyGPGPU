@@ -27,7 +27,8 @@ class LaunchPlan:
     #: of this object; an extra entry costs nothing, a missing one is the crash the
     #: launch tests catch, so the list errs on the side of complete.
     _VOCABULARY = frozenset((
-        "_metal_shared_buffers", "active_kernels", "arg_types", "args",
+        "_metal_print_records", "_metal_shared_buffers", "active_kernels",
+        "arg_types", "args",
         "argument", "argument_names", "argument_values", "array_attrs",
         "backend", "base", "blocks", "bound_async",
         "bound_kernel", "built", "c_name", "cache_key",
@@ -60,10 +61,13 @@ class LaunchPlan:
         "owner", "packed_value", "param_index", "parameter_name",
         "parameter_names", "parameter_slots", "path", "phase",
         "phase_carried", "phase_claims", "phase_created", "phase_created_names",
-        "phase_geometry", "phase_has_atomic64", "phase_has_barrier", "phase_index",
-        "phase_kernel", "phase_local_counts", "phase_local_dtypes", "phase_names",
+        "phase_geometry", "phase_has_atomic64", "phase_has_barrier", "phase_has_print", "phase_index",
+        "phase_kernel", "phase_launch_args", "phase_local_counts",
+        "phase_local_dtypes", "phase_names",
         "phase_param_names", "phase_shapes", "phase_translator", "pi",
-        "pieces", "position", "prefix_names", "prototype_lines",
+        "pieces", "position", "prefix_names", "print_drain", "print_info", "print_name",
+        "print_leaves", "print_stride",
+        "prototype_lines",
         "quat_need", "quaternion_needs", "raise_sites", "random_double",
         "random_drawn", "random_lines", "random_seed", "random_sources",
         "random_used", "random_widths", "rank", "receiver",

@@ -26,10 +26,11 @@ from pygpgpu.kernel import translator
 
 TRANSLATOR_DIR = pathlib.Path(translator.__file__).parent
 
-#: The one non-mixin class that legitimately stores instance state: the static
-#: recursion scan builds its own plan object, and it is never composed into the
-#: translator.
-OWN_CLASSES = {"_Plan"}
+#: The non-mixin classes that legitimately store instance state: the static
+#: recursion scan builds its own plan object (never composed into the
+#: translator), and `printf_format.ParsedFormat` is a value type -- it parses
+#: one format string and holds the result, storing no translator state.
+OWN_CLASSES = {"_Plan", "ParsedFormat"}
 
 
 def _composed_mixins() -> set:

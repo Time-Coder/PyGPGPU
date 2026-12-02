@@ -288,6 +288,54 @@ def test_a_new_shape_instantiates_a_new_graph(gpu_backend):
     np.testing.assert_array_equal(bigger, np.full(8, 1.0, dtype=np.float32))
 
 
+def test_a_literal_branch_folds_on_the_device(gpu_backend):
+    """A build-time-decidable `if` records only the taken side, on a device too."""
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @graph
+    def takes_else(x, out):
+        if False:
+            fill[(4,)](out)
+        else:
+            add[(4,)](x, out)
+
+    x = np.arange(4, dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    takes_else[gpu_backend](x, out)
+    np.testing.assert_array_equal(out, x + 1.0)
+
+
+def test_a_constant_scalar_argument_reaches_the_device(gpu_backend):
+    """A build-time scalar argument travels from the plan's snapshot, not a parameter.
+
+    The device executors fill the slot from `arg_consts`; the value is not a
+    graph parameter, so the call passes only the arrays. The python oracle
+    (the body exec'd as written) answers the same numbers.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def combine_scaled(a, b, out, alpha):
+        for i in range(out.shape[0]):
+            out[i] = alpha * a[i] + b[i]
+
+    @graph
+    def pipeline(x, w, out):
+        combine_scaled[(4,)](x, w, out, 0.5)
+
+    x = np.arange(4, dtype=np.float32)
+    w = np.ones(4, dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    pipeline[gpu_backend](x, w, out)
+    np.testing.assert_allclose(out, 0.5 * x + w, rtol=1e-6)
+
+    oracle = np.zeros(4, dtype=np.float32)
+    pipeline["python"](x, w, oracle)
+    np.testing.assert_allclose(oracle, out, rtol=1e-6)
+
+
 def test_values_update_without_reinstantiating(gpu_backend):
     """Same signature, different scalars: one executor, SetParams per call.
 

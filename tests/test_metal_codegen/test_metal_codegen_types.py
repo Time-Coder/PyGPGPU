@@ -18,14 +18,15 @@ from pygpgpu.kernel.decorator import infer_ctype
 from pygpgpu.kernel.translator import FunctionTranslator
 
 
-def test_an_image_parameter_is_refused_on_metal() -> None:
-    """An image is refused by the translator, not left to fail in an MSL compiler.
+def test_an_image_parameter_is_msl_texture_on_metal() -> None:
+    """A Metal image kernel is a texture2d + a sampler argument, not image2d_t.
 
-    Metal *has* texture objects, but the whole image path is Metal's own -- the
-    parameter type, the sampling call with its sampler state, the store, and the
-    host-side `MTLTexture` binding. Until that exists the OpenCL formulation would
-    reach the source as `__read_only image2d_t`, which MSL has no notion of, so the
-    translator is where the refusal belongs: it can name the backends that work.
+    Metal *does* have texture objects, and the generated source now spells them:
+    a read declares `texture2d<float, access::sample>` (the access that allows
+    `sample()` with a filter) and emits the sampling call with the image's
+    sampler argument; a write declares `access::write` and emits `write()` with
+    a uint2 texel index. The sampler is a kernel parameter per sampled image --
+    the same per-launch sampler OpenCL's `sampler_t` argument is.
     """
     from pygpgpu.image import Image, ImageAddress, ImageFilter
 
@@ -33,24 +34,69 @@ def test_an_image_parameter_is_refused_on_metal() -> None:
                   filter=ImageFilter.POINT)
     types = [infer_ctype(image), infer_ctype(np.zeros(8, np.float32))]
 
-    for func, action in ((read_image, "read"), (write_image, "write")):
-        translator = FunctionTranslator(func, types, "metal", lambda name: None, {},
-                                        is_kernel=True, launch_backend="metal")
-        with pytest.raises(SyntaxError) as refused:
-            translator.translate()
-        message = str(refused.value)
-        assert "metal" in message
-        assert action in message
-        # The message points at the backends that do support images.
-        assert "opencl" in message and "cuda" in message
+    translator = FunctionTranslator(read_image, types, "metal", lambda name: None,
+                                    {}, is_kernel=True, launch_backend="metal")
+    translator.translate()
+    source = "\n".join(piece for _, piece in translator.render_kernels("k"))
+    assert "texture2d<float, access::sample>" in source
+    assert ".sample(__sampler_for_src" in source
+    assert "image2d_t" not in source
+    # The sampler is a kernel parameter, declared like OpenCL's own.
+    assert "sampler __sampler_for_src" in source
+    # A single-channel image reads the value out of the 4-component answer.
+    assert ").x" in source
 
-    # The backends that implement the image path are unaffected.
+    write_translator = FunctionTranslator(write_image, types, "metal",
+                                          lambda name: None, {},
+                                          is_kernel=True, launch_backend="metal")
+    write_translator.translate()
+    write_source = "\n".join(piece for _, piece in write_translator.render_kernels("k"))
+    assert "texture2d<float, access::write>" in write_source
+    assert ".write(float4(" in write_source
+    assert "uint2(" in write_source
+    # A written image needs no sampler argument.
+    assert "sampler" not in write_source
+
+    # A 4-channel image reads the whole float4 -- no `.x` projection.
+    rgba = Image(np.zeros((8, 8, 4), np.float32), address=ImageAddress.CLAMP,
+                 filter=ImageFilter.POINT, channels=4)
+    rgba_types = [infer_ctype(rgba), infer_ctype(np.zeros(8, np.float32))]
+    rgba_translator = FunctionTranslator(read_image, rgba_types, "metal",
+                                         lambda name: None, {},
+                                         is_kernel=True, launch_backend="metal")
+    rgba_translator.translate()
+    rgba_source = "\n".join(piece for _, piece in rgba_translator.render_kernels("k"))
+    assert ").x" not in rgba_source
+
+    # The backends that already implemented the image path are unaffected.
     for backend in ("opencl", "cuda"):
         translator = FunctionTranslator(read_image, types, backend, lambda name: None,
                                         {}, is_kernel=True, launch_backend=backend)
         translator.translate()
         source = "\n".join(s for _, s in translator.render_kernels("k"))
         assert "image2d_t" in source or "cudaTextureObject_t" in source
+
+
+def test_a_double_image_is_refused_on_metal() -> None:
+    """Metal has no pixel format for a 64-bit channel value.
+
+    The refusal names the supported set, at translation -- where the channel
+    scalar is known -- rather than at texture creation.
+    """
+    from pygpgpu.image import Image, ImageAddress, ImageFilter
+
+    image = Image(np.zeros((8, 8), np.float64), address=ImageAddress.CLAMP,
+                  filter=ImageFilter.POINT)
+    types = [infer_ctype(image), infer_ctype(np.zeros(8, np.float64))]
+    translator = FunctionTranslator(read_image, types, "metal", lambda name: None,
+                                    {}, is_kernel=True, launch_backend="metal")
+    with pytest.raises(SyntaxError) as refused:
+        translator.translate()
+        translator.render_kernels("k")
+    message = str(refused.value)
+    assert "no Metal texture type" in message
+    assert "float/half/int/uint" in message
+    assert "cuda, opencl or python" in message
 
 
 def test_a_structure_argument_is_a_device_const_pointer() -> None:

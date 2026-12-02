@@ -34,10 +34,19 @@ class GraphNode:
         # whose self-wait is the spine): the audit's refusals name it, so a
         # missing edge comes with the spelling that declares it.
         self.token: Optional[str] = token
+        # A kernel parameter whose call-site argument is a BUILD-TIME scalar
+        # (a literal or a module constant, `_literal_object`'s answer): the
+        # value is SNAPSHOTTED into the plan at build, the same fact a literal
+        # work-size bracket is. A parameter here is NOT in `arg_params` -- it
+        # reads no graph parameter -- and the executors fill its slot from
+        # this table instead of the call's values. An outer-scope ARRAY is
+        # refused at build (its ordering cannot be declared; it is a hidden
+        # data flow).
+        self.arg_consts: Dict[str, object] = {}
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "
-                f"args={self.arg_params})")
+                f"args={self.arg_params}, consts={self.arg_consts})")
 
 
 class GraphPlan:

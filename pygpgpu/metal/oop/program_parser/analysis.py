@@ -69,6 +69,14 @@ class _MetalAnalysisMixin:
     def _copy_policy(self, arg: "VarInfo", reads: Set[str],
                      writes: Set[str]) -> KernelFlags:
         """The copy policy of one argument, from the body and the declaration together."""
+        if arg.is_texture:
+            # The access qualifier is authoritative, the same way `const` is: an
+            # `access::write` texture is stored (and its bytes are re-uploaded
+            # before every launch, per the whole-content read-back rule), a
+            # sampled one only read.
+            if arg.texture_access == "write":
+                return KernelFlags.Readed | KernelFlags.Writed
+            return KernelFlags.Readed
         if not arg.is_ptr:
             return KernelFlags.Readed
         if arg.readonly:

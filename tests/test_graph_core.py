@@ -3,12 +3,14 @@
 The plan is static per graph -- which kernel each node launches, which graph
 parameter feeds each argument, and which edges the body declared -- so every
 shape below is asserted without a device, through the plan the builder walks
-out of the source.
+out of the source. The build-time folding shapes (literal `if`, scalar call
+arguments) live in `test_graph_folding.py`.
 """
 import numpy as np
 import pytest
 
 from pygpgpu import graph, kernel
+from _helpers.test_graph_core_helpers import _plan
 
 
 @kernel
@@ -27,11 +29,6 @@ def copy(a, out):
 def combine(a, b, out):
     for i in range(out.shape[0]):
         out[i] = a[i] + b[i]
-
-
-def _plan(graph_obj, *values):
-    """The plan a graph builds for one call's values (built on the first call)."""
-    return graph_obj._plan_for(tuple(values))
 
 
 # ---------------------------------------------------------------------------
@@ -145,18 +142,6 @@ def test_tokens_carry_their_names():
 # ---------------------------------------------------------------------------
 # the refusal vocabulary
 # ---------------------------------------------------------------------------
-
-
-def test_a_branch_is_refused():
-    @graph
-    def pipeline(x, out, flag):
-        if flag:
-            fill[(4,)](out)
-        copy[(4,)](x, out)
-
-    with pytest.raises(SyntaxError, match="cannot branch"):
-        _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32),
-              np.float32(1.0))
 
 
 def test_a_runtime_loop_is_refused():

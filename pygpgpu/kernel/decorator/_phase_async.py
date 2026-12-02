@@ -102,6 +102,15 @@ class _PhaseAsyncMixin:
                 except BaseException as error:  # noqa: BLE001
                     _CHAIN_WORKERS.submit(settle_error, error)
                     return
+                try:
+                    # This pass's print records are in its own buffer, which the
+                    # launch's copy-back has brought home by the time the future
+                    # resolved; render them before the next pass (or the tail)
+                    # prints anything of its own.
+                    self._drain_metal_print(plan, position)
+                except BaseException as error:  # noqa: BLE001
+                    _CHAIN_WORKERS.submit(settle_error, error)
+                    return
                 if position + 1 < total:
                     _CHAIN_WORKERS.submit(run_phase, position + 1)
                 else:

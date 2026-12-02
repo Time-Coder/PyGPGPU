@@ -182,6 +182,9 @@ class _CompileKernelsMixin:
         # wrong values in every later slot.
         plan.phase_has_barrier:List[bool] = []
         plan.phase_has_atomic64:List[bool] = []
+        plan.phase_has_print:List[bool] = []
+        plan.phase_print_leaves:List[List[str]] = []
+        plan.phase_print_stride:List[int] = []
         plan.phase_local_counts:List[List[int]] = []
         plan.phase_local_dtypes:List[List[np.dtype]] = []
         if plan.translator.phase_translators:
@@ -194,6 +197,9 @@ class _CompileKernelsMixin:
                 plan.phase_claims.append(bool(plan.phase._claims_on_device))
                 plan.phase_has_barrier.append(bool(getattr(plan.phase, "has_barrier", False)))
                 plan.phase_has_atomic64.append(bool(getattr(plan.phase, "has_atomic64", False)))
+                plan.phase_has_print.append(bool(getattr(plan.phase, "has_print", False)))
+                plan.phase_print_leaves.append(list(plan.phase.print_leaf_formats))
+                plan.phase_print_stride.append(int(getattr(plan.phase, "print_stride", 1)))
                 plan.phase_local_counts.append([count for plan._, plan._t, count
                                                 in plan.phase.local_buffers])
                 plan.phase_local_dtypes.append([
@@ -257,6 +263,16 @@ class _CompileKernelsMixin:
                 plan.slot_info:object = plan.kernel._args.get(plan.slot_name)
                 if plan.slot_info is not None:
                     plan.slot_info.kernel_flags = (KernelFlags.Readed | KernelFlags.Writed)
+            # print()'s output buffers are written by the device and read on the
+            # host after the launch (the drain renders the records), so they are
+            # fully bidirectional -- the same forcing the return slots above get.
+            # The static analysis cannot see through the `_r` alias the records
+            # write through, so the declaration decides.
+            for plan.print_name in ("_print_head", "_print_buf"):
+                plan.print_info:object = plan.kernel._args.get(plan.print_name)
+                if plan.print_info is not None:
+                    plan.print_info.kernel_flags = (
+                        KernelFlags.Readed | KernelFlags.Writed)
 
         plan.param_index:Dict[str, int] = {plan.name: i for i, (plan.name, plan._) in enumerate(plan.translator.params)}
         # A multi-phase body is translated per phase, so the main translator indexes nothing;
@@ -373,6 +389,20 @@ class _CompileKernelsMixin:
                                    for stage in plan.translator.phase_translators]
                                   if plan.translator.phase_translators
                                   else bool(getattr(plan.translator, "has_atomic64", False))),
+                 # print()'s output records: whether each kernel writes them, and the
+                 # leaf-format table and record stride the host renderer reads. The
+                 # formats are per phase for the same reason the flags above are --
+                 # each pass's switch numbers its own leaves from 0.
+                 "has_print": ([bool(getattr(stage, "has_print", False))
+                                for stage in plan.translator.phase_translators]
+                               if plan.translator.phase_translators
+                               else bool(getattr(plan.translator, "has_print", False))),
+                 "print_leaves": (plan.phase_print_leaves
+                                  if plan.translator.phase_translators
+                                  else list(plan.translator.print_leaf_formats)),
+                 "print_stride": (plan.phase_print_stride
+                                  if plan.translator.phase_translators
+                                  else int(getattr(plan.translator, "print_stride", 1))),
                  # Whether each kernel draws random numbers: such a kernel declares the
                  # launch seed as its last parameter, and the launch appends the seed value
                  # in that position (see render.random_seed_parameter and _build_phase_args).

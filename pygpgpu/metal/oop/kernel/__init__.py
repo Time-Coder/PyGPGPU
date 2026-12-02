@@ -56,6 +56,10 @@ if TYPE_CHECKING:
 
 from .launch import BoundKernel as BoundKernel
 from .scalars import (
+    BOUND_BUFFER,
+    BOUND_BYTES,
+    BOUND_SAMPLER,
+    BOUND_TEXTURE,
     BoundEntry,
     Extents,
     MTLSize,
@@ -188,14 +192,17 @@ class MetalKernel:
                    cmd_queue:"CommandQueue"
                    )->Tuple[List[BoundEntry],
                             List[Tuple["Buffer", object, object]]]:
-        """Upload every host-bound argument, paired with its index and its kind.
+        """Upload every host-bound argument, paired with its index, value and table.
 
-        Answers `(bound, entries)`. Each `bound` entry is `(index, value, is_buffer)`:
-        a pointer argument becomes a `MTLBuffer`; a scalar becomes its **bytes**, which
-        MSL binds with `setBytes:length:atIndex:` rather than
-        `setBuffer:offset:atIndex:`. Each `entries` item is one
-        `(buffer, host_value, need_read_back)` per pointer argument, for the
-        completion's copy-backs and claim releases.
+        Answers `(bound, entries)`. Each `bound` entry is `(index, value, kind)`:
+        a pointer argument becomes a `MTLBuffer` (`setBuffer:offset:atIndex:`); a
+        scalar becomes its **bytes** (`setBytes:length:atIndex:`); a texture becomes
+        the Image's `MTLTexture` (`setTexture:atIndex:`) and a sampler param the
+        Image's `MTLSamplerState` (`setSamplerState:atIndex:`). Each `entries` item
+        is one `(buffer, host_value, need_read_back)` per pointer argument, for the
+        completion's copy-backs and claim releases; a texture carries **no entry**
+        -- its bytes stay in the texture (shared memory) and `Image.read()` pulls
+        them, so there is no completion work and no claim to release.
 
         `cmd_queue` is the queue **this launch** runs on, and it is a parameter for
         that reason: the buffer an argument binds to is the context's, but the copy
@@ -211,7 +218,11 @@ class MetalKernel:
         parameter lives in the thread address space, and a buffer bound there would
         present the device a pointer where it declared a value -- the pipeline rejects
         the launch with a type mismatch. Only a `device`/`constant` pointer takes a
-        buffer.
+        buffer. The three index spaces are load-bearing too: Metal's argument tables
+        are per resource type, so the buffer index of an argument is its position
+        among the **buffer-space** arguments, not its position in the signature -- a
+        texture or sampler argument in the middle would otherwise shift every later
+        buffer by one slot.
         """
 
         if kwargs:
@@ -237,12 +248,32 @@ class MetalKernel:
                 f"must not be bound, so every buffer index after them would be wrong")
         bound:List[BoundEntry] = []
         entries:List[Tuple["Buffer", object, object]] = []
+        # One counter per argument table, walked in declaration order (see the
+        # docstring's index-spaces paragraph).
+        texture_index:int = 0
+        sampler_index:int = 0
+        buffer_index:int = 0
         try:
             for position, name in enumerate(names):
-                index:int = list(self.args).index(name)
                 argument:object = args[position]
                 arg_info:"ArgInfo" = self.args[name]
-                if arg_info.is_ptr:
+                if arg_info.is_texture:
+                    if self.type_checked:
+                        arg_info.check_type(argument)
+                    texture, _event = arg_info.use_texture(cmd_queue, argument)
+                    bound.append((texture_index, texture, BOUND_TEXTURE))
+                    texture_index += 1
+                elif arg_info.is_sampler:
+                    if self.type_checked:
+                        arg_info.check_type(argument)
+                    sampler_spec:Tuple[object, object] = \
+                        argument  # ty: ignore[invalid-assignment]
+                    filter_spec, _address_spec = sampler_spec
+                    state = cmd_queue.context.get_sampler(str(filter_spec),
+                                                          str(_address_spec))
+                    bound.append((sampler_index, state, BOUND_SAMPLER))
+                    sampler_index += 1
+                elif arg_info.is_ptr:
                     is_struct_param:bool = (self._program.structs.get(arg_info.base_type_str)
                                             is not None)
                     if not is_struct_param and not isinstance(argument, np.ndarray):
@@ -257,12 +288,15 @@ class MetalKernel:
                     # shared `ArgInfo` contract every backend reads, and a second
                     # derivation here could drift from it.
                     entries.append((buffer, argument, arg_info.need_read_back))
-                    bound.append((index, buffer, True))
+                    bound.append((buffer_index, buffer, BOUND_BUFFER))
+                    buffer_index += 1
                 else:
                     if self.type_checked:
                         arg_info.check_type(argument)
-                    bound.append((index, _scalar_bytes(arg_info.base_type_str, argument),
-                                  False))
+                    bound.append((buffer_index,
+                                  _scalar_bytes(arg_info.base_type_str, argument),
+                                  BOUND_BYTES))
+                    buffer_index += 1
             return bound, entries
         except BaseException:
             # A later argument refused the value: the claims made so far belong to a

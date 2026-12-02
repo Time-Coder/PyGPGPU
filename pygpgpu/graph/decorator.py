@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 from types import CodeType, FunctionType
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING, cast
 
@@ -22,138 +23,21 @@ from ..kernel.decorator.binding import _bind_arguments
 from ..kernel.decorator.devices import list_devices
 from ..kernel.translator.source_text import parse_kernel_body
 from .audit import audit, written_params_of
-from .build import BodyBuilder, _function_body, _positional_params
+from .build import BodyBuilder, _function_body
 from .plan import GraphPlan
+from .selection import (_has_compiled_kernel, _opencl_device_index_for,
+                        _opencl_flat_devices, _opencl_graph_device_index,
+                        _signature_of, _signature_of_frozen)
+from .vet import _positional_params
 
 if TYPE_CHECKING:
     from ..cuda.oop.graph_exec import GraphExecCUDA
 
 
-def _signature_of(values: Tuple[object, ...]) -> str:
-    """The per-call signature a graph executor is cached against: dtypes and shapes.
-
-    Two calls with the same signature share one instantiated graph (values are
-    updated per call); a changed dtype or a changed shape instantiates another.
-    Scalars enter by their python type, arrays by dtype and shape -- the exact
-    parts a graph bakes in (the scalar SLOTS are fixed-width carriers, the
-    buffers are fixed-size device allocations).
-    """
-    parts: List[str] = []
-    for value in values:
-        if isinstance(value, np.ndarray):
-            parts.append(f"{value.dtype.str}{value.shape}")
-        elif isinstance(value, bool):
-            parts.append("bool")
-        elif isinstance(value, int):
-            parts.append("int")
-        elif isinstance(value, float):
-            parts.append("float")
-        else:
-            parts.append(type(value).__name__)
-    return "|".join(parts)
-
-
-def _signature_of_frozen(values: Tuple[object, ...]) -> str:
-    """The signature a FROZEN-arguments executor is cached against.
-
-    A backend without per-call argument updates (OpenCL without
-    cl_khr_command_buffer_mutable_dispatch) bakes the scalar VALUES into the
-    recorded commands, so a changed scalar is a different executor -- the
-    cache key carries the scalar values themselves, and a repeat call with
-    the same values replays the same recording. Arrays still enter by dtype
-    and shape: their recorded `cl_mem` handles are the executor's own
-    buffers, whose contents the upload round refreshes per call.
-    """
-    parts: List[str] = []
-    for value in values:
-        if isinstance(value, np.ndarray):
-            parts.append(f"{value.dtype.str}{value.shape}")
-        elif isinstance(value, (bool, int, float, np.integer, np.floating)):
-            parts.append(f"{type(value).__name__}={value}")
-        else:
-            parts.append(type(value).__name__)
-    return "|".join(parts)
-
-
 # The OpenCL graph-device helper: the flat cross-platform device list in
 # `list_devices`' order, and the first device whose PLATFORM resolves the
-# cl_khr_command_buffer extension. Both live here so the decorator keeps no
-# OpenCL-shaped knowledge of its own.
-
-def _opencl_flat_devices() -> "List[object]":
-    """Every OpenCL device, platform by platform (`list_devices`' numbering)."""
-    from ..opencl.oop.platforms import Platforms
-    devices: "List[object]" = []
-    for platform in Platforms:
-        devices.extend(platform.devices)
-    return devices
-
-
-def _opencl_graph_device_index(start: int) -> int:
-    """The flat device index of the first device whose platform carries the extension.
-
-    `start` is where the probe's walk reached; a device whose platform does
-    not resolve clCreateCommandBufferKHR is skipped, and a walk that finds
-    nothing raises IndexError (the caller turns it into "next selector").
-    """
-    devices: "List[object]" = _opencl_flat_devices()
-    for index in range(start, len(devices)):
-        platform: object = devices[index].platform  # ty: ignore[unresolved-attribute]
-        if platform.extension_function_for("clCreateCommandBufferKHR") is not None:  # ty: ignore[unresolved-attribute]
-            return index
-    raise IndexError("no opencl device's platform carries cl_khr_command_buffer")
-
-
-# The OpenCL graph-device helper's bracket-resolution twin: a graph bracket
-# names a device by the SAME flat numbering a kernel bracket uses, so a call
-# like `pipeline['opencl:2'](...)` selects device 2 of the flat list and its
-# platform's runtime records the command buffer.
-
-def _opencl_device_for_selector(selector: str) -> object:
-    """The OpenCL Device a `opencl:*` bracket selector names."""
-    devices: "List[object]" = _opencl_flat_devices()
-    _, _, suffix = selector.partition(":")
-    if suffix and suffix.strip().isdigit():
-        index: int = int(suffix)
-    else:
-        # A name substring: the same matching a kernel bracket does, through
-        # Platforms.device (it answers for a Device instance unchanged).
-        from ..opencl.oop.platforms import Platforms
-        return Platforms.device(selector)
-    if not (0 <= index < len(devices)):
-        raise ValueError(
-            f"opencl device index {index} out of range (0..{len(devices)-1})")
-    return devices[index]
-
-
-def _opencl_device_index_for(suffix: str) -> int:
-    """The flat device index one bracket suffix names (digits) or matches (a name)."""
-    devices: "List[object]" = _opencl_flat_devices()
-    if suffix.strip().isdigit():
-        index: int = int(suffix)
-        if not (0 <= index < len(devices)):
-            raise ValueError(
-                f"opencl device index {index} out of range (0..{len(devices)-1})")
-        return index
-    # A name substring: the same matching a kernel bracket does.
-    from ..opencl.oop.platforms import Platforms
-    device: object = Platforms.device(suffix)
-    for index, candidate in enumerate(devices):
-        if candidate is device:
-            return index
-    raise ValueError(f"opencl device '{suffix}' not found")
-
-
-def _has_compiled_kernel(kernel: PyKernel, node: object, array_params: set,
-                         backend: str) -> bool:
-    """Whether the kernel's cache already holds an entry that fits this node."""
-    from .bindings import _fits_layout
-    for cache_key, entry in kernel._cache.items():
-        if cache_key.startswith(f"{backend}|") \
-                and _fits_layout(entry[0], node, array_params):
-            return True
-    return False
-
+# cl_khr_command_buffer extension, live in `selection.py` beside the bracket
+# resolution and the executor-cache signatures.
 
 class GraphKernel:
     """A @graph function: the plan is built and audited once, then reused.
@@ -285,8 +169,21 @@ class GraphKernel:
             kernel: PyKernel = node.kernel
             if _has_compiled_kernel(kernel, node, array_params, backend):
                 continue
-            values: List[object] = [bound[index]
-                                    for index in node.arg_params.values()]
+            # The node's own positional arguments, in the kernel's declaration
+            # order: a mapped graph parameter takes the call's value, a
+            # build-time scalar the plan snapshotted, an omitted scalar its
+            # default (an array default was refused at build). The warm-up is
+            # a real launch of the node, so it must carry every argument the
+            # node's own call carries.
+            signature_parameters = inspect.signature(kernel.raw_func).parameters
+            values: List[object] = []
+            for name in _positional_params(kernel.raw_func):
+                if name in node.arg_params:
+                    values.append(bound[node.arg_params[name]])
+                elif name in node.arg_consts:
+                    values.append(node.arg_consts[name])
+                else:
+                    values.append(signature_parameters[name].default)
             if backend == "opencl":
                 # The device must travel as the device selector (the kernel
                 # launch machinery splits `backend_sel` from `device_sel`):

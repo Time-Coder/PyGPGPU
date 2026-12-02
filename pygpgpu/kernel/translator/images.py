@@ -9,33 +9,76 @@ from .predicates import (
     image_scalar,
     is_int,
 )
+from .type_map import DTYPE_MAP
+
+# The channel scalars MSL's texture templates can spell. `texture2d<T>` takes a
+# scalar-valued template (`texture2d<float>`), and Metal's pixel formats cover
+# the 8/16/32-bit integer and float families -- exactly what DTYPE_MAP maps an
+# Image's dtype onto. A `double`/`bool` image has no pixel format and is refused
+# with that list (see `_metal_texture_type`).
+TEXTURE_TEMPLATE_SCALARS:frozenset = frozenset(
+    name for name in DTYPE_MAP.values()
+    if name in ("float", "half", "int", "uint", "short", "ushort",
+                "char", "uchar"))
 
 
 class _ImagesMixin:
 
-    def _reject_metal_image(self, node:ast.expr, writing:bool)->None:
-        """Refuse an image on the Metal backend with the reason, not a compile error.
+    def _metal_texture_type(self, name:str, image_t:object)->str:
+        """The `texture2d<...>` declaration one image parameter carries on Metal.
 
-        MSL *does* have texture objects (`texture2d<float, access::sample>` and
-        `access::write`), but the whole image path is Metal's own and is not
-        implemented: the parameter type, the sampling call with its sampler state,
-        the store call, and the host-side `MTLTexture` binding all differ from the
-        OpenCL formulation this backend reuses. Without them the generated source
-        carries `__read_only image2d_t`, which MSL has no notion of, so the compiler
-        would fail on an undeclared type. The translator is the right place to say
-        so, because the message can name the backends that do work.
+        The access qualifier follows the same rule the OpenCL branch uses: a
+        written image declares `access::write` and a sampled one `access::sample`
+        (which allows `sample()` with filtering -- the one access that carries a
+        sampler, and therefore the one an image read can use). A kernel that both
+        reads and writes one image therefore compiles like it does on OpenCL: the
+        store's qualifier wins and the sampling call fails, because one
+        declaration cannot carry both directions.
         """
-        if not self._metal_syntax:
-            return
-        action = "write" if writing else "read"
-        self._error(
-            "the metal backend does not support images (%s) yet: the MSL texture "
-            "formulation (texture2d<float, access::sample|write>, the sampling call "
-            "with its sampler state, and the host-side MTLTexture binding) is not "
-            "implemented, so the generated source would name an image2d_t that MSL "
-            "does not have. Use the cuda, opencl or python backend for image kernels."
-            % action, node)
+        written:bool = name in self.required_image_surfaces
+        access:str = "write" if written else "sample"
+        scalar:str = image_scalar(image_t)
+        if scalar not in TEXTURE_TEMPLATE_SCALARS:
+            self._error(
+                "an image of %s channel values has no Metal texture type: MSL "
+                "texture templates spell float/half/int/uint/short/ushort/char/"
+                "uchar, and Metal has no pixel format for a 64-bit or boolean "
+                "one. Use the cuda, opencl or python backend for this image"
+                % scalar)
+        return "texture2d<%s, access::%s>" % (scalar, access)
 
+    def _metal_coordinate_code(self, indices:List[Translated], node:ast.expr,
+                               writing:bool)->str:
+        """The pixel-coordinate expression one Metal texture call takes.
+
+        Reads go through `sample()`, whose coordinates are the pixel-space
+        positions the sampler's `normalizedCoordinates=NO` convention reads --
+        texel centres at `i + 0.5`, the same numbers the OpenCL path's
+        `+0.5f` floats spell and the same texels the host sampler visits.
+        Writes take exact texel indices (`uint2`), so an integer coordinate is
+        carried as written and a fractional one is refused -- there is no
+        filtering rule for a store, the same refusal the OpenCL path makes.
+        """
+        if len(indices) != 2:
+            self._error(
+                "the metal image path implements 2D textures (texture2d): this "
+                "subscript carries %d coordinates. OpenCL's generated image "
+                "kernels are 2D for the same reason; use the cuda backend for "
+                "1D/3D image kernels" % len(indices), node)
+        parts:List[str] = []
+        for code, t in indices:
+            if is_int(t):
+                parts.append("((float)(%s) + 0.5f)" % code if not writing
+                             else "(uint)(%s)" % code)
+            elif writing:
+                self._error(
+                    "an image store needs integer coordinates: a fractional "
+                    "coordinate has no texel to write", node)
+            else:
+                parts.append("((float)(%s))" % code)
+        if writing:
+            return "uint2(%s)" % ", ".join(parts)
+        return "float2(%s)" % ", ".join(parts)
 
     def _reject_hip_image(self, node:ast.expr, writing:bool)->None:
         """Refuse an image on the HIP backend with the reason, not a compile error.
@@ -67,7 +110,6 @@ class _ImagesMixin:
         coordinate, OpenCL needs int2 for the former and float2 for the latter, so
         the coordinate type decides which form is emitted.
         """
-        self._reject_metal_image(node, writing=False)
         self._reject_hip_image(node, writing=False)
         channels:int = image_channels(image_t)
         scalar:str = image_scalar(image_t)
@@ -77,6 +119,22 @@ class _ImagesMixin:
             self._error(
                 "sampling an image of %d channels is not supported: use 1 or 4"
                 % channels, node)
+
+        if self._metal_syntax:
+            # Metal samples through the texture object with a sampler argument --
+            # the same per-launch sampler OpenCL's `sampler_t` argument carries,
+            # whose filter and address mode are the Image's own. Pixel-space
+            # coordinates (`normalizedCoordinates=NO`), texel centres at `i +
+            # 0.5`: the same numbers the OpenCL path spells, so both sample the
+            # same texel for the same subscript.
+            sampler = self._image_sampler(image_code)
+            coord_code = self._metal_coordinate_code(indices, node, writing=False)
+            call = "%s.sample(%s, %s)" % (image_code, sampler, coord_code)
+            if channels == 1:
+                # `sample()` always answers a 4-component vector; a single-channel
+                # texture carries the value in `.x`, exactly like read_imagef does.
+                return "(%s).x" % call, scalar
+            return call, self._image_vec_type(scalar, 4)
 
         if self._opencl_syntax:
             # OpenCL takes a float coordinate for interpolation, and an integer
@@ -144,8 +202,13 @@ class _ImagesMixin:
 
         CUDA reads through a texture object and writes through a surface object, so
         the parameter's type follows how the kernel uses it. OpenCL uses one image
-        type for both directions, with a qualifier saying which.
+        type for both directions, with a qualifier saying which. Metal is a
+        `texture2d` template whose second parameter carries the access: `sample`
+        for a sampled image (the access that allows `sample()` with a filter),
+        `write` for a stored one.
         """
+        if self.backend == "metal":
+            return self._metal_texture_type(name, image_t)
         if self._opencl_syntax:
             written:bool = name in self.required_image_surfaces
             qualifier:str = "__write_only" if written else "__read_only"
@@ -164,7 +227,6 @@ class _ImagesMixin:
         fractional subscript is rejected rather than silently rounded, because there
         is no filtering rule for a store.
         """
-        self._reject_metal_image(target, writing=True)
         self._reject_hip_image(target, writing=True)
         channels:int = image_channels(image_t)
         scalar:str = image_scalar(image_t)
@@ -174,6 +236,17 @@ class _ImagesMixin:
         self.required_image_surfaces.add(image_code)
 
         indices = self._image_indices(target)
+
+        if self._metal_syntax:
+            # Metal stores through `write()`: exact texel indices (uint2) and the
+            # value packed into the texture's own 4-component type -- a texture's
+            # write always takes vec<T, 4>, and a 1-channel format stores the
+            # first component, which is what the broadcast spells.
+            coord_code = self._metal_coordinate_code(indices, target, writing=True)
+            packed:str = "%s(%s)" % (self._image_vec_type(scalar, 4), value_code)
+            self._emit("%s.write(%s, %s);" % (image_code, packed, coord_code))
+            return
+
         for _, t in indices:
             if not is_int(t):
                 self._error(

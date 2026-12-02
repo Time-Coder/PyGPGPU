@@ -340,6 +340,18 @@ class _DeviceCallMixin:
                 f"'{name}' uses an image parameter from a device helper, which is not "
                 f"supported: sample or store the image in the kernel body instead", node)
 
+        # print() on Metal writes into the *kernel's* output buffer, which reaches a
+        # helper only as another kernel parameter -- and the helper machinery does not
+        # thread one through (the OpenCL/CUDA paths print through the runtime's own
+        # channel, which a helper reaches for free). Refuse rather than compile a
+        # helper that names a buffer the helper signature never declares.
+        if self._metal_syntax and getattr(callee, "has_print", False):
+            self._error(
+                f"'{name}' calls print() from a device helper, which the metal backend "
+                f"does not support: a helper has no output buffer of its own. Move the "
+                f"print() into the kernel body, or run the kernel on the opencl or cuda "
+                f"backend", node)
+
         argument_codes:List[str] = (
             call_codes
             + self._site_shape_codes(raw_func, shape_params, node, receiver_offset)

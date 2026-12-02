@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from ..driver.metal import _wait_ready
 from ..driver.objc import ObjC
@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from .buffer import Buffer
     from .devices import Device
     from .event import Event
+    from .texture import SamplerState
 
 
 class CommandQueue(MTLObject):
@@ -115,6 +116,10 @@ class Context(_QueuePoolMixin, MTLObject):
         # waits for it to empty; a non-blocking launch registers with it.
         self._completion:CompletionWatcher = CompletionWatcher()
 
+        # The sampler states, by (filter, address). One state serves every
+        # image that shares the pair; see get_sampler.
+        self._samplers:Dict[Tuple[str, str], "SamplerState"] = {}
+
     @property
     def device(self)->"Device":
         return self._device
@@ -127,6 +132,27 @@ class Context(_QueuePoolMixin, MTLObject):
     def create_command_queue(self)->CommandQueue:
         """A new queue owned by this context, added to no pool."""
         return CommandQueue(self)
+
+    def get_sampler(self, filter_name:str, address_name:str)->"SamplerState":
+        """The `MTLSamplerState` for one (filter, address) pair, cached.
+
+        A kernel's `sampler __sampler_for_X` parameter is bound with this at
+        launch. The state carries the filter and the address mode -- the two
+        Image properties a sampler expresses -- and one state serves every
+        image that shares the pair, which is why it is cached here rather than
+        built per launch. An integer image sampled with LINEAR filtering is
+        refused before this point (see `decorator.images._metal_sampler`),
+        because the hardware sampler has no filtering rule for integers and
+        OpenCL's is undefined in the same place.
+        """
+        key:Tuple[str, str] = (str(filter_name), str(address_name))
+        state:"SamplerState" = self._samplers.get(key)
+        if state is None:
+            from .texture import SamplerState
+            state = SamplerState(self.device.id, filter_name, address_name)
+            self._samplers[key] = state
+        return state
+
 
     # ---- the surface shared with the other backends' contexts ----
 

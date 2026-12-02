@@ -1,6 +1,6 @@
 # Image arguments: the address check and the sampler.
 from __future__ import annotations
-from typing import TYPE_CHECKING
+from typing import Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ...image import Image
@@ -59,3 +59,26 @@ def _image_sampler(image:"Image")->object:
     return sampler_t(normalized_coords=False,
                      addressing_mode=address_mode,
                      filter_mode=filter_mode)
+
+
+def _metal_sampler(image:"Image")->Tuple[object, object]:
+    """The sampler spec a Metal launch passes for one sampled Image.
+
+    Metal binds the kernel's `sampler __sampler_for_X` parameter with an
+    `MTLSamplerState`, which the context resolves from this pair -- the same
+    per-launch construction OpenCL's `sampler_t` argument goes through, with the
+    Image's own filter and address mode. The checks mirror that path: only CLAMP
+    is portable (the device samplers ignore wrap and mirror with texel-space
+    coordinates), and an integer image has no linear filtering rule -- on either
+    backend the hardware would read undefined texels, so the launch refuses.
+    """
+    from ...image import ImageFilter
+
+    _check_image_address(image, "metal")
+    if image.filter is ImageFilter.LINEAR and image.dtype.kind in "iu":
+        raise ValueError(
+            "the metal backend cannot sample an integer image with "
+            "filter=ImageFilter.LINEAR: the hardware sampler has no filtering "
+            "rule for integer texel formats. Use ImageFilter.POINT for this "
+            "image, or store its texels as float32")
+    return (image.filter, image.address)

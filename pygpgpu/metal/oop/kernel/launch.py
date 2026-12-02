@@ -22,7 +22,8 @@ from ...driver.metal import MetaMetal, _wait_ready
 from ...driver.objc import ObjC
 from .copyback import _finish_buffer
 from .launch_async import _Entries, _BoundKernelAsyncMixin
-from .scalars import BoundEntry, Extents, MTLSize, _axis_extents, _mtl_size
+from .scalars import (BOUND_BUFFER, BOUND_SAMPLER, BOUND_TEXTURE, BoundEntry,
+                      Extents, MTLSize, _axis_extents, _mtl_size)
 
 if TYPE_CHECKING:
     from ..buffer import Buffer
@@ -77,8 +78,9 @@ class BoundKernel(_BoundKernelAsyncMixin):
                     # One line per argument copied home, after the copy-backs ran --
                     # the same per-argument accounting OpenCL's `on_completed` reports.
                     arg_names = list(kernel._args.keys())
-                    for index, value, is_buffer in bound:
-                        if is_buffer and kernel._args[arg_names[index]].need_read_back:
+                    for index, value, kind in bound:
+                        if kind == BOUND_BUFFER and \
+                                kernel._args[arg_names[index]].need_read_back:
                             print(f"copy data to host for argument "
                                   f"'{arg_names[index]}'", flush=True)
             except BaseException:
@@ -118,7 +120,7 @@ class BoundKernel(_BoundKernelAsyncMixin):
         """Bind the arguments and make the command buffer; nothing is committed yet.
 
         Answers `(command_buffer, bound, entries)`: the buffer the completion will
-        watch, one `(index, value, is_buffer)` per host-bound argument for the
+        watch, one `(index, value, kind)` per host-bound argument for the
         encoder, and one `(buffer, host_value, need_read_back, claim_serial)` per
         pointer argument -- the flag decides the copy home, the serial the release
         must carry so it cannot free a claim the buffer no longer holds
@@ -158,12 +160,21 @@ class BoundKernel(_BoundKernelAsyncMixin):
         # nothing for the host to write (see the module docstring). A buffer takes
         # `setBuffer:offset:atIndex:` and a scalar takes `setBytes:length:atIndex:`;
         # binding a scalar as a buffer would present a pointer where MSL declared a
-        # value, and the pipeline rejects that launch.
-        for index, value, is_buffer in bound:
-            if is_buffer:
+        # value, and the pipeline rejects that launch. A texture and a sampler each
+        # have their own argument table and their own binding call.
+        for index, value, kind in bound:
+            if kind == BOUND_BUFFER:
                 ObjC.send(encoder, "setBuffer:offset:atIndex:",
                           (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),
                           ctypes.c_void_p, value.id, 0, index)
+            elif kind == BOUND_TEXTURE:
+                ObjC.send(encoder, "setTexture:atIndex:",
+                          (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),
+                          ctypes.c_void_p, value.id, index)
+            elif kind == BOUND_SAMPLER:
+                ObjC.send(encoder, "setSamplerState:atIndex:",
+                          (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),
+                          ctypes.c_void_p, value.id, index)
             else:
                 payload:bytes = value
                 # `setBytes:` reads from the pointer for the duration of the call

@@ -70,6 +70,7 @@ namespace metal {
     typedef vec<float, 4> float4;
     typedef vec<unsigned, 3> uint3;
     typedef vec<unsigned, 4> uint4;
+    typedef vec<unsigned, 2> uint2;
     typedef vec<int, 4> int4;
     typedef vec<float, 2> float2;
     typedef vec<float, 3> float3;
@@ -83,6 +84,11 @@ namespace metal {
     struct atomic_int { int value; };
     enum memory_order { memory_order_relaxed, memory_order_acquire,
                         memory_order_release, memory_order_acq_rel };
+
+    // `as_type<U>(v)` reinterprets a value's bits as the type U of the same
+    // size -- the record writer splits a double into two words with it. The
+    // stub value-initializes, which is all the generated text needs to parse.
+    template<typename U, typename T> U as_type(T v) { (void)v; return U(); }
 
     inline float fast_exp(float v) { return v; }
     inline float fast_sin(float v) { return v; }
@@ -234,9 +240,22 @@ using namespace metal;
 #define threadgroup
 #define kernel
 #define precision
-#define access
-#define sample
-#define write
+
+// The texture/sampler/access model, as a stub with the right *shape*: the
+// generated image kernels declare `texture2d<T, access::sample|write>`
+// parameters, call `sample(sampler, float2)` / `write(vec<T,4>, uint2)` on
+// them, and carry a `sampler` parameter beside them. `access` stays a real
+// enum here rather than being defined away, because it is a template argument
+// (`texture2d<float, access::write>`), not a qualifier that can vanish.
+struct sampler {};
+enum class access { sample, read, write, read_write };
+template<typename T, access A> struct texture2d {
+    vec<T, 4> sample(sampler s, float2 c) { (void)s; (void)c; return vec<T, 4>(); }
+    void write(vec<T, 4> v, uint2 c) { (void)v; (void)c; }
+    vec<T, 4> read(uint2 c) { (void)c; return vec<T, 4>(); }
+    int get_width() { return 0; }
+    int get_height() { return 0; }
+};
 
 // The work-item numbers are kernel parameters on Metal (see
 // `kernel/metal_codegen.py`), and a device helper that reads one receives it as a

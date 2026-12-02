@@ -271,10 +271,14 @@ class GraphExecHIP:
             binding: _NodeBinding = self._bindings[index]
             kernel_params: List[c_void_p] = []
             for name, slot, source_array in binding.scalar_order:
-                # A body scalar comes from the caller; a shape/stride extent
-                # the translator derived comes from its SOURCE ARRAY's shape
-                # (the same derivation the plain launch path bakes in).
-                if source_array is None:
+                # A body scalar comes from the caller -- or from the plan's
+                # own snapshot, when the call site passed a build-time scalar
+                # (`fill[(4,)](out, 2.0)`); a shape/stride extent the
+                # translator derived comes from its SOURCE ARRAY's shape (the
+                # same derivation the plain launch path bakes in).
+                if name in node.arg_consts:
+                    _fill_scalar(slot, node.arg_consts[name])
+                elif source_array is None:
                     _fill_scalar(slot, values[node.arg_params[name]])
                 else:
                     array_value: object = values[source_array]

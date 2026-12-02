@@ -284,15 +284,20 @@ class _RunLaunchMixin:
             # join the tail's trigger conditions so a body with nothing else to settle
             # still runs it.
             has_object_writes:bool = bool(plan.object_binding.written)
+            has_print_records:bool = bool(getattr(plan, "_metal_print_records", None))
             if not plan.tail_statements and not plan.outer_state["writable"] \
                     and not plan.return_state and not has_object_writes \
+                    and not has_print_records \
                     and getattr(plan, "receiver_write_back", None) is None:
                 return plan.future
+            plan.print_drain:object = (
+                (lambda: self._drain_metal_print(plan, 0)) if has_print_records
+                and plan.backend == "metal" else None)
             return self._with_tail(
                 plan.future, plan.tail_statements, args, instance,
                 plan.carried_slots, plan.gap_slots, plan.created_objects, plan.outer_state,
                 plan.outer_writable, plan.return_state, plan.returns, plan.full, plan.created,
-                object_binding=plan.object_binding)
+                object_binding=plan.object_binding, print_drain=plan.print_drain)
         for plan.position, plan.phase_kernel in enumerate(plan.active_kernels):
             if plan.position:
                 # The previous pass wrote the shared slots on the device; the read-back is
@@ -338,10 +343,14 @@ class _RunLaunchMixin:
                     and plan.phase_names == plan.first_names
                     and not plan.written_parameters):
                 plan.bound_kernel(*plan.launch_args)
+                self._drain_metal_print(plan, plan.position)
             else:
-                plan.bound_kernel(*self._build_phase_args(plan, plan.phase_shapes, plan.phase_created_names, plan.position,
-                                               plan.phase_claims[plan.position]
-                                               if plan.position < len(plan.phase_claims) else True))
+                plan.phase_launch_args:List[object] = self._build_phase_args(
+                    plan, plan.phase_shapes, plan.phase_created_names, plan.position,
+                    plan.phase_claims[plan.position]
+                    if plan.position < len(plan.phase_claims) else True)
+                plan.bound_kernel(*plan.phase_launch_args)
+                self._drain_metal_print(plan, plan.position)
         # The statements after the last loop are python: they run once, on the host, now that
         # every work item has finished -- the same moment python would run them.
         # A raise recorded by a work item is checked *before* the host tail: the tail is the
@@ -378,3 +387,24 @@ class _RunLaunchMixin:
         # this is where they reach the caller's own receiver (see _write_back_receiver).
         self._write_back_receiver(plan)
         return plan.result
+
+    def _drain_metal_print(self, plan:object, phase_index:int)->None:
+        """Render one pass's print records, once its copy-back has brought them home.
+
+        The records live in the launch's own head counter and buffer (see
+        `_build_phase_args`'s metal print block); the copy-back copied both into
+        their numpy arrays before the launch reported completion, so this reads
+        them and prints the text in allocation order. Called on the launching
+        thread in the synchronous path, on the chain's worker in the
+        asynchronous one.
+        """
+        records:object = getattr(plan, "_metal_print_records", None)
+        if not records or phase_index >= len(records):
+            return
+        head, buf, leaves, stride = records[phase_index]
+        from ...metal.oop.printout import render_records  # noqa: PLC0415 (lazy: metal)
+        text:str = render_records(head, buf, list(leaves), int(stride))
+        if text:
+            # The records carry their own terminators, so nothing is appended
+            # here -- the text is printed exactly as the body spelled it.
+            print(text, end="")

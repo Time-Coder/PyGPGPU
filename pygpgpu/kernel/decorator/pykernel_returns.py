@@ -153,7 +153,8 @@ class _PykernelReturnsMixin:
                    returns:Optional[Dict[str, object]],
                    full:List[object],
                    created:Optional[Dict[str, object]]=None,
-                   object_binding:object=None)->object:
+                   object_binding:object=None,
+                   print_drain:Optional[object]=None)->object:
         """Wrap a non-blocking launch so its future resolves the way a call would.
 
         The synchronous launch runs the host tail (the statements after the last
@@ -177,6 +178,11 @@ class _PykernelReturnsMixin:
         stores back onto the caller's objects; the synchronous path runs it beside
         the outer write-back, and the settle callback must run it too -- without it
         every member store an asynchronous launch made was lost.
+
+        `print_drain` renders a Metal kernel's print records, whose bytes the
+        launch's copy-back has brought home by the time this callback runs; it
+        runs BEFORE the tail, because the device's print output happened before
+        the tail's python ran.
         """
         tail_writable:Dict[str, np.ndarray] = {
             entry["name"]: entry["buffer"] for entry in outer_writable}
@@ -192,6 +198,8 @@ class _PykernelReturnsMixin:
                 self._deliver_error(deliver, error)
                 return
             try:
+                if print_drain is not None:
+                    print_drain()
                 tail_result:object = self._run_host_region(
                     tail_statements, args, instance,
                     carried_slots, gap_slots, created_objects=created_objects,

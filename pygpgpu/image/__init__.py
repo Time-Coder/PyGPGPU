@@ -407,6 +407,11 @@ class Image:
                 continue
             if backend == "cuda":
                 data = binding[0].to_numpy()
+            elif backend == "metal":
+                # A Metal binding is the texture itself (see
+                # `metal/oop/texture.py`): shared memory the kernel wrote, so
+                # the pull is a `getBytes` copy out of it.
+                data = binding.read(None)
             else:
                 image, queue = binding
                 data = np.empty(self.shape, dtype=self._dtype)
@@ -423,7 +428,7 @@ class Image:
 
     def _read_order(self)->list:
         """Backends to consult, starting with the one that wrote the image last."""
-        order = ["cuda", "opencl"]
+        order = ["cuda", "metal", "opencl"]
         last = getattr(self, "_last_backend", None)
         if last in order:
             order.remove(last)

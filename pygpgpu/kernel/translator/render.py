@@ -295,12 +295,17 @@ class _RenderMixin:
                 params.append(self._scalar_param("int", self._tail_var(array_name, -dim - 2)))
         # OpenCL sampling takes the sampler as a kernel argument; one per sampled
         # image, right after that image. The host binds a matching sampler per image,
-        # so the Python-visible signature stays (image) only. Metal has no sampler
-        # argument at all -- a texture carries its sampler state -- so this stays
-        # OpenCL's alone rather than following `_opencl_syntax`.
+        # so the Python-visible signature stays (image) only. Metal mirrors it: the
+        # `sampler __sampler_for_X` parameter is bound with an MTLSamplerState built
+        # from the Image's filter and address, and its pixel-coordinate convention
+        # (`normalizedCoordinates=NO`) is what keeps the generated float2
+        # coordinates texel-space.
         if self.backend == "opencl":
             for image_name in sorted(self.required_image_samplers):
                 params.append(f"const sampler_t {self._sampler_name(image_name)}")
+        elif self.backend == "metal":
+            for image_name in sorted(self.required_image_samplers):
+                params.append(f"sampler {self._sampler_name(image_name)}")
         for lc_name, lc_type, _ in self.local_buffers:
             if self._metal_syntax:
                 # MSL spells the work-group address space `threadgroup`, and a
@@ -347,6 +352,18 @@ class _RenderMixin:
         # above follows).
         if self._metal_syntax and self.has_atomic64:
             params.append("device atomic_uint* _atomic_lock")
+
+        # print()'s output records (see print_emit._emit_print_records): the head
+        # counter the device allocates from, the record buffer, and the stride its
+        # offset multiply uses -- one scalar, because a kernel's stride is the max
+        # over its print sites and is known only once every site has been
+        # translated. Declared after the lock and before the seed, the same
+        # trailing contract the two buffers above follow; the host appends the
+        # three values in the same order (see _build_phase_args).
+        if self._metal_syntax and self.has_print:
+            params.append("device atomic_uint* _print_head")
+            params.append("device uint* _print_buf")
+            params.append("uint _print_stride")
 
         # The launch seed a drawing kernel receives. Declared after every parameter the
         # work size derives from, and before Metal's prologue parameters, because the host

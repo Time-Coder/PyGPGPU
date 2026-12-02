@@ -44,10 +44,8 @@ def test_a_translation_error_names_the_file_and_line() -> None:
 
 
 @pytest.mark.parametrize("case,expectation", [
-    ("print", ("opencl or cuda", "print()")),
-    ("image_read", ("cuda, opencl or python", "images (read)")),
-    ("image_write", ("cuda, opencl or python", "images (write)")),
-], ids=["print", "image read", "image write"])
+    ("image_double", ("cuda, opencl or python", "no Metal texture type")),
+], ids=["double image"])
 def test_a_refusal_names_a_usable_alternative(case, expectation) -> None:
     """Every refusal says why, and which backends do work.
 
@@ -56,28 +54,25 @@ def test_a_refusal_names_a_usable_alternative(case, expectation) -> None:
     and the backends that implement it. The pair is checked together because either
     half alone makes the message unhelpful.
     """
-    def print_body(x, out):
-        for i in range(out.shape[0]):
-            out[i] = x[i]
-            print(x[i])
-
-    def image_body(img, out):
+    def double_image_body(img, out):
         for i in range(out.shape[0]):
             out[i] = img[i, 0]
 
-    def image_write_body(img, out):
-        for i in range(out.shape[0]):
-            img[i, 0] = out[i]
+    from pygpgpu.image import Image, ImageAddress, ImageFilter
+    image_type = infer_ctype(Image(np.zeros((8, 8), np.float64),
+                                   address=ImageAddress.CLAMP,
+                                   filter=ImageFilter.POINT))
 
     array = np.zeros(8, np.float32)
     translator = FunctionTranslator(
-        {"print": print_body, "image_read": image_body,
-         "image_write": image_write_body}[case],
-        [("image", 4, "float"), infer_ctype(array)] if case != "print"
-        else [infer_ctype(array)] * 2,
+        {"image_double": double_image_body}[case],
+        [image_type, infer_ctype(array)],
         "metal", lambda name: None, {}, is_kernel=True)
     with pytest.raises(SyntaxError) as refused:
         translator.translate()
+        # The channel-scalar refusal lives in the parameter declaration, so the
+        # render is what carries it.
+        translator.render_kernels("k")
     message = str(refused.value)
     reason, backup = expectation
     assert reason in message, message[:120]

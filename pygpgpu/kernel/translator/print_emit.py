@@ -22,9 +22,10 @@ from .predicates import (
     is_ptr,
 )
 from .print_fstring import _PrintFStringMixin
+from .print_metal import _PrintRecordMixin
 
 
-class _PrintEmitMixin(_PrintFStringMixin):
+class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
 
     def _is_print_call(self, node:ast.expr)->bool:
         """True for a statement-level call of the builtin ``print``.
@@ -73,19 +74,6 @@ class _PrintEmitMixin(_PrintFStringMixin):
                 "generated printf call sites makes the driver drop the device on this "
                 "runtime. Run the kernel with the opencl or cuda backend to see its output, "
                 "or write results into an array and inspect them on the host", call)
-        if self._metal_syntax:
-            # The emitted call sites are OpenCL's: `printf` writes into a per-call-site
-            # output buffer that the host drains after the launch. MSL has no such
-            # buffer -- `printf` in Metal goes to a shared log that the command buffer
-            # owns and no host code reads -- so the generated code would compile and
-            # silently lose the output. Refuse rather than pretend, the same way the
-            # HIP path above does.
-            self._error(
-                "print() is not supported on the metal backend: the generated call sites "
-                "write into a per-call-site output buffer that only the OpenCL runtime "
-                "drains, while Metal's printf goes to a log no host code here reads. Run "
-                "the kernel with the opencl or cuda backend to see its output, or write "
-                "results into an array and inspect them on the host", call)
         # sep/end are fixed text, so both can be folded into the format string. file and
         # flush are not translated: there is only one device output stream.
         separator, terminator = self._print_sep_end(call)
@@ -409,7 +397,6 @@ class _PrintEmitMixin(_PrintFStringMixin):
         # The last leaf is index exponent_base + max_digits - 1, so the line needs one more.
         return f"_pd{n}", exponent_base + max_digits
 
-
     def _emit_print_leaves(self, leaves:List[Tuple[str, List[str]]],
                            selectors:List[Tuple[str, int]], node:ast.Call,
                            terminator:str="\n")->None:
@@ -419,6 +406,11 @@ class _PrintEmitMixin(_PrintFStringMixin):
                 f"print() would need {len(leaves)} printf calls for this one line, above the "
                 f"{PRINT_MAX_LINES} a kernel allows: too many booleans or floats in one "
                 f"line. Split the text over several print() calls", node)
+        if self._metal_syntax:
+            # No printf to hand the line to: the records go into the launch's
+            # own output buffer instead (see print_metal._emit_print_records).
+            self._emit_print_records(leaves, selectors, node, terminator)
+            return
 
         tail:str = self._c_string_text(terminator)
         if len(leaves) == 1 and not selectors:
@@ -440,7 +432,6 @@ class _PrintEmitMixin(_PrintFStringMixin):
         self._emit("{")
         self._emit("\n".join(f"    {case}" for case in cases))
         self._emit("}")
-
 
     def _int_format(self, t:str)->str:
         """The printf conversion for an integer type on this backend."""

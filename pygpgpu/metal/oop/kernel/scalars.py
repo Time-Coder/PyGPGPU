@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     from ..buffer import Buffer
+    from ..texture import SamplerState, Texture
 import numpy as np
 
 
@@ -14,9 +15,19 @@ import numpy as np
 # A bracket side: one axis count, or one per axis.
 Extents = Union[int, Tuple[int, ...]]
 
-# What `_bind_args` produces per argument: the index to bind at, the buffer a pointer
-# argument uploaded (or the bytes a scalar occupies), and whether it is a buffer.
-BoundEntry = Tuple[int, Union["Buffer", bytes], bool]
+# What `_bind_args` produces per argument: the index to bind at, the value the
+# slot carries, and which **argument table** the slot belongs to. The tables are
+# Metal's own and the distinction is load-bearing: buffers and scalars share the
+# buffer index space (a scalar's bytes are bound with `setBytes:` at a buffer
+# index), a texture has its own (`setTexture:atIndex:`) and a sampler its own
+# (`setSamplerState:atIndex:`) -- so a texture argument in the middle of the
+# signature does not shift the buffer indices after it, which a plain position
+# count would do.
+BOUND_BUFFER:str = "buffer"
+BOUND_BYTES:str = "bytes"
+BOUND_TEXTURE:str = "texture"
+BOUND_SAMPLER:str = "sampler"
+BoundEntry = Tuple[int, Union["Buffer", bytes, "SamplerState", "Texture"], str]
 
 
 # MTLSize is a three-NSUInteger struct, passed by value to the dispatch calls.

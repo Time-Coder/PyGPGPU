@@ -12,10 +12,11 @@ Two things differ from CUDA and are load-bearing:
   standard spellings rather than CUDA's fixed-width conveniences, so the
   normalisation table maps both onto the one internal spelling the driver tables
   are keyed by (see `_device_type` in the translator).
-* There are no texture/surface objects. A kernel reads an image through a
-  `texture2d` parameter in MSL, which does exist, but `pygpgpu/image.py`'s Metal
-  binding is a later step; until it lands an image argument is refused by the
-  translator, not silently mis-typed here.
+* Image arguments are **textures** (`texture2d<T, access::...>`, created from
+  an `Image` and cached on it, see `texture.py`), plus the `sampler` parameter
+  a sampled image binds -- three argument tables in one signature (buffer /
+  texture / sampler), which is why `_bind_args` walks the declaration order
+  with one counter per table instead of counting positions.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from .event import Event
 
 if TYPE_CHECKING:
     from .context import CommandQueue
+    from .texture import Texture
 
 
 # The two complex widths the kernel package declares as fixed C structures (`c64` is a
@@ -80,6 +82,28 @@ class VarInfo:
         return self.type_str.endswith("*")
 
     @property
+    def is_texture(self)->bool:
+        """True for a `texture1d/2d/3d<...>` parameter: an Image argument's device half.
+
+        The generated source spells the full template (`texture2d<float,
+        access::sample>`), so the prefix decides and the template's own text
+        carries the access qualifier the copy policy reads.
+        """
+        return self.type_str.startswith("texture")
+
+    @property
+    def texture_access(self)->str:
+        """The access qualifier a texture parameter's template names (`sample`/`write`)."""
+        if "access::write" in self.type_str:
+            return "write"
+        return "sample"
+
+    @property
+    def is_sampler(self)->bool:
+        """True for a `sampler` parameter (the sampling state an image read binds)."""
+        return self.type_str == "sampler"
+
+    @property
     def base_type_str(self)->str:
         return self.type_str[:-1] if self.is_ptr else self.type_str
 
@@ -99,15 +123,26 @@ class VarInfo:
         receives nothing, so both copies are pointless -- `KernelFlags(0)` says
         exactly that. Every other argument is uploaded, including a written one:
         the read-back is whole-buffer, so a buffer that was never uploaded would
-        come back with zeros in every element the kernel left alone.
+        come back with zeros in every element the kernel left alone. A texture
+        follows the same rule -- a written texture's read-back is its full
+        contents, and unwritten texels must keep the caller's values.
         """
-        if not self.is_ptr:
+        if not (self.is_ptr or self.is_texture):
             return True
         return bool(self.kernel_flags & (KernelFlags.Readed | KernelFlags.Writed))
 
     @property
     def need_read_back(self)->bool:
-        return (self.is_ptr and bool(self.kernel_flags & KernelFlags.Writed))
+        """Whether the argument's device bytes must reach the host after a launch.
+
+        A texture's read-back is **lazy**: the texture is shared memory, so the
+        bytes stay in it and `Image.read()` pulls them -- which is why a
+        written texture does not copy at launch completion the way a buffer
+        does. The flag still says what the analysis found, and the launch-side
+        code uses it to decide what an image argument's binding owes.
+        """
+        return ((self.is_ptr or self.is_texture)
+                and bool(self.kernel_flags & KernelFlags.Writed))
 
     def use_buffer(self, cmd_queue:"CommandQueue",
                    data:np.ndarray)->Tuple[Buffer, Optional[Event]]:
@@ -129,6 +164,62 @@ class VarInfo:
                 used_buffer.bind_data(data)
                 event = None
         return used_buffer, event
+
+    def use_texture(self, cmd_queue:"CommandQueue",
+                    image:object)->Tuple["Texture", Optional[Event]]:
+        """The texture an Image argument binds, created once and reused.
+
+        The texture is cached on the Image itself (`_bindings["metal"]`, the
+        same place `bind_cuda` caches the CUDA pair), so one image's texels
+        live in exactly one device allocation: a kernel that stores into it
+        writes the same bytes a later sampling kernel reads, with no host round
+        trip between them. The launch uploads the caller's data on first use
+        (and whenever the analysis says the kernel reads the image -- a rebind
+        after a host-side edit must not show stale texels), and records the
+        Image as the last backend so `Image.read()` pulls from this texture.
+        """
+        from .texture import Texture
+        texture:"Texture"
+        binding:object = image._bindings.get("metal")
+        texture:Texture
+        if isinstance(binding, Texture):
+            texture = binding
+        else:
+            scalar:str = _image_scalar_of(image)
+            texture = Texture(cmd_queue.context.device.id, scalar,
+                              int(image.channels),
+                              (image.width, image.height, image.depth))
+            image._bindings["metal"] = texture
+        mirror:object = image.data
+        if mirror is None:
+            # A shape-only image becomes writable on demand: allocate the host
+            # mirror so the read-back has somewhere to land, exactly as the
+            # OpenCL bind path does.
+            mirror = np.zeros(image.shape, dtype=image.dtype)
+            image._data = mirror
+        if self.need_upload:
+            event:Optional[Event] = texture.set_data(cmd_queue, mirror)
+            if MetaMetal.print_info:
+                print(f"copy data to device for argument '{self.name}'", flush=True)
+        else:
+            event = None
+        image._last_backend = "metal"
+        return texture, event
+
+
+def _image_scalar_of(image:object)->str:
+    """The channel scalar an Image's dtype carries (`float`, `uint`, ...).
+
+    The same mapping `infer_ctype` uses to build the image's type marker, so
+    the declared texture template and the bound Image always speak one
+    spelling -- a mismatch is what `check_type` refuses.
+    """
+    from ...kernel.translator.type_map import DTYPE_MAP
+    scalar:Optional[str] = DTYPE_MAP.get(image.dtype.name)
+    if scalar is None:
+        raise TypeError(
+            f"an image of dtype {image.dtype.name} has no device channel type")
+    return scalar
 
 
 class ArgInfo(VarInfo):
@@ -153,6 +244,30 @@ class ArgInfo(VarInfo):
     def check_type(self, value:object)->None:
         """Validate one launch argument against its declared device type."""
         base = self.base_type_str
+        if self.is_texture:
+            from ...image import Image
+            if not isinstance(value, Image):
+                raise TypeError(
+                    f"argument '{self.name}' must be an Image (it binds a "
+                    f"{self.type_str} texture), got {type(value).__name__}")
+            declared:str = _image_scalar_of(value)
+            expected:str = self.type_str[self.type_str.find("<") + 1:
+                                         self.type_str.find(",")].strip()
+            if declared != expected:
+                raise TypeError(
+                    f"argument '{self.name}' declares a {self.type_str} texture "
+                    f"but the Image's dtype ({value.dtype.name}) reads as "
+                    f"'{declared}': the two must be the same width and "
+                    f"signedness")
+            return
+        if self.is_sampler:
+            # The value the launch passes is the Image's (filter, address)
+            # pair, which the context resolves into an MTLSamplerState.
+            if not (isinstance(value, tuple) and len(value) == 2):
+                raise TypeError(
+                    f"argument '{self.name}' is a sampler parameter; the "
+                    f"launch supplies its state from the sampled Image")
+            return
         if self.is_ptr:
             # A structure pointer accepts the ctypes record the stub published for
             # it (`Model_4ed5977ab6`, what a `self` receiver travels as) as well as

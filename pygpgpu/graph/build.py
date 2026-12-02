@@ -24,16 +24,16 @@
 from __future__ import annotations
 
 import ast
-import inspect
 from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
-import numpy as np
 
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import parse_kernel_body
+from .arguments import ArgumentBinder
+from .literals import LiteralFolder
 from .plan import GraphNode, GraphPlan
-from .vet import KernelVetMixin, _function_body, _positional_params
+from .vet import KernelVetMixin, _function_body
 
 
 def _literal_value(node: ast.expr) -> Optional[object]:
@@ -62,7 +62,10 @@ class BodyBuilder(KernelVetMixin):
     The graph object owns one builder result per function (the plan is static);
     the walk itself is cheap and runs once per graph, on the first call. The
     kernel side of the walk (name resolution and vetting) lives in
-    :class:`KernelVetMixin`, which shares this class's state.
+    :class:`KernelVetMixin`, which shares this class's state; the build-time
+    literal folding lives in :class:`LiteralFolder`, and the kernel-call
+    argument binding in :class:`ArgumentBinder` -- the builder composes all
+    three and walks the statements.
     """
 
     kernels: Dict[str, PyKernel]
@@ -74,6 +77,9 @@ class BodyBuilder(KernelVetMixin):
         self._filename: str = getattr(func.__code__, "co_filename", "")
         self._param_indexes: Dict[str, int] = {name: index
                                                for index, name in enumerate(param_names)}
+        self._literals: LiteralFolder = LiteralFolder(func, self._param_indexes)
+        self._binder: ArgumentBinder = ArgumentBinder(
+            self._literals, self._param_indexes, self._refuse)
         self._nodes: List[GraphNode] = []
         self.kernels: Dict[str, PyKernel] = {}
         # The persistent set: bare calls self-wait into it, and `fa.wait()` /
@@ -125,9 +131,7 @@ class BodyBuilder(KernelVetMixin):
         elif isinstance(statement, ast.Pass):
             return
         elif isinstance(statement, ast.If):
-            self._refuse(statement,
-                         "a graph body cannot branch: the topology is fixed per graph "
-                         "(conditional nodes are not supported yet)")
+            self._walk_if(statement)
         elif isinstance(statement, ast.While):
             self._refuse(statement,
                          "a graph body cannot loop on a runtime condition: the topology "
@@ -183,6 +187,40 @@ class BodyBuilder(KernelVetMixin):
             self._walk_body(statement.body)
         finally:
             self._scopes.pop()
+
+    def _walk_if(self, statement: ast.If) -> None:
+        """One branch of a build-time-decidable `if`: only the taken side is walked.
+
+        The topology is fixed per graph, so a branch whose condition the BUILD
+        cannot answer is refused -- but a LITERAL condition (`if True:`,
+        `if DEBUG:` over a module constant) is decidable right here, and the
+        untaken branches never reach the plan. This is the `for`-unrolling
+        contract's mirror: a literal `for` unrolls at build, a literal `if`
+        folds at build, and both keep the plan static with no runtime cost.
+        A runtime condition has no build-time answer; the refusal names the
+        graph-parameter spelling that WOULD carry it (conditional nodes are
+        their own feature, on the backends whose graph API has one).
+        """
+        condition: Optional[bool] = self._literal_bool(statement.test)
+        if condition is None:
+            self._refuse(statement.test,
+                         "a graph body's `if` needs a build-time-decidable "
+                         "condition: a literal or a module constant (`if "
+                         "DEBUG:`) -- a condition the build cannot answer "
+                         "changes the topology per call; pass the value as a "
+                         "graph parameter and branch in the kernels")
+        if condition:
+            self._walk_body(statement.body)
+        else:
+            self._walk_body(statement.orelse)
+
+    def _literal_bool(self, node: ast.expr) -> Optional[bool]:
+        """The truth of a build-time-decidable condition, or None (the folder's)."""
+        return self._literals.literal_bool(node)
+
+    def _literal_object(self, node: ast.expr) -> object:
+        """The build-time value of an expression, or `_UNRESOLVED` (the folder's)."""
+        return self._literals.literal_object(node)
 
     def _walk_for(self, statement: ast.For) -> None:
         iterations: range = self._literal_range(statement)
@@ -270,14 +308,18 @@ class BodyBuilder(KernelVetMixin):
         kernel: object
         work_sizes: Optional[object]
         kernel, work_sizes, func_name = self._resolve_callee(call.func)
-        arg_params: Dict[str, int] = self._bind_site(call, kernel, func_name)
+        arg_params: Dict[str, int]
+        arg_consts: Dict[str, object]
+        arg_params, arg_consts = self._binder.bind_site(call, kernel, func_name)
         parents: Set[int] = set(self._persistent)
         for scope in self._scopes:
             parents |= scope
         name: str = self._node_name(func_name)
         index: int = len(self._nodes)
-        self._nodes.append(GraphNode(name, kernel, work_sizes, arg_params, parents,
-                                     token))
+        node: GraphNode = GraphNode(name, kernel, work_sizes, arg_params, parents,
+                                    token)
+        node.arg_consts = arg_consts
+        self._nodes.append(node)
         if spine:
             self._persistent.add(index)
         return index
@@ -323,83 +365,8 @@ class BodyBuilder(KernelVetMixin):
                          "(blocks, threads) pair")
         return value
 
-    def _bind_site(self, call: ast.Call, kernel: PyKernel,
-                   func_name: str) -> Dict[str, int]:
-        """Which graph parameter feeds each kernel parameter this call passes."""
-        kernel_params: List[str] = _positional_params(kernel.raw_func)
-        mapping: Dict[str, int] = {}
-        position: int = 0
-        for argument in call.args:
-            if isinstance(argument, ast.Starred):
-                self._refuse(call,
-                             "a graph body's kernel calls name their arguments "
-                             "directly (no *args)")
-            position = self._bind_one(argument, position, mapping, kernel_params,
-                                      func_name, call)
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                self._refuse(call,
-                             "a graph body's kernel calls name their arguments "
-                             "directly (no **kwargs)")
-            if not isinstance(keyword.value, ast.Name):
-                self._refuse(call,
-                             "kernel call arguments must be the graph's own "
-                             "parameters, named directly")
-            if keyword.arg not in kernel_params:
-                self._refuse(call,
-                             f"'{keyword.arg}' is not a parameter of '{func_name}'")
-            if keyword.arg in mapping:
-                self._refuse(call,
-                             f"the call of '{func_name}' binds '{keyword.arg}' twice")
-            graph_index: Optional[int] = self._param_indexes.get(keyword.value.id)
-            if graph_index is None:
-                self._not_a_parameter(keyword.value, keyword.value.id)
-            mapping[keyword.arg] = graph_index
-        if position > len(kernel_params):
-            self._refuse(call,
-                         f"the call of '{func_name}' passes more arguments than the "
-                         f"kernel declares")
-        # A parameter the site does not pass travels with its default. An ARRAY
-        # default is one object for the life of the process, shared by every
-        # node that omits it, and no token can declare its ordering.
-        signature_parameters = inspect.signature(kernel.raw_func).parameters
-        for kernel_param in kernel_params:
-            if kernel_param in mapping:
-                continue
-            default: object = signature_parameters[kernel_param].default
-            if isinstance(default, np.ndarray):
-                self._refuse(call,
-                             f"'{func_name}' declares an array default for "
-                             f"'{kernel_param}': a graph body cannot declare the "
-                             f"ordering of a default it does not pass; pass it "
-                             f"explicitly")
-        return mapping
-
-    def _bind_one(self, argument: ast.expr, position: int, mapping: Dict[str, int],
-                  kernel_params: List[str], func_name: str,
-                  call: ast.Call) -> int:
-        if not isinstance(argument, ast.Name):
-            self._refuse(call,
-                         "kernel call arguments must be the graph's own parameters, "
-                         "named directly")
-        if position >= len(kernel_params):
-            self._refuse(call,
-                         f"the call of '{func_name}' passes more arguments than the "
-                         f"kernel declares")
-        graph_index: Optional[int] = self._param_indexes.get(argument.id)
-        if graph_index is None:
-            self._not_a_parameter(argument, argument.id)
-        if kernel_params[position] in mapping:
-            self._refuse(call,
-                         f"the call of '{func_name}' binds "
-                         f"'{kernel_params[position]}' twice")
-        mapping[kernel_params[position]] = graph_index
-        return position + 1
-
-    def _not_a_parameter(self, node: ast.expr, name: str) -> NoReturn:
-        self._refuse(node,
-                     f"'{name}' is not a parameter of this graph: a kernel call's "
-                     f"arguments are the graph's own parameters, named directly")
+    def _not_a_parameter(self, node: ast.expr, name: str) -> None:
+        self._binder._not_a_parameter(node, name)
 
     def _refuse(self, node: ast.AST, message: str) -> NoReturn:
         self._refuse_at(node, self._func, message)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import (
+    Any,
     Dict,
     List,
     Optional,
@@ -14,6 +15,7 @@ from ..translator import (
 )
 from .images import (
     _image_sampler,
+    _metal_sampler,
 )
 from .slots import (
     _kernel_scalar_argument,
@@ -39,6 +41,31 @@ class _BuildPhaseArgsMixin:
             return bool(value)
 
         return pick("has_barrier"), pick("has_atomic64")
+
+    @staticmethod
+    def _phase_print_meta(plan:object, phase_index:int)->Tuple[bool, List[str], int]:
+        """`(has_print, leaf formats, stride)` for the kernel at `phase_index`.
+
+        The same per-phase shape the barrier flags use: a single-loop body
+        records plain values, a split body one entry per pass. The leaf formats
+        are what the host renderer reads the record's text from, and the stride
+        is the record layout's word count -- the same number the generated code
+        bakes into its offset multiply.
+        """
+        def pick(key:str)->object:
+            value:object = getattr(plan, key, None)
+            if isinstance(value, list):
+                return value[phase_index] if phase_index < len(value) else None
+            return value
+
+        has_print:bool = bool(pick("has_print"))
+        if not has_print:
+            return False, [], 1
+        leaves:object = pick("print_leaves")
+        stride:object = pick("print_stride")
+        if not isinstance(leaves, list):
+            leaves = []
+        return True, list(leaves), int(stride)
 
     @staticmethod
     def _phase_local_meta(plan:object, phase_index:int)->Tuple[List[int], List[np.dtype]]:
@@ -157,6 +184,13 @@ class _BuildPhaseArgsMixin:
                 for local_bytes in plan.local_sizes:
                     phase_args.append(local_bytes)
             elif plan.backend == "metal":
+                # Metal's sampled images take a sampler parameter each, in the
+                # same sorted order the signature declares them and at the same
+                # position (right after the extents) -- the Image's filter and
+                # address mode, which the oop launch resolves into an
+                # MTLSamplerState (see images._metal_sampler).
+                for param_index in plan.image_samplers:
+                    phase_args.append(_metal_sampler(plan.full[param_index]))
                 # Metal's shared buffers travel as one device allocation covering
                 # every group (`groups * total` elements, see `metal_codegen.barrier`
                 # for why threadgroup memory is not used): the launch allocates it
@@ -236,6 +270,28 @@ class _BuildPhaseArgsMixin:
                 locks:np.ndarray = np.zeros(int(groups), dtype=np.uint32)
                 plan._metal_shared_buffers.append(locks)
                 phase_args.append(locks)
+            if plan.backend == "metal":
+                # print()'s output records: the head counter the device
+                # allocates from (zeroed per launch, like every barrier
+                # counter), the record buffer, and the stride the device's
+                # offset multiply uses -- one scalar per launch, matching the
+                # `uint _print_stride` the signature declares. The launch keeps
+                # the arrays so the drain can render the records once the
+                # launch has finished (see _drain_metal_print).
+                needs_print, print_leaves, print_stride = \
+                    self._phase_print_meta(plan, phase_index)
+                if needs_print:
+                    from ..translator.printf_format import PRINT_BUFFER_RECORDS
+                    head:np.ndarray = np.zeros(1, dtype=np.uint32)
+                    buf:np.ndarray = np.zeros(
+                        PRINT_BUFFER_RECORDS * print_stride, dtype=np.uint32)
+                    if not hasattr(plan, "_metal_print_records"):
+                        plan._metal_print_records:List[Any] = []
+                    plan._metal_print_records.append(
+                        (head, buf, print_leaves, print_stride))
+                    phase_args.append(head)
+                    phase_args.append(buf)
+                    phase_args.append(np.uint32(print_stride))
             # The launch seed, for a kernel that draws random numbers: `render` declares it
             # as the last host-bound parameter (after the barrier counter and the atomic
             # lock, before Metal's prologue parameters, which the dispatch fills in), so the

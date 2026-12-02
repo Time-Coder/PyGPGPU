@@ -173,6 +173,20 @@ def init()->None:
             "setComputePipelineState:", "setBuffer:offset:atIndex:",
             "dispatchThreadgroups:threadsPerThreadgroup:",
             "commit", "waitUntilCompleted",
+            # Textures and samplers: an Image argument is a texture (created
+            # from a descriptor, uploaded with replaceRegion, read back with
+            # getBytes) and a sampled image binds a sampler state per launch.
+            "texture1DDescriptorWithPixelFormat:height:sampleCount:mipmapped:",
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            "texture3DDescriptorWithPixelFormat:width:height:depth:mipmapped:",
+            "setTextureType:", "setStorageMode:", "setUsage:",
+            "newTextureWithDescriptor:",
+            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:bytesPerImage:",
+            "getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:",
+            "newSamplerStateWithDescriptor:",
+            "setMagFilter:", "setMinFilter:", "setSAddressMode:",
+            "setTAddressMode:", "setRAddressMode:", "setNormalizedCoordinates:",
+            "setTexture:atIndex:", "setSamplerState:atIndex:",
             "pushDebugGroup:", "popDebugGroup",
             "maxThreadsPerThreadgroup", "threadExecutionWidth",
             "maxThreadgroupMemoryLength", "maxBufferLength",
