@@ -13,9 +13,10 @@ which the init contract records instead of raising at import.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, Optional
 from threading import Lock
-from ctypes import CDLL, Structure, c_bool, c_char_p, c_double, c_size_t, c_void_p
+from ctypes import (CDLL, CFUNCTYPE, Structure, c_bool, c_char_p, c_double,
+                    c_size_t, c_void_p)
 
 # The path is the macOS default; a nonstandard install is reached through
 # ctypes.util.find_library, tried once when the default does not exist.
@@ -35,12 +36,28 @@ class ObjC:
     at the ABI level, not a python exception. The launch path has no lock of its own
     (a Metal command queue is thread-safe at the framework level), so the serialization
     belongs here, where the shared state is.
+
+    **One message is the exception, and it is the only one that blocks for a kernel.**
+    `send` holds the lock across the call, which is right for a message that answers in
+    microseconds and wrong for `-waitUntilCompleted`: that one blocks until the device
+    has finished, so holding the lock would put every other thread's sends behind the
+    GPU -- another launch's `commit`, another blocking call's binding, and the
+    completion poller's `status` read. `wait_until_completed` binds it once, with its
+    own fixed signature, so the callable is immutable and needs no lock; two threads
+    waiting on different command buffers do not interact. Keeping the lock off that one
+    message is what makes two blocking launches on two threads overlap.
     """
 
     lib:CDLL|None = None
 
     # Serializes the signature set-up and the send that follows it.
     _send_lock:Lock = Lock()
+
+    # `-waitUntilCompleted`, bound once in `load()` with a fixed signature (see the
+    # class docstring). None until the bridge loads. The object is a ctypes function
+    # pointer, which `ctypes` exports no type for; the annotation names the only thing
+    # this code does with it -- call it with (command buffer, selector).
+    _wait_callable:Optional[Callable[[int, int], None]] = None
 
     @staticmethod
     def load()->CDLL:
@@ -72,6 +89,15 @@ class ObjC:
         lib.object_getClassName.restype = c_char_p
         lib.object_isClass.argtypes = [c_void_p]
         lib.object_isClass.restype = c_bool
+
+        # `-waitUntilCompleted` gets its own callable: one fixed signature, built
+        # once and never mutated, so it can run without `_send_lock` -- it blocks for
+        # the whole kernel, and holding the lock there would serialize every other
+        # thread's sends behind the GPU (see the class docstring). It is a separate
+        # binding of the same symbol, not a re-signature of `lib.objc_msgSend`, so
+        # nothing here depends on what `send` last set.
+        ObjC._wait_callable = CFUNCTYPE(None, c_void_p, c_void_p)(
+            ("objc_msgSend", lib))
 
         ObjC.lib = lib
         return lib
@@ -115,6 +141,28 @@ class ObjC:
     @staticmethod
     def release(obj:int)->None:
         ObjC.lib.objc_release(obj)
+
+    @staticmethod
+    def wait_until_completed(command_buffer:int)->None:
+        """Block until the command buffer finishes, WITHOUT the send lock.
+
+        This is the one message that must not travel through `send`: it runs for the
+        kernel's whole duration, and `send` holds `_send_lock` across the call (the
+        signature lives on the shared `objc_msgSend` function object). Holding it
+        there would put every other thread's sends behind the GPU -- another
+        launch's `commit`, another blocking call's bindings, and the completion
+        poller's `status` read -- so two blocking launches on two threads would
+        serialize on the lock instead of overlapping on their queues.
+
+        The callable is built in `load()` with a fixed signature and is never
+        mutated, so it needs no lock: several threads waiting on different command
+        buffers do not interact.
+        """
+        wait:Optional[Callable[[int, int], None]] = ObjC._wait_callable
+        if wait is None:
+            raise RuntimeError(
+                "the Objective-C bridge is not loaded; ObjC.load() runs first")
+        wait(command_buffer, ObjC.sel("waitUntilCompleted"))
 
     @staticmethod
     def class_name(obj:int)->str:

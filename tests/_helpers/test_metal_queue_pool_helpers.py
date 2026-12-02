@@ -16,6 +16,7 @@ import threading
 from collections import OrderedDict
 from typing import List, Optional
 
+from pygpgpu.metal.driver.objc import ObjC
 from pygpgpu.metal.oop.completion import CompletionWatcher
 from pygpgpu.metal.oop.queue_pool import STREAM_POOL_SIZE, _QueuePoolMixin
 
@@ -106,6 +107,59 @@ class _EnqueueQueue:
     def __init__(self, context:_EnqueueContext) -> None:
         self.context:_EnqueueContext = context
         self.busy:bool = True
+
+
+class _FakeMsg:
+    """`objc_msgSend` as a callable object.
+
+    `ObjC.send` sets `restype`/`argtypes` on it before every call, which is exactly
+    the shared mutable state the bridge's lock protects -- and exactly what a python
+    callable object can hold, where a bound method cannot.
+    """
+
+    def __init__(self) -> None:
+        self.restype:object = None
+        self.argtypes:List[object] = []
+
+    def __call__(self, obj:int, sel:int, *args:object) -> int:
+        return 0
+
+
+class _FakeObjC:
+    """The two libobjc symbols `ObjC.send` and `ObjC.sel` reach for."""
+
+    def __init__(self) -> None:
+        self.objc_msgSend:_FakeMsg = _FakeMsg()
+
+    @staticmethod
+    def sel_registerName(name:bytes) -> int:
+        return 7
+
+
+class _BlockingWait:
+    """A stand-in for `-waitUntilCompleted`: it blocks until told to finish.
+
+    On a device this runs for the kernel's whole duration, which is why it is the
+    one message that must not hold the bridge's lock. `lock_free` records whether
+    `_send_lock` was available while this ran -- it is, and reading that flag is
+    how a test states the invariant instead of timing a call. The two events are
+    how a test sees that it is inside the call, and then lets it out.
+    """
+
+    def __init__(self) -> None:
+        self.entered:threading.Event = threading.Event()
+        self.release:threading.Event = threading.Event()
+        self.lock_free:bool = False
+
+    def __call__(self, command_buffer:int, sel:int) -> None:
+        # A non-reentrant lock held by the caller of this callable is exactly what
+        # the flag detects: if the bridge held it across the wait, this fails.
+        probed:bool = ObjC._send_lock.acquire(blocking=False)
+        self.lock_free = probed
+        if probed:
+            ObjC._send_lock.release()
+        self.entered.set()
+        self.release.wait(5)
 
 
 class _Launcher:

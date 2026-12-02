@@ -213,6 +213,31 @@ def test_the_device_graph_launch_answers_a_future(gpu_backend):
     np.testing.assert_array_equal(out, x + 1.0)
 
 
+def test_a_blocking_graph_call_waits_for_the_reads(gpu_backend):
+    """`pipeline[backend](...)` answers after the graph AND its read-backs land.
+
+    The executor's invoke carries a `nonblocking` flag, and the blocking
+    spelling must give `Kernel.__call__`'s contract: the caller's arrays are
+    current by the time the call answers. Regression: the CUDA and HIP
+    executors accepted the flag and ignored it, so a blocking graph call
+    answered a future nobody read and the caller read stale arrays.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @graph
+    def pipeline(x, out):
+        add[(4,)](x, out)
+
+    for _ in range(3):
+        x = np.arange(4, dtype=np.float32) + 1.0
+        out = np.zeros(4, dtype=np.float32)
+        answer = pipeline[gpu_backend](x, out)
+        if isinstance(answer, Future):
+            answer.result(timeout=30)
+        np.testing.assert_array_equal(out, x + 1.0)
+
+
 def test_a_parallel_limb_runs_on_the_device(gpu_backend):
     """Two free limbs joined by a scope: the values land through both."""
     if gpu_backend not in ("cuda", "hip", "opencl"):

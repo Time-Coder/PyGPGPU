@@ -174,6 +174,12 @@ class GraphExecHIP:
             self.context.release_async_stream(stream)
 
         future.add_done_callback(relay)
+        if not nonblocking:
+            # The blocking spelling gives `Kernel.__call__`'s contract: by the
+            # time this answers, the graph and every read-back copy behind it
+            # have landed (the future settles on the stream's completion,
+            # which orders the whole stream -- launch and copies alike).
+            future.result()
         return future
 
     # ---------- instantiation ----------

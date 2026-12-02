@@ -58,7 +58,10 @@ class BoundKernel(_BoundKernelAsyncMixin):
                 self._encode(command_buffer, bound)
                 self._log_launch(kernel)
                 ObjC.send(command_buffer, "commit", (), ctypes.c_void_p)
-                ObjC.send(command_buffer, "waitUntilCompleted", (), ctypes.c_void_p)
+                # The unlocked spelling on purpose: `send` holds the bridge's lock
+                # across the call, and this one blocks for the whole kernel, which
+                # would serialize every other thread's launches behind the GPU.
+                ObjC.wait_until_completed(command_buffer)
                 # The launch has waited, so the copies back can happen inline. The
                 # read-back flag decides the copy home; the claim serial validates the
                 # release.

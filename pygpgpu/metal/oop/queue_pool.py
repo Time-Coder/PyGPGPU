@@ -25,7 +25,11 @@ Three facts about this backend shape the code below.
 The two pools matter for different reasons, and the difference is what a caller
 sees. A blocking call waits for its own command buffer, so giving each thread its
 own queue is what lets two threads' blocking launches overlap -- without it they
-would serialize. A non-blocking launch must not wait for anything, so it draws
+would serialize. A queue of its own is only half of that, though: the wait must
+also not hold a lock, which is why the blocking launch waits through
+`ObjC.wait_until_completed` rather than through the bridge's locked `send` (that
+message runs for the kernel's whole duration; the class docstring there says why).
+A non-blocking launch must not wait for anything, so it draws
 from the asynchronous pool and returns when the pool has no slot left: the launch
 itself is deferred to a worker (`kernel/launch_async.py`) rather than the caller
 stalling here. That deferral is the second half of the bound, which is why the
