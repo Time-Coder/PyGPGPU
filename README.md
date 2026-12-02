@@ -540,6 +540,10 @@ The numbered scripts in [examples/](examples/) are standalone end-to-end tours; 
 | Scientific math and `device_function` | [16](examples/16_scientific_math.py) |
 | The Metal backend | [17](examples/17_metal_backend.py), [18](examples/18_metal_device_check.py) |
 
+What a `@kernel` or `@graph` body may contain, what is refused, and the known
+cases where the device silently disagrees with python are listed in
+[docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md).
+
 ## Third-party components
 
 The package ships three kinds of third-party material, each kept verbatim and covered by its own license; [NOTICE](NOTICE) names them all:

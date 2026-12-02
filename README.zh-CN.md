@@ -540,6 +540,8 @@ wp.launch(saxpy, dim=n, inputs=[x, y, out, 2.0])
 | 科学计算函数与 `device_function` | [16](examples/16_scientific_math.py) |
 | Metal 后端 | [17](examples/17_metal_backend.py)、[18](examples/18_metal_device_check.py) |
 
+`@kernel` 和 `@graph` 函数体支持哪些写法、哪些会被拒绝, 以及设备结果与 python 不一致却不报错的已知情况, 见 [docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md)(英文)。
+
 ## 第三方组件
 
 本包原样携带三类第三方材料，各自遵循其原有许可；[NOTICE](NOTICE) 列出了全部明细：
