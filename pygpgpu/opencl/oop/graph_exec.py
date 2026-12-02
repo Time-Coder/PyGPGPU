@@ -171,6 +171,11 @@ class GraphExecOpenCL:
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
             for name, buffer in binding.array_order:
+                created_name: Optional[str] = node.arg_created.get(name)
+                if created_name is not None:
+                    # A body creation: its buffer is the recording's own, no
+                    # upload and no read-back -- the caller never sees it.
+                    continue
                 graph_index: int = graph_index_of(node, name)
                 if graph_index in uploaded:
                     continue

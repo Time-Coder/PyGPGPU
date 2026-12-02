@@ -285,6 +285,14 @@ class GraphKernel:
             for name in _positional_params(kernel.raw_func):
                 if name in node.arg_params:
                     values.append(bound[node.arg_params[name]])
+                elif name in node.arg_created:
+                    # A body creation: a fresh numpy array of the plan's
+                    # frozen shape, exactly what the node's real launch
+                    # would carry (the device buffer the executor binds is
+                    # the same size).
+                    created: object = self._created_by_name(plan, node.arg_created[name])
+                    values.append(np.zeros(created.shape,  # ty: ignore[unresolved-attribute]
+                                           dtype=created.dtype))  # ty: ignore[unresolved-attribute]
                 elif name in node.arg_consts:
                     values.append(node.arg_consts[name])
                 else:
@@ -307,6 +315,14 @@ class GraphKernel:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
         flags: List[bool] = self._array_flags or []
         return set(index for index, flag in enumerate(flags) if flag)
+
+    @staticmethod
+    def _created_by_name(plan: GraphPlan, name: str) -> object:
+        """The plan's CreatedBuffer one body creation name answers."""
+        for created in plan.created:
+            if created.name == name:
+                return created
+        raise KeyError(f"the plan carries no creation named '{name}'")
 
     def _opencl_device_key(self, device: Optional[int]) -> str:
         """The device a graph's opencl selector resolved to (its cache-key name)."""
@@ -397,14 +413,39 @@ class GraphKernel:
     # ---------- the python backend ----------
 
     def _kernel_names(self) -> List[str]:
-        """The body's own parameter names followed by the kernels it calls."""
-        return list(self._params) + [name for name in self._kernel_map
-                                     if name not in self._params]
+        """Every name the body reads as a local: its params, kernels, creations.
+
+        The synthetic function's parameter list in `_run_python`'s call order
+        -- the plan must be built first, because the creations are its facts.
+        """
+        names: List[str] = list(self._params) + [name for name in self._kernel_map
+                                                 if name not in self._params]
+        if self._plan is not None:
+            names.extend(created.name for created in self._plan.created)
+        return names
 
     def _python_kernels(self) -> List[object]:
         """Every kernel the body names, as its `["python"]` bracket, in name order."""
         return [self._kernel_map[name]["python"] for name in self._kernel_map
                 if name not in self._params]
+
+    def _python_creations(self) -> List[object]:
+        """A fresh numpy array per body creation, filled as the spelling asks.
+
+        The oracle runs the body once per call, so its intermediates are
+        per-call objects exactly as python's would be -- never the
+        executor's long-lived device buffers. `empty` is zeros here: the
+        oracle's answer must not depend on uninitialized memory.
+        """
+        arrays: List[object] = []
+        for created in (self._plan.created if self._plan is not None else []):
+            array: object = np.zeros(created.shape, dtype=created.dtype)
+            fill: object = (self._plan.creation_fill.get(created.name, 0)
+                            if self._plan is not None else 0)
+            if fill:
+                array[...] = fill
+            arrays.append(array)
+        return arrays
 
     def _run_python(self, bound: Tuple[object, ...]) -> object:
         """Run the body as written: serial kernels, real futures, real joins.
@@ -417,11 +458,12 @@ class GraphKernel:
         if self._body_code_obj is None:
             self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
         return run_body(self.raw_func, self._body_code_obj, self._kernel_names(),
-                        bound, self._python_kernels())
+                        bound, self._python_kernels(), self._python_creations())
 
     def _launch_python(self, bound: Tuple[object, ...]) -> Future:
         if self._body_code_obj is None:
             self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
         return launch_body(self.raw_func, self._body_code_obj,
-                           self._kernel_names(), bound, self._python_kernels())
+                           self._kernel_names(), bound, self._python_kernels(),
+                           self._python_creations())
 

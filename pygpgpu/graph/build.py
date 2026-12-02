@@ -27,12 +27,12 @@ import ast
 from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
-
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import parse_kernel_body
 from .arguments import ArgumentBinder
+from .creation import CreationRecorder, is_creation_call
 from .literals import LiteralFolder
-from .plan import GraphNode, GraphPlan
+from .plan import CreatedBuffer, GraphNode, GraphPlan
 from .vet import KernelVetMixin, _function_body
 
 
@@ -78,8 +78,6 @@ class BodyBuilder(KernelVetMixin):
         self._param_indexes: Dict[str, int] = {name: index
                                                for index, name in enumerate(param_names)}
         self._literals: LiteralFolder = LiteralFolder(func, self._param_indexes)
-        self._binder: ArgumentBinder = ArgumentBinder(
-            self._literals, self._param_indexes, self._refuse)
         self._nodes: List[GraphNode] = []
         # A body `return`'s answer: the graph parameters it named, in the
         # statement's order, and whether the statement spelled a tuple. The
@@ -89,7 +87,6 @@ class BodyBuilder(KernelVetMixin):
         self._return_is_tuple: bool = False
         self._return_seen: bool = False
         self._stopped: bool = False
-        self._return_seen: bool = False
         self.kernels: Dict[str, PyKernel] = {}
         # The persistent set: bare calls self-wait into it, and `fa.wait()` /
         # `fa.result()` statements add their tokens to it. Every node recorded
@@ -101,6 +98,18 @@ class BodyBuilder(KernelVetMixin):
         self._tokens: Dict[str, int] = {}
         self._vetted: Set[int] = set()
         self._counts: Dict[str, int] = {}
+        # The body's own creations (`tmp = np.zeros(4, ...)`): the recorder
+        # owns the tables, the binder reads the same dict LIVE (a creation
+        # recorded before a call is visible to that call's binding, python's
+        # own order), and the plan carries the list at build's end. It reads
+        # `_tokens`, so it is built AFTER that table exists.
+        self._creations: CreationRecorder = CreationRecorder(
+            self._literals, self._param_indexes, self._tokens, self._refuse)
+        self._created_index: Dict[str, object] = self._creations.created
+        self._binder: ArgumentBinder = ArgumentBinder(
+            self._literals, self._param_indexes, self._refuse,
+            self._created_index)
+        self._created_index: Dict[str, object] = self._creations.created
 
     def build(self) -> GraphPlan:
         """The plan of the whole body: nodes in creation order, edges as declared."""
@@ -112,6 +121,12 @@ class BodyBuilder(KernelVetMixin):
                          f"launches at least one kernel")
         plan: GraphPlan = GraphPlan(list(self._nodes), self._returned_params)
         plan.return_is_tuple = self._return_is_tuple
+        created_list: List[CreatedBuffer] = []
+        for created in self._creations.created.values():
+            if isinstance(created, CreatedBuffer):
+                created_list.append(created)
+        plan.created = created_list
+        plan.creation_fill = dict(self._creations.fill_values)
         return plan
 
     # ---------- statements ----------
@@ -139,6 +154,9 @@ class BodyBuilder(KernelVetMixin):
                 spine: bool = not self._is_launch_form(statement.value)
                 self._record_call(statement.value, spine=spine)
         elif isinstance(statement, ast.Assign):
+            if is_creation_call(statement.value):
+                self._walk_creation(statement)
+                return
             self._walk_assignment(statement)
         elif isinstance(statement, ast.With):
             self._walk_with(statement)
@@ -157,8 +175,17 @@ class BodyBuilder(KernelVetMixin):
         else:
             self._refuse(statement,
                          "a graph body's statements are kernel launches, token bindings "
-                         "(`fa = kernel.launch(...)`), token waits, `with` joins and "
-                         "literal `for` loops")
+                         "(`fa = kernel.launch(...)`), token waits, `with` joins, "
+                         "literal `for` loops and literal-shaped array creations")
+
+    def _walk_creation(self, statement: ast.Assign) -> None:
+        """A literal-shaped array creation: `tmp = np.zeros(4, dtype=np.float32)`.
+
+        The recorder (`graph/creation.py`) validates and records; the plan's
+        created list and the binder's visible-name table are this walk's own
+        live state.
+        """
+        self._creations.walk_creation(statement)
 
     def _walk_return(self, statement: ast.Return) -> None:
         """A body `return` names graph parameters the caller gets back.
@@ -373,7 +400,9 @@ class BodyBuilder(KernelVetMixin):
         kernel, work_sizes, func_name = self._resolve_callee(call.func)
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
-        arg_params, arg_consts = self._binder.bind_site(call, kernel, func_name)
+        arg_created: Dict[str, str]
+        arg_params, arg_consts, arg_created = self._binder.bind_site(call, kernel,
+                                                                     func_name)
         parents: Set[int] = set(self._persistent)
         for scope in self._scopes:
             parents |= scope
@@ -382,6 +411,7 @@ class BodyBuilder(KernelVetMixin):
         node: GraphNode = GraphNode(name, kernel, work_sizes, arg_params, parents,
                                     token)
         node.arg_consts = arg_consts
+        node.arg_created = arg_created
         self._nodes.append(node)
         if spine:
             self._persistent.add(index)

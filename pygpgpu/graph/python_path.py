@@ -24,9 +24,10 @@ def compile_body(raw_func: FunctionType, names: List[str]) -> CodeType:
     A module-level `exec` cannot carry a `return` ("'return' outside
     function"), but the graph's body is a FUNCTION body -- a body `return`
     is exactly how the author answers the call's values. The synthetic
-    function's parameters are `names` (the graph's own parameters followed by
-    the kernels the body calls): every name the body reads as a local is one
-    of them, bound positionally by `run_body`.
+    function's parameters are `names` (the graph's own parameters, the
+    kernels the body calls, and the body's creations, in that order): every
+    name the body reads as a local is one of them, bound positionally by
+    `run_body`.
     """
     statements: List[ast.stmt] = _function_body(parse_kernel_body(raw_func))
     args: ast.arguments = ast.arguments(
@@ -51,13 +52,15 @@ def _function_body(tree: ast.Module) -> List[ast.stmt]:
 
 
 def run_body(raw_func: FunctionType, code: CodeType, names: List[str],
-             bound: Tuple[object, ...], python_kernels: List[object]) -> object:
+             bound: Tuple[object, ...], python_kernels: List[object],
+             created_arrays: List[object]) -> object:
     """One serial run of the body: the compiled function, called with its names' values.
 
     `bound` is the call's positional values (the graph's own parameters, in
-    the graph's order) and `python_kernels` the `["python"]` bracket of every
-    kernel the body names, in the same order `compile_body` spelled them.
-    The function's return -- a body `return`'s own value, or None -- IS the
+    the graph's order), `python_kernels` the `["python"]` bracket of every
+    kernel the body names, and `created_arrays` a fresh numpy array per body
+    creation -- all in the same order `compile_body` spelled them. The
+    function's return -- a body `return`'s own value, or None -- IS the
     call's answer, which is what the device path's plan-carried
     `returned_params` rebuild.
     """
@@ -66,12 +69,12 @@ def run_body(raw_func: FunctionType, code: CodeType, names: List[str],
          scope)  # noqa: S102 - the graph body itself
     body_function: object = scope["_graph_body"]
     callable_body = cast("Callable[..., object]", body_function)
-    return callable_body(*bound, *python_kernels)
+    return callable_body(*bound, *python_kernels, *created_arrays)
 
 
 def launch_body(raw_func: FunctionType, code: CodeType, names: List[str],
-                bound: Tuple[object, ...],
-                python_kernels: List[object]) -> Future:
+                bound: Tuple[object, ...], python_kernels: List[object],
+                created_arrays: List[object]) -> Future:
     """The serial run on the interpreter's worker pool, answering a Future."""
     from ..kernel.python_backend.frame import _pool
 
@@ -80,7 +83,7 @@ def launch_body(raw_func: FunctionType, code: CodeType, names: List[str],
     def run() -> None:
         try:
             future.set_result(run_body(raw_func, code, names, bound,
-                                       python_kernels))
+                                       python_kernels, created_arrays))
         except BaseException as error:
             future.set_exception(error)
 

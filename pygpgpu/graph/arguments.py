@@ -26,31 +26,43 @@ class ArgumentBinder:
 
     The class carries the walk's own scope facts through the folder (a name
     that is a graph parameter is the parameter, never an outer name) and the
-    refusal positioner (every message lands on the call that caused it).
+    refusal positioner (every message lands on the call that caused it). A
+    node argument names one of three sources -- a graph parameter (an index
+    into the call's values), a build-time scalar (snapshotted into the plan)
+    or a body creation (the plan's own buffer, by name) -- and the three
+    answer tables are disjoint by construction.
     """
 
     def __init__(self, folder: LiteralFolder, param_indexes: Dict[str, int],
-                 refuse_at) -> None:
+                 refuse_at, created_index: Optional[Dict[str, object]] = None) -> None:
         self._folder: LiteralFolder = folder
         self._param_indexes: Dict[str, int] = param_indexes
+        # The walk's LIVE creation table (the same dict object the builder
+        # fills as it walks): a creation recorded before a call is visible to
+        # that call's binding, python's own order. Never copied -- the
+        # binder must see what the walk has seen so far.
+        self._created_index: Dict[str, object] = (
+            created_index if created_index is not None else {})
         # `refuse_at` is the walk's own `_refuse` -- a one-argument (node,
         # message) positioner that already knows the body function; the
         # binder's refusals land exactly where the walk's do.
         self._refuse = refuse_at
 
     def bind_site(self, call: ast.Call, kernel: PyKernel,
-                  func_name: str) -> Tuple[Dict[str, int], Dict[str, object]]:
-        """Which graph parameter (or build-time constant) feeds each kernel parameter.
+                  func_name: str) -> "Tuple[Dict[str, int], Dict[str, object], Dict[str, str]]":
+        """Which graph parameter (or constant, or creation) feeds each kernel parameter.
 
         The mapping answers by position for the parameters the call passes
         explicitly; a parameter the call omits travels with its default. The
         consts table carries the call's build-time scalars (a literal or a
-        module constant the body names directly) -- both answers are facts of
-        the plan, frozen at build.
+        module constant the body names directly), the created table the
+        body's own buffers by NAME -- all three answers are facts of the
+        plan, frozen at build.
         """
         kernel_params: List[str] = _positional_params(kernel.raw_func)
         mapping: Dict[str, int] = {}
         consts: Dict[str, object] = {}
+        created: Dict[str, str] = {}
         position: int = 0
         for argument in call.args:
             if isinstance(argument, ast.Starred):
@@ -58,7 +70,7 @@ class ArgumentBinder:
                              "a graph body's kernel calls name their arguments "
                              "directly (no *args)")
             position = self._bind_one(argument, position, mapping, consts,
-                                      kernel_params, func_name, call)
+                                      created, kernel_params, func_name, call)
         for keyword in call.keywords:
             keyword_name: Optional[str] = keyword.arg
             if keyword_name is None:
@@ -69,15 +81,21 @@ class ArgumentBinder:
             if keyword_name not in kernel_params:
                 self._refuse(call,
                              f"'{keyword_name}' is not a parameter of '{func_name}'")
-            if keyword_name in mapping or keyword_name in consts:
+            if keyword_name in mapping or keyword_name in consts \
+                    or keyword_name in created:
                 self._refuse(call,
                              f"the call of '{func_name}' binds '{keyword_name}' twice")
-            keyword_const: object = self._folder.literal_object(keyword.value)
+            keyword_value: ast.expr = keyword.value
+            if isinstance(keyword_value, ast.Name) \
+                    and keyword_value.id in self._created_index:
+                created[keyword_name] = keyword_value.id
+                continue
+            keyword_const: object = self._folder.literal_object(keyword_value)
             if keyword_const is not _UNRESOLVED:
-                self._refuse_an_array(keyword.value, keyword_name, keyword_const)
+                self._refuse_an_array(keyword_value, keyword_name, keyword_const)
                 consts[keyword_name] = keyword_const
                 continue
-            if not isinstance(keyword.value, ast.Name):
+            if not isinstance(keyword_value, ast.Name):
                 self._refuse(call,
                              f"the call of '{func_name}' passes '{keyword_name}' an "
                              f"expression the build cannot evaluate: a kernel call's "
@@ -85,10 +103,10 @@ class ArgumentBinder:
                              f"directly, or build-time scalars (literals and module "
                              f"constants)")
                 continue
-            keyword_source: str = keyword.value.id
+            keyword_source: str = keyword_value.id
             graph_index: Optional[int] = self._param_indexes.get(keyword_source)
             if graph_index is None:
-                self._not_a_parameter(keyword.value, keyword_source)
+                self._not_a_parameter(keyword_value, keyword_source)
                 continue
             mapping[keyword_name] = graph_index
         if position > len(kernel_params):
@@ -97,28 +115,46 @@ class ArgumentBinder:
                          f"kernel declares")
         # A parameter the site does not pass travels with its default. An ARRAY
         # default is one object for the life of the process, shared by every
-        # node that omits it, and no token can declare its ordering.
+        # node that omits it, and no token can declare its ordering. A
+        # parameter with NO default is a call mistake python would reject:
+        # the node cannot launch without it.
         signature_parameters = inspect.signature(kernel.raw_func).parameters
         for kernel_param in kernel_params:
-            if kernel_param in mapping or kernel_param in consts:
+            if kernel_param in mapping or kernel_param in consts \
+                    or kernel_param in created:
                 continue
-            default: object = signature_parameters[kernel_param].default
+            parameter: object = signature_parameters[kernel_param]
+            default: object = parameter.default
+            if default is inspect.Parameter.empty:
+                self._refuse(call,
+                             f"the call of '{func_name}' passes no argument for "
+                             f"'{kernel_param}' and the kernel declares no default: "
+                             f"a graph node launches with every argument its call "
+                             f"carries")
             if isinstance(default, np.ndarray):
                 self._refuse(call,
                              f"'{func_name}' declares an array default for "
                              f"'{kernel_param}': a graph body cannot declare the "
                              f"ordering of a default it does not pass; pass it "
                              f"explicitly")
-        return mapping, consts
+        return mapping, consts, created
 
     def _bind_one(self, argument: ast.expr, position: int, mapping: Dict[str, int],
-                  consts: Dict[str, object], kernel_params: List[str],
+                  consts: Dict[str, object], created: Dict[str, str],
+                  kernel_params: List[str],
                   func_name: str, call: ast.Call) -> int:
         if position >= len(kernel_params):
             self._refuse(call,
                          f"the call of '{func_name}' passes more arguments than the "
                          f"kernel declares")
         kernel_param: str = kernel_params[position]
+        # A body creation (`tmp = np.zeros(4, ...)`) names the plan's own
+        # buffer: the executor binds its graph-lifetime storage and the
+        # oracle a fresh numpy array per call -- a data flow between nodes
+        # the caller never sees, which the audit treats like a parameter's.
+        if isinstance(argument, ast.Name) and argument.id in self._created_index:
+            created[kernel_param] = argument.id
+            return position + 1
         # A BUILD-TIME scalar (a literal, a module constant, or arithmetic over
         # them) is snapshotted into the plan: the value is this call's fact,
         # frozen like the bracket is, and no graph parameter carries it.

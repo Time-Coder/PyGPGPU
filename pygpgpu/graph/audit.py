@@ -122,7 +122,9 @@ def written_params_of(plan: GraphPlan) -> set:
 
     The executor copies these arrays home after the launch; the audit's own
     facts are the source, so a parameter no node writes (or touches at all)
-    never takes part in the copy-back round.
+    never takes part in the copy-back round. A body CREATION is never in the
+    set: its bytes live in the executor's own buffer between calls, and
+    nothing travels home to the caller.
     """
     written: set = set()
     for node in plan.nodes:
@@ -142,10 +144,15 @@ def audit(plan: GraphPlan, array_flags: List[bool],
     `array_flags[graph parameter index]` says whether the caller's value for
     that parameter is an array (a gnp/plain ndarray; scalars cannot alias and
     are skipped). The check runs per array: every node that WRITES it must
-    reach every other node that touches it.
+    reach every other node that touches it. A body CREATION is checked the
+    same way under its own name -- it is a data flow between nodes exactly
+    like a parameter's array, only one the caller never sees.
     """
-    writes_by_array: Dict[int, List[int]] = {}
-    touches_by_array: Dict[int, List[int]] = {}
+    # The per-array node sets: a graph parameter is keyed by its INDEX, a
+    # creation by its NAME (the two never collide -- a creation name is
+    # refused at build if it shadows a parameter).
+    writes_by_array: Dict[object, List[int]] = {}
+    touches_by_array: Dict[object, List[int]] = {}
     io: List[Tuple[Set[str], Set[str]]] = [param_io(node.kernel)
                                            for node in plan.nodes]
     for index, node in enumerate(plan.nodes):
@@ -159,9 +166,15 @@ def audit(plan: GraphPlan, array_flags: List[bool],
                 writes_by_array.setdefault(graph_param, []).append(index)
             if kernel_param in reads:
                 touches_by_array.setdefault(graph_param, []).append(index)
+        for kernel_param, created_name in node.arg_created.items():
+            if kernel_param in writes:
+                writes_by_array.setdefault(created_name, []).append(index)
+            if kernel_param in reads:
+                touches_by_array.setdefault(created_name, []).append(index)
 
-    for array in sorted(writes_by_array):
-        array_name: str = param_names[array]
+    for array in sorted(writes_by_array, key=str):
+        array_name: str = (param_names[array] if isinstance(array, int)
+                           else str(array))
         writer: int
         for writer in writes_by_array[array]:
             reachable: Set[int] = plan.descendants(writer)

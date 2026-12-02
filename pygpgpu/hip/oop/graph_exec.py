@@ -20,9 +20,9 @@ from ... import numpy as gnp
 from ...futures import Future
 from ...graph.plan import GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
-                               _extent_of, _extent_source, _fill_scalar,
-                               _fits_layout, _host_pointer, _scalar_slot,
-                               graph_index_of)
+                               _extent_of, _extent_of_shape, _extent_source,
+                               _fill_scalar, _fits_layout, _host_pointer,
+                               _scalar_slot, graph_index_of)
 from ..driver import HIP
 from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
 from .buffer import Buffer
@@ -122,6 +122,13 @@ class GraphExecHIP:
         self._nodes: List[int] = []
         self._bindings: List[_NodeBinding] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
+        # The body's own creations (`tmp = np.zeros(4, ...)`): name -> the
+        # graph-lifetime buffer the executor allocated for it, sized by the
+        # plan's frozen shape. Its bytes never travel home -- the caller
+        # never sees them -- so no read-back entry is made for one.
+        self._created_buffers: Dict[str, GraphBuffer] = {}
+        self._created_by_name: Dict[str, object] = {
+            created.name: created for created in plan.created}
         self._written_by: set = written_params
         self._array_params: set = array_params
         self._resolve_device_kernels()
@@ -209,7 +216,7 @@ class GraphExecHIP:
                     binding.pointers.append(holder)
                     kernel_params.append(cast(holder, c_void_p))
                 else:
-                    buffer: GraphBuffer = self._array_buffer(graph_index_of(node, name))
+                    buffer: GraphBuffer = self._node_buffer(node, name)
                     binding.array_order.append((name, buffer))
                     # The c_void_p holder is PERSISTENT (see binding.pointers):
                     # an inline temp would dangle before the launch ran.
@@ -253,6 +260,25 @@ class GraphExecHIP:
             self._array_buffers[graph_index] = GraphBuffer(self.context, nbytes)
         return self._array_buffers[graph_index]
 
+    def _node_buffer(self, node: object, name: str) -> GraphBuffer:
+        """The device buffer one node's array argument reads and writes.
+
+        A graph parameter's buffer is keyed by its parameter index; a body
+        creation's by its plan name (`node.arg_created`). The two never
+        collide -- a creation name that shadowed a parameter was refused at
+        build -- and a creation's buffer is created ONCE per executor with
+        the plan's frozen size, the same graph-lifetime owner the
+        parameters' buffers are.
+        """
+        created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
+        if created_name is not None:
+            if created_name not in self._created_buffers:
+                created: object = self._created_by_name[created_name]
+                self._created_buffers[created_name] = GraphBuffer(
+                    self.context, created.nbytes)  # ty: ignore[unresolved-attribute]
+            return self._created_buffers[created_name]
+        return self._array_buffer(graph_index_of(node, name))
+
     # ---------- per call ----------
 
     def launch(self, values: List[object], stream: Stream) -> None:
@@ -274,19 +300,33 @@ class GraphExecHIP:
                 # A body scalar comes from the caller -- or from the plan's
                 # own snapshot, when the call site passed a build-time scalar
                 # (`fill[(4,)](out, 2.0)`); a shape/stride extent the
-                # translator derived comes from its SOURCE ARRAY's shape (the
-                # same derivation the plain launch path bakes in).
+                # translator derived comes from its SOURCE ARRAY's shape (a
+                # graph parameter's value, or the plan's own frozen shape
+                # when the array is a body creation).
                 if name in node.arg_consts:
                     _fill_scalar(slot, node.arg_consts[name])
                 elif source_array is None:
                     _fill_scalar(slot, values[node.arg_params[name]])
+                elif isinstance(source_array, tuple) and source_array[0] == "created":
+                    created: object = self._created_by_name[source_array[1]]
+                    _fill_scalar(slot,
+                                 _extent_of_shape(name,
+                                                  tuple(created.shape)))  # ty: ignore[unresolved-attribute]
                 else:
-                    array_value: object = values[source_array]
+                    array_value: object = values[source_array[1]]
                     _fill_scalar(slot, _extent_of(name, array_value))
             for slot_position, (_name, _slot, _source) in enumerate(binding.scalar_order):
                 kernel_params.append(cast(binding.pointers[slot_position], c_void_p))
             array_base: int = len(binding.scalar_order)
             for slot_position, (name, buffer) in enumerate(binding.array_order):
+                created_name: Optional[str] = node.arg_created.get(name)
+                if created_name is not None:
+                    # A body creation: its buffer is the executor's own, no
+                    # upload and no read-back -- the caller never sees it.
+                    kernel_params.append(
+                        cast(binding.pointers[array_base + slot_position],
+                             c_void_p))
+                    continue
                 graph_index: int = node.arg_params[name]
                 value: object = values[graph_index]
                 if graph_index not in uploaded:

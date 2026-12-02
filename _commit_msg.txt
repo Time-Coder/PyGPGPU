@@ -1,0 +1,31 @@
+Let a graph body create its own intermediates: `tmp = np.zeros(4, ...)`
+
+A literal-shaped array creation is now a plan fact, frozen the way the
+work-size bracket is: the shape must be build-time ints (or arithmetic
+over them) and the dtype one of the closed numpy spellings. The executor
+allocates ONE graph-lifetime buffer per creation -- the same owner the
+graph's array parameters get, no upload and no read-back, because the
+caller never sees it -- and the oracle creates a fresh numpy array per
+call, so the two paths answer the same numbers without sharing storage. A
+node argument may name a creation (`arg_created`, keyed by kernel
+parameter to the creation's NAME, disjoint from `arg_params`), and the
+audit treats it exactly like a parameter's array: every node that writes
+it must reach every other node that touches it, under its own name.
+
+Three facts the probing forced. The shape extents a node's translator
+derives (`_tmp_shape0`) read the plan's frozen shape, never the per-call
+values: `_extent_source` answers `('created', name)` for a creation's
+array and the scalar fill branches on the kind. `_fits_layout` counts a
+creation-fed parameter as array-carrying, or the warm-up's cache entry
+never matches the node. And a kernel parameter the call omits with NO
+default is refused at build -- the old walk left it to the warm-up, whose
+`Parameter.empty` placeholder crashed as `'_empty' has no attribute
+'shape'`, a build-time mistake reported as a device error.
+
+The refusals spell the boundary: a creation cannot shadow a graph
+parameter or a token, cannot be created twice, cannot carry a runtime
+shape term or a computed dtype, and cannot travel through a `return`. The
+creation walk lives in `graph/creation.py` (CreationRecorder), the tests
+in `test_graph_creation.py`, and the method-graph tests moved to
+`test_graph_methods.py` to hold the line budget. The whole suite runs
+green on cuda, hip and opencl.

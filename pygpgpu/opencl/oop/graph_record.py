@@ -24,8 +24,8 @@ from typing import Dict, List, Optional, Tuple
 
 from ...graph.plan import GraphPlan
 from ...graph.bindings import (_array_extents_from_values,
-                               _extent_of, _extent_source, _fill_scalar,
-                               _fits_layout, _scalar_slot,
+                               _extent_of, _extent_of_shape, _extent_source,
+                               _fill_scalar, _fits_layout, _scalar_slot,
                                graph_index_of)
 from ..driver import CL
 from ..driver.cltypes import cl_kernel, cl_mem, cl_int
@@ -172,8 +172,24 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
     array_extents: Dict[int, Tuple[int, object]] = \
         _array_extents_from_values(plan, param_names, first_values)
     array_buffers: Dict[int, GraphBuffer] = {}
+    created_buffers: Dict[str, GraphBuffer] = {}
+    created_by_name: Dict[str, object] = {created.name: created
+                                          for created in plan.created}
 
-    def array_buffer(graph_index: int) -> GraphBuffer:
+    def array_buffer(graph_index: int, created_name: Optional[str]) -> GraphBuffer:
+        """The buffer one node argument reads: a parameter's, or a creation's.
+
+        A graph parameter's buffer is keyed by its parameter index; a body
+        creation's by its plan name, sized by the plan's frozen shape. The
+        two never collide -- a creation name that shadowed a parameter was
+        refused at build.
+        """
+        if created_name is not None:
+            if created_name not in created_buffers:
+                created: object = created_by_name[created_name]
+                created_buffers[created_name] = GraphBuffer(
+                    context, created.nbytes)  # ty: ignore[unresolved-attribute]
+            return created_buffers[created_name]
         if graph_index not in array_buffers:
             nbytes, _dtype = array_extents[graph_index]
             array_buffers[graph_index] = GraphBuffer(context, nbytes)
@@ -198,7 +214,8 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
         for index, node in enumerate(plan.nodes):
             binding: _NodeBinding = _NodeBinding()
             handle: cl_kernel = _fresh_kernel(node.device_kernel)
-            _bind_node(node, binding, handle, array_buffer, first_values)
+            _bind_node(node, binding, handle, array_buffer, first_values,
+                       created_by_name)
             parent_syncs: List[int] = [sync_points[parent]
                                        for parent in sorted(node.parents)]
             wait_array = (cl_sync_point_khr * len(parent_syncs))(*parent_syncs) \
@@ -265,7 +282,8 @@ def _fresh_kernel(device_kernel: object) -> cl_kernel:
 
 
 def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
-               array_buffer, first_values: Tuple[object, ...]) -> None:
+               array_buffer, first_values: Tuple[object, ...],
+               created_by_name: Dict[str, object]) -> None:
     """Bind every node argument onto the handle the record names.
 
     Arrays go through the graph's own `cl_mem` handles; scalars through
@@ -281,13 +299,20 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
     for name, arg_info in device_kernel.args.items():
         index: int = names.index(name)
         if arg_info.is_ptr:
-            graph_index: int = graph_index_of(node, name)
-            buffer: GraphBuffer = array_buffer(graph_index)
+            created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
+            if created_name is not None:
+                # A body creation: the recording names the executor's own
+                # buffer, sized by the plan's frozen shape (the same
+                # graph-lifetime owner the parameters' buffers are).
+                buffer: GraphBuffer = array_buffer(-1, created_name)
+            else:
+                graph_index: int = graph_index_of(node, name)
+                buffer: GraphBuffer = array_buffer(graph_index, None)
             binding.array_order.append((name, buffer))
             mem_id: cl_mem = cl_mem(buffer.buffer.id.value)
             CL.clSetKernelArg(handle, index, sizeof(cl_mem), pointer(mem_id))
         else:
-            source_array: Optional[int] = _extent_source(node, name)
+            source_array: "Optional[object]" = _extent_source(node, name)
             slot: object = _scalar_slot(arg_info.base_type_str)
             if name in node.arg_consts:
                 # A build-time scalar the call site passed directly
@@ -295,6 +320,14 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 # frozen with the recording -- exactly what this backend's
                 # frozen-argument executor bakes for every scalar.
                 _fill_scalar(slot, node.arg_consts[name])
+            elif source_array is not None and isinstance(source_array, tuple) \
+                    and source_array[0] == "created":
+                # A shape/stride extent of a BODY CREATION: the plan's own
+                # frozen shape (the buffer is the recording's, so its shape
+                # is a fact of the plan, not of the call).
+                created: object = created_by_name[source_array[1]]
+                _fill_scalar(slot,
+                             _extent_of_shape(name, tuple(created.shape)))  # ty: ignore[unresolved-attribute]
             elif source_array is None:
                 # A body scalar: the graph parameter the call passed it as.
                 _fill_scalar(slot, first_values[node.arg_params[name]])
@@ -302,7 +335,7 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 # A shape/stride extent: derived from its source array's
                 # first-call shape (the plain launch path bakes the same
                 # derivation).
-                array_value: object = first_values[source_array]
+                array_value: object = first_values[source_array[1]]
                 _fill_scalar(slot, _extent_of(name, array_value))
             binding.scalar_order.append((name, slot, source_array))
             CL.clSetKernelArg(handle, index, sizeof(type(slot)), pointer(slot))

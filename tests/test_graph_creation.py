@@ -1,0 +1,121 @@
+"""A @graph body's own array creations: `tmp = np.zeros(4, dtype=np.float32)`.
+
+A creation is a plan fact, frozen the way a work-size bracket is: the shape
+is a build-time literal (or arithmetic over them) and the dtype a numpy
+spelling. The executor allocates ONE graph-lifetime buffer for it; the
+oracle a fresh numpy array per call. The nodes read and write it like an
+array argument, the audit treats it exactly like a graph parameter's data
+flow, and the caller never sees it.
+"""
+import numpy as np
+import pytest
+
+from pygpgpu import graph, kernel
+
+
+def _plan_of(graph_obj, values) -> object:
+    """The plan one call's values build (the same helper `_plan` spells)."""
+    return graph_obj._plan_for(values)
+
+
+def test_a_body_creation_flows_between_nodes(gpu_backend):
+    """The creation is the plan's own buffer; device and oracle agree."""
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def scale_local(a, out):
+        for i in range(out.shape[0]):
+            out[i] = a[i] * 2.0
+
+    @kernel
+    def fill_local(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    @graph
+    def pipeline(x, out):
+        tmp = np.zeros(4, dtype=np.float32)
+        fill_local[(4,)](tmp, 1.0)
+        scale_local[(4,)](tmp, out)
+
+    x = np.arange(4, dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    pipeline[gpu_backend](x, out)
+    np.testing.assert_array_equal(out, np.full(4, 2.0, dtype=np.float32))
+
+    # The oracle answers the same numbers.
+    oracle = np.zeros(4, dtype=np.float32)
+    pipeline["python"](x, oracle)
+    np.testing.assert_array_equal(oracle, out)
+
+
+def test_a_created_buffer_between_free_limbs_is_audited(gpu_backend):
+    """A creation is a data flow: two limbs writing it with no order are refused.
+
+    The audit treats a body creation exactly like a graph parameter's array
+    -- every node that WRITES it must reach every other node that touches
+    it -- because it IS a flow between nodes, only one the caller never
+    sees.
+    """
+    @kernel
+    def scale_local(a, out):
+        for i in range(out.shape[0]):
+            out[i] = a[i] * 2.0
+
+    @kernel
+    def fill_local(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    @graph
+    def unordered(out):
+        tmp = np.zeros(4, dtype=np.float32)
+        fa = fill_local[(4,)].launch(tmp, 1.0)
+        fb = fill_local[(4,)].launch(tmp, 2.0)
+        with fa, fb:
+            scale_local[(4,)](tmp, out)
+
+    with pytest.raises(SyntaxError, match="declares no dependence"):
+        unordered["python"](np.zeros(4, dtype=np.float32))
+
+
+def test_a_creation_refusals():
+    """The boundary: dupes, runtime shapes, computed dtypes, shadows."""
+    @kernel
+    def fill_v(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    @graph
+    def twice(out):
+        tmp = np.zeros(4, dtype=np.float32)
+        tmp = np.zeros(8, dtype=np.float32)
+        fill_v[(4,)](tmp, 1.0)
+
+    with pytest.raises(SyntaxError, match="created twice"):
+        _plan_of(twice, (np.zeros(4, np.float32),))
+
+    @graph
+    def runtime_shape(out, n):
+        tmp = np.zeros(n, dtype=np.float32)
+        fill_v[(4,)](tmp, 1.0)
+
+    with pytest.raises(SyntaxError, match="build-time ints"):
+        _plan_of(runtime_shape, (np.zeros(4, np.float32), np.float32(4)))
+
+    @graph
+    def runtime_dtype(out):
+        tmp = np.zeros(4, dtype=out.dtype)
+        fill_v[(4,)](tmp, 1.0)
+
+    with pytest.raises(SyntaxError, match="numpy spelling"):
+        _plan_of(runtime_dtype, (np.zeros(4, np.float32),))
+
+    @graph
+    def shadow_param(tmp):
+        tmp = np.zeros(4, dtype=np.float32)
+        fill_v[(4,)](tmp, 1.0)
+
+    with pytest.raises(SyntaxError, match="must not shadow the graph parameter"):
+        _plan_of(shadow_param, (np.zeros(4, np.float32),))

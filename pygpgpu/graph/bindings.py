@@ -22,33 +22,61 @@ from .. import numpy as gnp
 from .plan import GraphPlan
 
 
-def _extent_source(node: object, name: str) -> Optional[int]:
-    """The graph parameter an extent scalar derives from, or None for a body scalar.
+def _extent_source(node: object, name: str) -> "Optional[object]":
+    """The array an extent scalar derives from, or None for a body scalar.
 
     The translator names the extents it derives after the array they bound:
     `_out_shape0` is `out.shape[0]`, `_out_tail1` is the sub-array extent
     after a partial index, `_out_stride2` a flattening stride. The prefix is
     the mangled array name (`naming.device_name`), which for the plain
-    identifiers a graph body names is the name itself. Anything that does not
-    parse as an extent of a mapped parameter is a body scalar the caller
-    passed.
+    identifiers a graph body names is the name itself. A mapped graph
+    parameter answers `('param', index)`; a BODY CREATION answers
+    `('created', name)` -- the launch reads the shape from the plan's
+    CreatedBuffer (its frozen extents), never from the per-call values.
+    Anything that does not parse as an extent of a mapped parameter is a
+    body scalar the caller passed.
     """
     for kernel_param, graph_index in node.arg_params.items():  # ty: ignore[unresolved-attribute]
         prefix: str = f"_{kernel_param}_shape"
         if name.startswith(prefix):
             suffix: str = name[len(prefix):]
             if suffix.isdigit() and _is_reshapeable(node, kernel_param):
-                return graph_index
+                return ("param", graph_index)
         tail_prefix: str = f"_{kernel_param}_tail"
         if name.startswith(tail_prefix) or name.startswith(f"_{kernel_param}_stride"):
             if _is_reshapeable(node, kernel_param):
-                return graph_index
+                return ("param", graph_index)
+    for kernel_param, created_name in node.arg_created.items():  # ty: ignore[unresolved-attribute]
+        prefix: str = f"_{kernel_param}_shape"
+        if name.startswith(prefix) and name[len(prefix):].isdigit():
+            return ("created", created_name)
+        tail_prefix: str = f"_{kernel_param}_tail"
+        if name.startswith(tail_prefix) or name.startswith(f"_{kernel_param}_stride"):
+            return ("created", created_name)
     return None
 
 
 def _is_reshapeable(node: object, kernel_param: str) -> bool:
     """Whether the extent's array is itself a graph parameter the values carry."""
     return kernel_param in node.arg_params  # ty: ignore[unresolved-attribute]
+
+
+def _extent_of_shape(name: str, shape: Tuple[int, ...]) -> object:
+    """`_extent_of` over an already-frozen shape (a plan creation's)."""
+    if "_shape" in name:
+        dim: int = int(name.rsplit("_shape", 1)[1])
+        return int(shape[dim])
+    if "_tail" in name:
+        count: int = int(name.rsplit("_tail", 1)[1])
+        return int(np.prod(shape[count:], dtype=np.int64)) if count < len(shape) else 1
+    if "_stride" in name:
+        stride_marker: str = name.rsplit("_stride", 1)[1]
+        if stride_marker.isdigit():
+            axis: int = int(stride_marker)
+            strides: Tuple[int, ...] = _contiguous_strides(shape)
+            return int(strides[axis]) if axis < len(strides) else 1
+        return 1
+    raise NotImplementedError(f"the extent '{name}' has no derivation")
 
 
 def _extent_of(name: str, array_value: object) -> object:
@@ -129,13 +157,16 @@ def _fits_layout(device_kernel: object, node: object, array_params: set) -> bool
     per call. Array-ness is the decorator's first-call fact (a graph
     parameter can be a scalar one node passes as a value); the kernel's own
     parameter order comes from its raw function, because the PyKernel
-    carries no parsed layout.
+    carries no parsed layout. A BODY CREATION is always an array (the plan's
+    own buffer, sized by the frozen shape), so a parameter fed by one counts
+    the same way a mapped array parameter does.
     """
     from .vet import _positional_params
     raw_order: List[str] = _positional_params(node.kernel.raw_func)  # ty: ignore[unresolved-attribute]
     expected: List[str] = [name for name in raw_order
-                           if name in node.arg_params  # ty: ignore[unresolved-attribute]
-                           and node.arg_params[name] in array_params]  # ty: ignore[unresolved-attribute]
+                           if (name in node.arg_params  # ty: ignore[unresolved-attribute]
+                               and node.arg_params[name] in array_params)  # ty: ignore[unresolved-attribute]
+                           or name in node.arg_created]  # ty: ignore[unresolved-attribute]
     entry_pointers: List[str] = [name for name, arg in device_kernel.args.items()  # ty: ignore[unresolved-attribute]
                                  if arg.is_ptr]
     return entry_pointers == expected

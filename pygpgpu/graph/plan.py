@@ -7,7 +7,9 @@
 # cache the driver binding builds, not to the body's structure.
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
+
+import numpy as np
 
 from ..kernel import PyKernel
 
@@ -43,10 +45,40 @@ class GraphNode:
         # refused at build (its ordering cannot be declared; it is a hidden
         # data flow).
         self.arg_consts: Dict[str, object] = {}
+        # A kernel parameter whose call-site argument is a BODY CREATION
+        # (`tmp = np.zeros(4, ...)`, by name): the executor binds its own
+        # graph-lifetime buffer, the oracle a fresh numpy array per call.
+        # The audit treats these exactly like `arg_params`' flows.
+        self.arg_created: Dict[str, str] = {}
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "
-                f"args={self.arg_params}, consts={self.arg_consts})")
+                f"args={self.arg_params}, consts={self.arg_consts}, "
+                f"created={self.arg_created})")
+
+
+class CreatedBuffer:
+    """A body-created intermediate: `tmp = np.zeros(4, dtype=np.float32)`.
+
+    The shape is a build-time literal (or arithmetic over them) and the
+    dtype a numpy spelling -- the SIZE is a fact of the plan, frozen the way
+    a work-size bracket is. On the device the executor allocates ONE
+    graph-lifetime buffer for it (`GraphBuffer`, the same owner the graph's
+    array parameters get); on the python path the oracle creates a fresh
+    numpy array per call. The nodes read and write it as an ordinary array
+    argument -- the audit treats it exactly like a graph parameter, because
+    it IS a data flow between nodes, only one the caller never sees.
+    """
+
+    def __init__(self, name: str, shape: Tuple[int, ...], dtype: np.dtype) -> None:
+        self.name: str = name
+        self.shape: Tuple[int, ...] = shape
+        self.dtype: np.dtype = dtype
+        self.nbytes: int = int(np.prod(shape, dtype=np.int64) or 1) * dtype.itemsize
+
+    def __repr__(self) -> str:
+        return (f"CreatedBuffer({self.name!r}, shape={self.shape}, "
+                f"dtype={self.dtype})")
 
 
 class GraphPlan:
@@ -72,6 +104,18 @@ class GraphPlan:
         # decides the shape of the call's answer exactly as it decides a
         # python function's.
         self.return_is_tuple: bool = False
+        # The buffers the body creates (`tmp = np.zeros(4, ...)`), in
+        # creation order. A node argument may name one instead of a graph
+        # parameter: the executor binds its own graph-lifetime buffer, the
+        # oracle a fresh numpy array per call.
+        self.created: List[CreatedBuffer] = []
+        # `np.full`'s fill value per creation name (0 for the other
+        # spellings, whose constructors' own initial value is zero -- the
+        # oracle's `np.zeros` answer must not depend on it, the device's
+        # buffer is zero-initialised by the driver, and a `full` buffer's
+        # device contents are the FIRST writer's business: no node may
+        # assume the fill is there).
+        self.creation_fill: Dict[str, object] = {}
 
     def children(self) -> List[Set[int]]:
         """The edge set inverted: the direct descendants of each node."""
