@@ -52,14 +52,43 @@ class GraphKernel:
     def __init__(self, func: FunctionType) -> None:
         import inspect
 
-        for parameter in inspect.signature(func).parameters.values():
-            if parameter.kind is inspect.Parameter.KEYWORD_ONLY:
+        # The receiver spellings a method graph may carry: the decorator
+        # unwraps `@classmethod`/`@staticmethod` in either order (the
+        # classmethod's wrapper proves the receiver is the class, a plain
+        # `def f(self, ...)` body spells it), and marks the method so the
+        # descriptor protocol below knows to bind. A method GRAPH is binding
+        # syntax only: the receiver never enters the plan (its body calls
+        # module-level kernels with graph parameters, which is what a graph
+        # node is), so binding is what `__get__` answers.
+        self._is_classmethod: bool = False
+        self._is_method: bool = False
+        if isinstance(func, classmethod):
+            func = func.__func__  # ty: ignore[unresolved-attribute]
+            self._is_classmethod = True
+            self._is_method = True
+        elif isinstance(func, staticmethod):
+            func = func.__func__  # ty: ignore[unresolved-attribute]
+        else:
+            arg_names: List[str] = list(
+                func.__code__.co_varnames[:func.__code__.co_argcount])
+            self._is_method = bool(arg_names and arg_names[0] in ("self", "cls"))
+
+        parameters: object = inspect.signature(func).parameters
+        positional: List[str] = [name for name, parameter in parameters.items()
+                                 if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                                       inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        if self._is_method:
+            # The receiver never enters the plan: strip it from the graph's
+            # own parameter list, the same strip a bound kernel method does.
+            positional = positional[1:]
+        for name in positional:
+            if parameters[name].kind is inspect.Parameter.KEYWORD_ONLY:
                 raise ValueError(
                     f"@graph '{func.__name__}' takes positional parameters only: "
                     f"the plan maps the body's arguments onto them by position")
         self.raw_func: FunctionType = func
         self._name: str = func.__name__
-        self._params: List[str] = _positional_params(func)
+        self._params: List[str] = positional
         self._plan: Optional[GraphPlan] = None
         self._array_flags: Optional[List[bool]] = None
         self._kernel_map: Dict[str, PyKernel] = {}
@@ -69,29 +98,73 @@ class GraphKernel:
     def __repr__(self) -> str:
         return f"GraphKernel({self._name})"
 
+    def __get__(self, obj: object, objtype: Optional[type] = None) -> object:
+        """Descriptor protocol: an instance access binds, a class access answers self.
+
+        A classmethod graph binds the CLASS (through the `@classmethod`
+        wrapper's `__get__(None, Kls)` when that spelling is outermost, or
+        directly here when the graph is the outermost decorator); an instance
+        method graph binds the instance; everything else answers self, so
+        class access and re-access on an already-bound form keep working.
+        """
+        if self._is_classmethod:
+            receiver: object = (objtype if objtype is not None
+                                else (obj if isinstance(obj, type)
+                                      else type(obj)))
+            return _BoundGraphMethod(self, receiver)
+        if obj is None or not self._is_method:
+            return self
+        return _BoundGraphMethod(self, obj)
+
     def __getitem__(self, item: object) -> "_GraphCall":
         return _GraphCall(self, item)
 
     def __call__(self, *args: object, **kwargs: object) -> object:
         backend, device = self._probe()
+        args, kwargs = self._strip_receiver(args, kwargs)
         return self._invoke(args, kwargs, nonblocking=False,
                             backend=backend, device=device)
 
     def launch(self, *args: object, **kwargs: object) -> Future:
         """Launch without blocking, answering the plan's one future."""
         backend, device = self._probe()
+        args, kwargs = self._strip_receiver(args, kwargs)
         result: object = self._invoke(args, kwargs, nonblocking=True,
                                       backend=backend, device=device)
         if not isinstance(result, Future):
             raise RuntimeError("the graph's non-blocking launch answered no future")
         return result
 
+    def _strip_receiver(self, args: Tuple[object, ...],
+                        kwargs: Dict[str, object]
+                        ) -> "Tuple[Tuple[object, ...], Dict[str, object]]":
+        """Drop the receiver an unbound method call carries in ``args[0]``.
+
+        The class form (`Klass.method(obj, x)` / the `@classmethod` wrapper's
+        direct call `K.g(obj, out)`) reaches `__call__` with the receiver
+        prepended; the bound form has already had it dropped by `__get__`. A
+        classmethod graph whose first argument is the CLASS it was called on
+        is the wrapper's own prepend -- an instance is never a class, so the
+        two shapes cannot be confused.
+        """
+        if not self._is_method or not args:
+            return args, kwargs
+        if self._is_classmethod and not isinstance(args[0], type):
+            return args, kwargs
+        return args[1:], kwargs
+
     # ---------- invocation ----------
 
     def _invoke(self, args: Tuple[object, ...], kwargs: Dict[str, object],
                 nonblocking: bool, backend: str,
                 device: Optional[int]) -> object:
-        bound: Tuple[object, ...] = _bind_arguments(self.raw_func, args, kwargs)
+        # A method graph's `raw_func` still spells the receiver as its first
+        # parameter (the body's own text); the caller never passes it (the
+        # bound form dropped it in `__get__`, the class form in
+        # `_strip_receiver`), so the binding skips it -- the same
+        # `skip_first` a bound kernel method's binding takes.
+        bound: Tuple[object, ...] = _bind_arguments(self.raw_func, args, kwargs,
+                                                    skip_first=self._is_method)
         # The plan and the audit run on EVERY backend: a shape the device would
         # refuse is refused here too, before the body executes anything.
         self._plan_for(bound)
@@ -377,6 +450,40 @@ class _GraphCall:
         if not isinstance(result, Future):
             raise RuntimeError("the graph's non-blocking launch answered no future")
         return result
+
+
+class _BoundGraphMethod:
+    """A method graph bound to its receiver: `obj.pipeline(...)`.
+
+    Reached through `GraphKernel.__get__`. The receiver is BINDING SYNTAX
+    only -- a graph node is a module-level kernel launched with graph
+    parameters, so the receiver never enters the plan and the bound form's
+    parameters are the graph's own. It carries `__self__` the way a python
+    `MethodType` does, so tests and callers can read what it bound.
+    """
+
+    def __init__(self, graph: GraphKernel, receiver: object) -> None:
+        self._graph: GraphKernel = graph
+        self.__self__: object = receiver
+
+    def __repr__(self) -> str:
+        return f"<bound graph {self._graph._name} of {self.__self__!r}>"
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        backend, device = self._graph._probe()
+        return self._graph._invoke(args, kwargs, nonblocking=False,
+                                   backend=backend, device=device)
+
+    def launch(self, *args: object, **kwargs: object) -> Future:
+        backend, device = self._graph._probe()
+        result: object = self._graph._invoke(args, kwargs, nonblocking=True,
+                                             backend=backend, device=device)
+        if not isinstance(result, Future):
+            raise RuntimeError("the graph's non-blocking launch answered no future")
+        return result
+
+    def __getitem__(self, item: object) -> "_GraphCall":
+        return _GraphCall(self._graph, item)
 
 
 def graph(func: FunctionType) -> GraphKernel:
