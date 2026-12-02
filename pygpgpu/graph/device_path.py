@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import inspect
 from types import FunctionType
-from typing import Dict, List, Optional, Tuple, cast
+from typing import Dict, List, Optional, Set, Tuple, cast
 
 import numpy as np
 
 from ..image import Image
 from ..kernel import PyKernel
 from .audit import written_params_of
-from .plan import GraphConditional, GraphPlan
+from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
                         _signature_of_frozen, _signature_of_instance)
@@ -55,14 +55,21 @@ class _DevicePathMixin:
         differently-sized member is a different instantiation the same way a
         differently-sized parameter is.
         """
+        # The plan is a fact of the graph (built once, cached): the key and
+        # the executor construction both read it, and `_invoke` has usually
+        # built it already.
+        plan: GraphPlan = self._plan_for(bound, instance)
         receiver_signature: str = ""
         if instance is not None:
             receiver_signature = _signature_of_instance(instance)
         if backend == "opencl":
             # A frozen-arguments executor: without mutable dispatch the scalar
             # VALUES are baked into the recording, so the cache key carries
-            # them (see _signature_of_frozen).
-            key: str = f"{backend}|{device}|{_signature_of_frozen(bound)}{receiver_signature}"
+            # them (see _signature_of_frozen) -- and the receiver members a
+            # call site passed, whose values bake the same way.
+            key: str = (f"{backend}|{device}|{_signature_of_frozen(bound)}"
+                        f"{receiver_signature}"
+                        f"{self._frozen_member_signature(plan, instance)}")
         else:
             key: str = f"{backend}|{device}|{_signature_of(bound)}{receiver_signature}"
         executor: object = self._executors.get(key)
@@ -70,7 +77,6 @@ class _DevicePathMixin:
             if backend not in ("cuda", "hip", "opencl"):
                 raise NotImplementedError(
                     f"the graph driver binding for '{backend}' is not wired yet")
-            plan: GraphPlan = self._plan_for(bound, instance)
             self._warm_kernels(plan, bound, backend, device, instance)
             context: object = self._context_of(backend, device)
             # One import and one construction per branch: the executor and its
@@ -128,7 +134,7 @@ class _DevicePathMixin:
             opencl_index = _opencl_graph_device_index(0 if device is None
                                                       else device)
         for node in self._all_kernel_nodes(plan):
-            kernel: PyKernel = node.kernel  # ty: ignore[unresolved-attribute]
+            kernel: PyKernel = node.kernel
             if _has_compiled_kernel(kernel, node, array_params, backend):
                 continue
             # The node's own positional arguments, in the kernel's declaration
@@ -143,20 +149,26 @@ class _DevicePathMixin:
             signature_parameters = inspect.signature(kernel.raw_func).parameters
             values: List[object] = []
             for name in _positional_params(kernel.raw_func):
-                if name == kernel._self_param:  # ty: ignore[unresolved-attribute]
+                if name == kernel._self_param:
                     continue
-                if name in node.arg_params:  # ty: ignore[unresolved-attribute]
-                    values.append(bound[node.arg_params[name]])  # ty: ignore[unresolved-attribute]
-                elif name in node.arg_created:  # ty: ignore[unresolved-attribute]
+                if name in node.arg_params:
+                    values.append(bound[node.arg_params[name]])
+                elif name in node.arg_members:
+                    # A receiver member (`self.factor`): the warm-up is a
+                    # real launch of the node, so it carries the same value
+                    # the per-call fill reads -- the instance's, at this
+                    # first call.
+                    values.append(getattr(instance, node.arg_members[name]))
+                elif name in node.arg_created:
                     # A body creation: a fresh numpy array of the plan's
                     # frozen shape, exactly what the node's real launch
                     # would carry (the device buffer the executor binds is
                     # the same size).
-                    created: object = self._created_by_name(plan, node.arg_created[name])  # ty: ignore[unresolved-attribute]
-                    values.append(np.zeros(created.shape,  # ty: ignore[unresolved-attribute]
-                                           dtype=created.dtype))  # ty: ignore[unresolved-attribute]
-                elif name in node.arg_consts:  # ty: ignore[unresolved-attribute]
-                    values.append(node.arg_consts[name])  # ty: ignore[unresolved-attribute]
+                    created: CreatedBuffer = self._created_by_name(
+                        plan, node.arg_created[name])
+                    values.append(np.zeros(created.shape, dtype=created.dtype))
+                elif name in node.arg_consts:
+                    values.append(node.arg_consts[name])
                 else:
                     values.append(signature_parameters[name].default)
             warm_instance: object = instance if getattr(kernel, "_is_method", False) \
@@ -181,13 +193,13 @@ class _DevicePathMixin:
         return set(index for index, flag in enumerate(flags) if flag)
 
     @staticmethod
-    def _all_kernel_nodes(plan: GraphPlan) -> "List[object]":
+    def _all_kernel_nodes(plan: GraphPlan) -> "List[GraphNode]":
         """Every kernel node the plan carries, outer and conditional bodies.
 
         A branch may run on any call, so its nodes warm, bind and read back
         exactly like the outer ones -- the executor walks the same lists.
         """
-        nodes: List[object] = []
+        nodes: List[GraphNode] = []
         for node in plan.nodes:
             if isinstance(node, GraphConditional):
                 for body in node.bodies:
@@ -197,12 +209,57 @@ class _DevicePathMixin:
         return nodes
 
     @staticmethod
-    def _created_by_name(plan: GraphPlan, name: str) -> object:
+    def _created_by_name(plan: GraphPlan, name: str) -> CreatedBuffer:
         """The plan's CreatedBuffer one body creation name answers."""
         for created in plan.created:
             if created.name == name:
                 return created
         raise KeyError(f"the plan carries no creation named '{name}'")
+
+    @staticmethod
+    def _vet_member_arguments(plan: GraphPlan, instance: object) -> None:
+        """Refuse an ndarray member feeding a kernel ARGUMENT.
+
+        A receiver-member argument is a scalar carrier: the executor fills a
+        fixed-width slot from the instance per call, and an array cannot
+        travel that way -- it is a data flow whose ordering the graph's
+        edges must declare, so the array member travels as a graph parameter
+        (the caller's own object, written in place). The member READS of a
+        method kernel's body (the struct and `_self_<attr>` parameters) are
+        the other route and stay supported. Runs at the plan's first build,
+        with the first call's instance -- on every backend, the oracle
+        included, or the oracle would run a spelling the device refuses.
+        """
+        if instance is None:
+            return
+        for node in _DevicePathMixin._all_kernel_nodes(plan):
+            for kernel_param, member in node.arg_members.items():
+                if isinstance(getattr(instance, member), np.ndarray):
+                    raise ValueError(
+                        f"'{node.name}' takes receiver member '{member}' as "
+                        f"'{kernel_param}', and it is an array: an array "
+                        f"argument is a data flow the graph's edges must "
+                        f"declare; pass the array as a graph parameter")
+
+    @staticmethod
+    def _frozen_member_signature(plan: GraphPlan, instance: object) -> str:
+        """The receiver-member VALUES a frozen-arguments executor bakes.
+
+        OpenCL without mutable dispatch bakes every scalar into the
+        recording, a receiver-member argument among them -- so a changed
+        member is a different instantiation, the same rule
+        `_signature_of_frozen` applies to a call-site scalar.
+        """
+        if instance is None:
+            return ""
+        names: Set[str] = set()
+        for node in _DevicePathMixin._all_kernel_nodes(plan):
+            names.update(node.arg_members.values())
+        if not names:
+            return ""
+        parts: List[str] = [f"{name}={getattr(instance, name)!r}"
+                            for name in sorted(names)]
+        return "|frozen-members:" + "|".join(parts)
 
     def _opencl_device_key(self, device: Optional[int]) -> str:
         """The device a graph's opencl selector resolved to (its cache-key name)."""
@@ -266,6 +323,13 @@ class _DevicePathMixin:
             from .audit import audit
             audit(plan, self._array_flags, self._params)
             plan.reduce()
+            # A receiver-member argument (`self.factor` feeding a scalar
+            # parameter) is a SCALAR fact: an ndarray member is a data flow
+            # no edge declares. The first call's instance is in hand here --
+            # the same first-call fact the owner class is -- and the refusal
+            # runs on EVERY backend, the oracle included (its body would
+            # otherwise run the spelling the device refuses).
+            self._vet_member_arguments(plan, instance)
             self._plan = plan
             self._kernel_map = dict(builder.kernels)
         return self._plan

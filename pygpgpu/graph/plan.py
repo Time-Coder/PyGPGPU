@@ -50,11 +50,18 @@ class GraphNode:
         # graph-lifetime buffer, the oracle a fresh numpy array per call.
         # The audit treats these exactly like `arg_params`' flows.
         self.arg_created: Dict[str, str] = {}
+        # A kernel parameter whose call-site argument is a RECEIVER MEMBER
+        # (a method graph's `self.<attr>`, by member name): the executor
+        # reads the value fresh from the call's instance per launch -- the
+        # NAME is the plan's frozen fact, the VALUE is per call. A scalar
+        # member only (an ndarray member refuses at executor build: an
+        # array argument is a data flow the graph's edges must declare).
+        self.arg_members: Dict[str, str] = {}
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "
                 f"args={self.arg_params}, consts={self.arg_consts}, "
-                f"created={self.arg_created})")
+                f"created={self.arg_created}, members={self.arg_members})")
 
 
 class CreatedBuffer:

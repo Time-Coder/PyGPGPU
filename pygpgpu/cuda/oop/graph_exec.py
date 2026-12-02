@@ -328,7 +328,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                                                 self._conditionals[
                                                     self._conditional_ordinal(
                                                         node, index)],
-                                                values, uploaded)
+                                                values, uploaded, instance)
                 continue
             binding: _NodeBinding = self._bindings[index]
             kernel_params: List[c_void_p] = []
@@ -341,6 +341,11 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 # when the array is a body creation).
                 if name in node.arg_consts:
                     _fill_scalar(slot, node.arg_consts[name])
+                elif name in node.arg_members:
+                    # A receiver member (`self.factor`): the call's own
+                    # instance, read fresh per launch -- the same value the
+                    # struct pack and the oracle read.
+                    _fill_scalar(slot, getattr(instance, node.arg_members[name]))
                 elif source_array is None:
                     _fill_scalar(slot, values[node.arg_params[name]])
                 elif isinstance(source_array, tuple) and source_array[0] == "created":

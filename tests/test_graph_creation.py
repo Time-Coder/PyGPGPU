@@ -205,22 +205,114 @@ def test_a_bare_method_kernel_name_still_refuses():
         pipeline._plan_for((np.zeros(4, np.float32),))
 
 
-def test_an_attribute_argument_refuses():
-    """`self.<member>` as a kernel ARGUMENT has no build-time fact yet."""
+def test_a_receiver_member_argument_flows(gpu_backend):
+    """`self.<member>` feeds a kernel argument, read per call.
+
+    A member argument is a scalar carrier: the NAME is a fact of the plan,
+    the VALUE is read fresh from the call's instance per launch -- the
+    oracle reads the same attribute, and a mutated member changes the next
+    call's answer on every backend. The kernel here is module-level (the
+    member argument needs no method kernel), and a method kernel node
+    composes both mechanisms: its struct pack AND a member argument.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
     @kernel
     def fill_v(out, v):
         for i in range(out.shape[0]):
             out[i] = v
 
     class Holder:
-        factor: float = 2.0
+        def __init__(self, factor: float, weight: float) -> None:
+            self.factor = factor
+            self.weight = weight
+
+        @kernel
+        def scale(self, x, out):
+            for i in range(out.shape[0]):
+                out[i] = self.factor * x[i] + self.weight
 
         @graph
-        def pipeline(self, out):
+        def run(self, out):
+            # A module-level kernel with a member argument, then a method
+            # kernel whose node carries the struct (`self.factor`,
+            # `self.weight` in its body) -- the two member mechanisms in
+            # one plan.
             fill_v[(4,)](out, self.factor)
+            self.scale[(4,)](out, out)
+
+    h: Holder = Holder(2.0, 10.0)
+    out = np.zeros(4, dtype=np.float32)
+    h.run[gpu_backend](out)
+    np.testing.assert_array_equal(out, np.full(4, 2.0 * 2.0 + 10.0, np.float32))
+
+    # The keyword spelling binds the same way.
+    h2: Holder = Holder(5.0, 100.0)
+    out2 = np.zeros(4, dtype=np.float32)
+    h2.run[gpu_backend](out2)
+    np.testing.assert_array_equal(out2, np.full(4, 5.0 * 5.0 + 100.0, np.float32))
+
+    # A mutated member changes the NEXT call's answer (the value is read
+    # per launch, never baked).
+    h.factor = 3.0
+    h.run[gpu_backend](out)
+    np.testing.assert_array_equal(out, np.full(4, 3.0 * 3.0 + 10.0, np.float32))
+
+    # The oracle agrees.
+    oracle = np.zeros(4, dtype=np.float32)
+    h.run["python"](oracle)
+    np.testing.assert_array_equal(oracle, np.full(4, 3.0 * 3.0 + 10.0, np.float32))
+
+
+def test_an_array_member_argument_refuses(gpu_backend):
+    """An ndarray member cannot feed a kernel argument: pass it as a parameter.
+
+    A member argument fills a fixed-width scalar slot per call; an array is
+    a data flow whose ordering the graph's edges must declare. The refusal
+    runs at the plan's first build -- the oracle included, or it would run
+    a spelling the device refuses.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def fill_v(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v[0]
+
+    class Holder:
+        def __init__(self) -> None:
+            self.table = np.ones(4, dtype=np.float32)
+
+        @graph
+        def run(self, out):
+            fill_v[(4,)](out, self.table)
+
+    with pytest.raises(ValueError, match="pass the array as a graph parameter"):
+        Holder.run._plan_for((np.zeros(4, np.float32),), Holder())
+
+
+def test_a_foreign_attribute_argument_refuses():
+    """An attribute that is not the receiver's is not a member fact.
+
+    The member spelling is the receiver PARAMETER's (`self.<attr>`); any
+    other object's attribute is an expression the build cannot evaluate --
+    the plan carries no per-call fact for it.
+    """
+    @kernel
+    def fill_v(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    other: object = object()
+
+    @graph
+    def pipeline(out):
+        fill_v[(4,)](out, other.factor)
 
     with pytest.raises(SyntaxError, match="cannot evaluate"):
-        Holder.pipeline._plan_for((np.zeros(4, np.float32),), Holder())
+        pipeline._plan_for((np.zeros(4, np.float32),))
 
 
 def test_a_runtime_branch_runs_the_taken_body_on_cuda(gpu_backend):

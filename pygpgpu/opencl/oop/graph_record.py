@@ -352,6 +352,14 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 # frozen with the recording -- exactly what this backend's
                 # frozen-argument executor bakes for every scalar.
                 _fill_scalar(slot, node.arg_consts[name])
+            elif name in node.arg_members:
+                # A receiver member (`self.factor`): this backend bakes the
+                # scalar VALUE into the recording, so the member's value at
+                # instantiation is what the command carries -- the
+                # decorator's cache key carries the member values (see
+                # `_frozen_member_signature`), and a changed member is a new
+                # recording, the same rule a call-site scalar takes.
+                _fill_scalar(slot, getattr(instance, node.arg_members[name]))
             elif source_array is not None and isinstance(source_array, tuple) \
                     and source_array[0] == "created":
                 # A shape/stride extent of a BODY CREATION: the plan's own

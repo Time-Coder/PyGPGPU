@@ -224,12 +224,15 @@ class _ConditionalGraphMixin:
 
     def _update_conditional_bodies(self, node: GraphConditional, bind: object,
                                    values: List[object],
-                                   uploaded: Dict[int, object]) -> None:
+                                   uploaded: Dict[int, object],
+                                   instance: object = None) -> None:
         """One conditional's bodies: fill slots, upload, SetParams on nested nodes.
 
         The nested node handles belong to the graph the exec was instantiated
         from, which is what makes `cuGraphExecKernelNodeSetParams_v2` accept
-        them -- the same per-call update the outer nodes take.
+        them -- the same per-call update the outer nodes take. A
+        receiver-member scalar (`self.factor`) fills from the call's
+        instance, exactly like an outer node's.
         """
         for body_index, body in enumerate(node.bodies):
             body_binding: _NodeBinding
@@ -239,6 +242,10 @@ class _ConditionalGraphMixin:
                 for name, slot, source_array in body_binding.scalar_order:
                     if name in body_node.arg_consts:
                         _fill_scalar(slot, body_node.arg_consts[name])
+                    elif name in body_node.arg_members:
+                        _fill_scalar(slot,
+                                     getattr(instance,
+                                             body_node.arg_members[name]))
                     elif source_array is None:
                         _fill_scalar(slot, values[body_node.arg_params[name]])
                     elif isinstance(source_array, tuple) and source_array[0] == "created":

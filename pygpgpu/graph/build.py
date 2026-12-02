@@ -140,7 +140,7 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
         self._created_index: Dict[str, object] = self._creations.created
         self._binder: ArgumentBinder = ArgumentBinder(
             self._literals, self._param_indexes, self._refuse,
-            self._created_index)
+            self._created_index, self._receiver_name)
 
     def build(self) -> GraphPlan:
         """The plan of the whole body: nodes in creation order, edges as declared."""
@@ -358,8 +358,8 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
         arg_created: Dict[str, str]
-        arg_params, arg_consts, arg_created = self._binder.bind_site(call, kernel,
-                                                                     func_name)
+        arg_params, arg_consts, arg_created, arg_members = \
+            self._binder.bind_site(call, kernel, func_name)
         parents: Set[int] = set(self._persistent)
         for scope in self._scopes:
             parents |= scope
@@ -369,6 +369,7 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
                                     token)
         node.arg_consts = arg_consts
         node.arg_created = arg_created
+        node.arg_members = arg_members
         self._nodes.append(node)
         if spine:
             self._persistent.add(index)

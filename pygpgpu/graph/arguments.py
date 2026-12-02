@@ -1,13 +1,17 @@
 # The kernel-call argument binding a @graph body's walk records.
 #
 # A call site names, for each of the kernel's parameters, WHERE the value
-# comes from -- a graph parameter (an index into the call's values) or a
+# comes from -- a graph parameter (an index into the call's values), a
 # build-time scalar (a literal or a module constant, snapshotted into the
-# plan). Both answers are facts of the plan, frozen at build; a parameter the
-# site omits travels with its own default, and an ARRAY in either position
-# the body does not own is refused: an array argument is a data flow whose
-# ordering the graph's edges must declare, so its identity belongs to the
-# caller (pass it as a graph parameter).
+# plan), a body creation (the plan's own buffer, by name), or a receiver
+# member of a method graph (`self.factor`, read fresh from the call's
+# instance per launch). All four answers are facts of the plan, frozen at
+# build -- the member's NAME is the frozen part, its VALUE is per call; a
+# parameter the site omits travels with its own default, and an ARRAY in
+# the parameter or constant position the body does not own is refused: an
+# array argument is a data flow whose ordering the graph's edges must
+# declare, so its identity belongs to the caller (pass it as a graph
+# parameter).
 from __future__ import annotations
 
 import ast
@@ -27,16 +31,22 @@ class ArgumentBinder:
     The class carries the walk's own scope facts through the folder (a name
     that is a graph parameter is the parameter, never an outer name) and the
     refusal positioner (every message lands on the call that caused it). A
-    node argument names one of three sources -- a graph parameter (an index
-    into the call's values), a build-time scalar (snapshotted into the plan)
-    or a body creation (the plan's own buffer, by name) -- and the three
+    node argument names one of four sources -- a graph parameter (an index
+    into the call's values), a build-time scalar (snapshotted into the
+    plan), a body creation (the plan's own buffer, by name) or a receiver
+    member (a method graph's `self.<attr>`, by member name) -- and the four
     answer tables are disjoint by construction.
     """
 
     def __init__(self, folder: LiteralFolder, param_indexes: Dict[str, int],
-                 refuse_at, created_index: Optional[Dict[str, object]] = None) -> None:
+                 refuse_at, created_index: Optional[Dict[str, object]] = None,
+                 receiver_name: Optional[str] = None) -> None:
         self._folder: LiteralFolder = folder
         self._param_indexes: Dict[str, int] = param_indexes
+        # The method graph's receiver parameter name (`self`/`cls`), or None
+        # for a plain graph: a `receiver_name.<attr>` argument names a
+        # member of the call's instance.
+        self._receiver_name: Optional[str] = receiver_name
         # The walk's LIVE creation table (the same dict object the builder
         # fills as it walks): a creation recorded before a call is visible to
         # that call's binding, python's own order. Never copied -- the
@@ -49,15 +59,18 @@ class ArgumentBinder:
         self._refuse = refuse_at
 
     def bind_site(self, call: ast.Call, kernel: PyKernel,
-                  func_name: str) -> "Tuple[Dict[str, int], Dict[str, object], Dict[str, str]]":
-        """Which graph parameter (or constant, or creation) feeds each kernel parameter.
+                  func_name: str
+                  ) -> "Tuple[Dict[str, int], Dict[str, object], Dict[str, str], Dict[str, str]]":
+        """Which source feeds each kernel parameter.
 
         The mapping answers by position for the parameters the call passes
         explicitly; a parameter the call omits travels with its default. The
         consts table carries the call's build-time scalars (a literal or a
         module constant the body names directly), the created table the
-        body's own buffers by NAME -- all three answers are facts of the
-        plan, frozen at build.
+        body's own buffers by NAME, and the members table the receiver
+        members (`self.<attr>`) by NAME -- all four answers are facts of the
+        plan, frozen at build; the member's VALUE is read from the call's
+        instance per launch.
         """
         kernel_params: List[str] = _positional_params(kernel.raw_func)
         if getattr(kernel, "_is_method", False):
@@ -70,6 +83,7 @@ class ArgumentBinder:
         mapping: Dict[str, int] = {}
         consts: Dict[str, object] = {}
         created: Dict[str, str] = {}
+        members: Dict[str, str] = {}
         position: int = 0
         for argument in call.args:
             if isinstance(argument, ast.Starred):
@@ -77,7 +91,8 @@ class ArgumentBinder:
                              "a graph body's kernel calls name their arguments "
                              "directly (no *args)")
             position = self._bind_one(argument, position, mapping, consts,
-                                      created, kernel_params, func_name, call)
+                                      created, members, kernel_params,
+                                      func_name, call)
         for keyword in call.keywords:
             keyword_name: Optional[str] = keyword.arg
             if keyword_name is None:
@@ -89,13 +104,17 @@ class ArgumentBinder:
                 self._refuse(call,
                              f"'{keyword_name}' is not a parameter of '{func_name}'")
             if keyword_name in mapping or keyword_name in consts \
-                    or keyword_name in created:
+                    or keyword_name in created or keyword_name in members:
                 self._refuse(call,
                              f"the call of '{func_name}' binds '{keyword_name}' twice")
             keyword_value: ast.expr = keyword.value
             if isinstance(keyword_value, ast.Name) \
                     and keyword_value.id in self._created_index:
                 created[keyword_name] = keyword_value.id
+                continue
+            keyword_member: Optional[str] = self._member_of(keyword_value)
+            if keyword_member is not None:
+                members[keyword_name] = keyword_member
                 continue
             keyword_const: object = self._folder.literal_object(keyword_value)
             if keyword_const is not _UNRESOLVED:
@@ -107,8 +126,9 @@ class ArgumentBinder:
                              f"the call of '{func_name}' passes '{keyword_name}' an "
                              f"expression the build cannot evaluate: a kernel call's "
                              f"arguments are the graph's own parameters, named "
-                             f"directly, or build-time scalars (literals and module "
-                             f"constants)")
+                             f"directly, build-time scalars (literals and module "
+                             f"constants), or a method graph's receiver members "
+                             f"(`self.<attr>`)")
                 continue
             keyword_source: str = keyword_value.id
             graph_index: Optional[int] = self._param_indexes.get(keyword_source)
@@ -128,7 +148,7 @@ class ArgumentBinder:
         signature_parameters = inspect.signature(kernel.raw_func).parameters
         for kernel_param in kernel_params:
             if kernel_param in mapping or kernel_param in consts \
-                    or kernel_param in created:
+                    or kernel_param in created or kernel_param in members:
                 continue
             parameter: object = signature_parameters[kernel_param]
             default: object = parameter.default
@@ -144,11 +164,26 @@ class ArgumentBinder:
                              f"'{kernel_param}': a graph body cannot declare the "
                              f"ordering of a default it does not pass; pass it "
                              f"explicitly")
-        return mapping, consts, created
+        return mapping, consts, created, members
+
+    def _member_of(self, argument: ast.expr) -> Optional[str]:
+        """The receiver member a `self.<attr>` argument names, or None.
+
+        The receiver must be spelled directly -- the bare parameter name the
+        graph's own first parameter spells. A deeper chain
+        (`self.inner.factor`) or a foreign object's attribute is not a
+        member fact the plan can carry.
+        """
+        if self._receiver_name is None or not isinstance(argument, ast.Attribute):
+            return None
+        if not isinstance(argument.value, ast.Name) \
+                or argument.value.id != self._receiver_name:
+            return None
+        return argument.attr
 
     def _bind_one(self, argument: ast.expr, position: int, mapping: Dict[str, int],
                   consts: Dict[str, object], created: Dict[str, str],
-                  kernel_params: List[str],
+                  members: Dict[str, str], kernel_params: List[str],
                   func_name: str, call: ast.Call) -> int:
         if position >= len(kernel_params):
             self._refuse(call,
@@ -161,6 +196,14 @@ class ArgumentBinder:
         # the caller never sees, which the audit treats like a parameter's.
         if isinstance(argument, ast.Name) and argument.id in self._created_index:
             created[kernel_param] = argument.id
+            return position + 1
+        # A method graph's receiver member (`self.factor`): the NAME is a
+        # fact of the plan, its VALUE is read from the call's instance per
+        # launch -- a scalar member only (an ndarray member refuses at
+        # executor build, where the instance is first in hand).
+        member: Optional[str] = self._member_of(argument)
+        if member is not None:
+            members[kernel_param] = member
             return position + 1
         # A BUILD-TIME scalar (a literal, a module constant, or arithmetic over
         # them) is snapshotted into the plan: the value is this call's fact,
@@ -175,8 +218,9 @@ class ArgumentBinder:
                          f"the call of '{func_name}' passes '{kernel_param}' an "
                          f"expression the build cannot evaluate: a kernel call's "
                          f"arguments are the graph's own parameters, named "
-                         f"directly, or build-time scalars (literals and module "
-                         f"constants)")
+                         f"directly, build-time scalars (literals and module "
+                         f"constants), or a method graph's receiver members "
+                         f"(`self.<attr>`)")
             return position + 1
         argument_name: str = argument.id
         graph_index: Optional[int] = self._param_indexes.get(argument_name)
