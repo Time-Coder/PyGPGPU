@@ -16,7 +16,8 @@ import numpy as np
 
 from ..image import Image
 from ..kernel import PyKernel
-from .audit import written_params_of
+from .audit import param_io, written_params_of
+from .bindings import _member_arrays_of
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
@@ -135,7 +136,9 @@ class _DevicePathMixin:
                                                       else device)
         for node in self._all_kernel_nodes(plan):
             kernel: PyKernel = node.kernel
-            if _has_compiled_kernel(kernel, node, array_params, backend):
+            member_arrays: set = _member_arrays_of(node, instance)
+            if _has_compiled_kernel(kernel, node, array_params, backend,
+                                    member_arrays):
                 continue
             # The node's own positional arguments, in the kernel's declaration
             # order: a mapped graph parameter takes the call's value, a
@@ -218,28 +221,35 @@ class _DevicePathMixin:
 
     @staticmethod
     def _vet_member_arguments(plan: GraphPlan, instance: object) -> None:
-        """Refuse an ndarray member feeding a kernel ARGUMENT.
+        """Refuse a kernel that WRITES through a receiver-member argument.
 
-        A receiver-member argument is a scalar carrier: the executor fills a
-        fixed-width slot from the instance per call, and an array cannot
-        travel that way -- it is a data flow whose ordering the graph's
-        edges must declare, so the array member travels as a graph parameter
-        (the caller's own object, written in place). The member READS of a
-        method kernel's body (the struct and `_self_<attr>` parameters) are
-        the other route and stay supported. Runs at the plan's first build,
-        with the first call's instance -- on every backend, the oracle
-        included, or the oracle would run a spelling the device refuses.
+        A member argument is read-only through a graph: the executor binds
+        the graph's OWN buffer (refreshed from the instance per launch), so
+        a write through it would be invisible to the caller's array and
+        overwritten by the next call's refresh -- the same silence the
+        method-kernel member-write refusal exists for. The routes that work
+        are the graph parameter (the caller's own object, written in place)
+        and a method kernel's `_self_<attr>` body reads. Runs at the plan's
+        first build, with the first call's instance -- on every backend, the
+        oracle included, so both agree on what the body means.
         """
         if instance is None:
             return
         for node in _DevicePathMixin._all_kernel_nodes(plan):
             for kernel_param, member in node.arg_members.items():
-                if isinstance(getattr(instance, member), np.ndarray):
+                if not isinstance(getattr(instance, member, None), np.ndarray):
+                    continue
+                _reads: Set[str]
+                writes: Set[str]
+                _reads, writes = param_io(node.kernel)
+                if kernel_param in writes:
                     raise ValueError(
-                        f"'{node.name}' takes receiver member '{member}' as "
-                        f"'{kernel_param}', and it is an array: an array "
-                        f"argument is a data flow the graph's edges must "
-                        f"declare; pass the array as a graph parameter")
+                        f"'{node.name}' writes through receiver member "
+                        f"'{member}' (as '{kernel_param}'): a member argument "
+                        f"is read-only through a graph -- the buffer is the "
+                        f"graph's own, and a write would never reach the "
+                        f"caller's array. Carry the product in a graph "
+                        f"parameter")
 
     @staticmethod
     def _frozen_member_signature(plan: GraphPlan, instance: object) -> str:
@@ -257,8 +267,17 @@ class _DevicePathMixin:
             names.update(node.arg_members.values())
         if not names:
             return ""
-        parts: List[str] = [f"{name}={getattr(instance, name)!r}"
-                            for name in sorted(names)]
+        parts: List[str] = []
+        for name in sorted(names):
+            value: object = getattr(instance, name)
+            if isinstance(value, np.ndarray):
+                # An array member's buffer CONTENTS refresh per call -- the
+                # dtype and shape are what the instantiation bakes (the
+                # buffer's size), exactly what `_signature_of_instance`
+                # records.
+                parts.append(f"{name}={value.dtype.str}{value.shape}")
+            else:
+                parts.append(f"{name}={value!r}")
         return "|frozen-members:" + "|".join(parts)
 
     def _opencl_device_key(self, device: Optional[int]) -> str:

@@ -39,6 +39,7 @@ from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _extent_of, _extent_of_shape,
                                _fill_scalar, _fits_layout, _host_pointer,
+                               _member_arrays_of,
                                graph_index_of)
 from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
                          _pad_struct)
@@ -99,6 +100,10 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         # one method kernel binds the same graph-owned struct and member
         # buffers, refreshed per call from the instance.
         self._receiver_states: Dict[int, ReceiverState] = {}
+        # A receiver-member ARGUMENT (`self.table` feeding a pointer
+        # parameter): one graph-lifetime buffer per member NAME, sized from
+        # the first call's array, refreshed per call by the receiver round.
+        self._member_arg_buffers: Dict[str, GraphBuffer] = {}
         self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
@@ -235,6 +240,23 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         self._receiver_states[id(kernel)] = state
         return state
 
+    def _member_arg_buffer(self, member: str) -> GraphBuffer:
+        """The graph-owned buffer one receiver-member ARRAY argument binds.
+
+        Keyed by member NAME: two nodes feeding the same member bind one
+        buffer (its bytes are the instance's, identical for both). Sized
+        from the first call's array -- a differently-shaped member is a
+        different instantiation the decorator's cache keys separately.
+        """
+        buffer: Optional[GraphBuffer] = self._member_arg_buffers.get(member)
+        if buffer is None:
+            array_value: object = getattr(self._instance, member)
+            nbytes: int = int(np.prod(array_value.shape, dtype=np.int64)) \
+                * array_value.dtype.itemsize
+            buffer = GraphBuffer(self.context, nbytes)
+            self._member_arg_buffers[member] = buffer
+        return buffer
+
     def _device_kernel(self, node: object) -> object:
         """The compiled oop Kernel one node launches, from PyKernel's cache.
 
@@ -248,9 +270,11 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         """
         kernel: object = node.kernel
         device_key: str = self.context.device.name
+        member_arrays: set = _member_arrays_of(node, self._instance)
         for cache_key, entry in kernel._cache.items():
             if cache_key.startswith(f"cuda|{device_key}|") \
-                    and _fits_layout(entry[0], node, self._array_params):
+                    and _fits_layout(entry[0], node, self._array_params,
+                                     member_arrays):
                 return entry[0]
         raise RuntimeError(
             f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
@@ -315,6 +339,12 @@ class GraphExecCUDA(_ConditionalGraphMixin):
             for arg_name, member in state.members():
                 member_array: object = getattr(instance, member)
                 state.member_buffer(arg_name).buffer.set_data(stream, member_array)
+        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
+        # parameter): their graph-owned buffers refresh from THIS call's
+        # instance too, before the launch, on the same stream -- every node
+        # that reads the member sees the fresh bytes.
+        for member, arg_buffer in self._member_arg_buffers.items():
+            arg_buffer.buffer.set_data(stream, getattr(instance, member))
         # The setter nodes first: the condition value the branch reads is
         # this call's, filled from the graph parameter and updated on the
         # setter node before the launch.
@@ -346,6 +376,13 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                     # instance, read fresh per launch -- the same value the
                     # struct pack and the oracle read.
                     _fill_scalar(slot, getattr(instance, node.arg_members[name]))
+                elif isinstance(source_array, tuple) and source_array[0] == "member":
+                    # A shape/stride extent of a receiver-member ARRAY: from
+                    # the call's instance, the same derivation the plain
+                    # path bakes from the caller's array.
+                    _fill_scalar(slot,
+                                 _extent_of(name,
+                                            getattr(instance, source_array[1])))
                 elif source_array is None:
                     _fill_scalar(slot, values[node.arg_params[name]])
                 elif isinstance(source_array, tuple) and source_array[0] == "created":
@@ -376,6 +413,15 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                     # receiver round above refreshed its contents from this
                     # call's instance -- no upload here, and the caller never
                     # sees the bytes (members are read-only through a graph).
+                    kernel_params.append(
+                        cast(binding.pointers[array_base + slot_position],
+                             c_void_p))
+                    continue
+                if name in node.arg_members:
+                    # A receiver-member ARRAY argument: its graph-owned
+                    # buffer is bound and refreshed by the receiver round
+                    # above -- no upload, no read-back (read-only through a
+                    # graph; a kernel writing through it refused at build).
                     kernel_params.append(
                         cast(binding.pointers[array_base + slot_position],
                              c_void_p))

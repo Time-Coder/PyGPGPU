@@ -79,7 +79,8 @@ class GraphExecOpenCL:
         self._written_by: set = written_params
         self._bindings: List[_NodeBinding] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
-        self._buffer, self._bindings, self._array_buffers, self._entry_points, receiver_states = \
+        self._buffer, self._bindings, self._array_buffers, self._entry_points, \
+            receiver_states, self._member_arg_buffers = \
             record_plan(plan, context, param_names, first_values, array_params,
                         instance)
         self._receiver_states: Dict[int, ReceiverState] = receiver_states
@@ -200,6 +201,15 @@ class GraphExecOpenCL:
                     queue, getattr(instance, member))
                 if member_event is not None:
                     upload_events.append(member_event)
+        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
+        # parameter): their graph-owned buffers refresh from THIS call's
+        # instance too -- the recording's `cl_mem` handle is the binding's,
+        # whose bytes change freely.
+        for member, arg_buffer in self._member_arg_buffers.items():
+            arg_event: object = arg_buffer.buffer.set_data(
+                queue, getattr(instance, member))
+            if arg_event is not None:
+                upload_events.append(arg_event)
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
             self_param: str = getattr(node.kernel, "_self_param", "") or ""
@@ -209,6 +219,10 @@ class GraphExecOpenCL:
                              or name.startswith(f"_{self_param}_")):
                     # A receiver pointer: refreshed by the receiver round
                     # above, from this call's instance.
+                    continue
+                if name in node.arg_members:
+                    # A receiver-member ARRAY argument: refreshed by the
+                    # receiver round above, read-only through the graph.
                     continue
                 created_name: Optional[str] = node.arg_created.get(name)
                 if created_name is not None:

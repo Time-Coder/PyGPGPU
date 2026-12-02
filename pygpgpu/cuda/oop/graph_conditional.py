@@ -202,6 +202,16 @@ class _ConditionalGraphMixin:
                 holder: object = pointer(c_void_p(member_buffer.buffer.id.value))
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
+            elif name in node.arg_members:
+                # A receiver-member ARRAY argument (`self.table`): the
+                # executor's own graph-lifetime buffer for the member,
+                # refreshed per call by the receiver round.
+                arg_buffer: GraphBuffer = self._member_arg_buffer(
+                    node.arg_members[name])
+                binding.array_order.append((name, arg_buffer))
+                holder = pointer(c_void_p(arg_buffer.buffer.id.value))
+                binding.pointers.append(holder)
+                kernel_params.append(cast(holder, c_void_p))
             else:
                 buffer2: GraphBuffer = self._node_buffer(node, name)
                 binding.array_order.append((name, buffer2))
@@ -246,6 +256,11 @@ class _ConditionalGraphMixin:
                         _fill_scalar(slot,
                                      getattr(instance,
                                              body_node.arg_members[name]))
+                    elif isinstance(source_array, tuple) and source_array[0] == "member":
+                        _fill_scalar(
+                            slot,
+                            _extent_of(name,
+                                       getattr(instance, source_array[1])))
                     elif source_array is None:
                         _fill_scalar(slot, values[body_node.arg_params[name]])
                     elif isinstance(source_array, tuple) and source_array[0] == "created":
@@ -265,6 +280,13 @@ class _ConditionalGraphMixin:
                         enumerate(body_binding.array_order):
                     created_name: Optional[str] = body_node.arg_created.get(name)
                     if created_name is not None:
+                        kernel_params.append(
+                            cast(body_binding.pointers[array_base + slot_position],
+                                 c_void_p))
+                        continue
+                    if name in body_node.arg_members:
+                        # A receiver-member ARRAY argument: refreshed by the
+                        # receiver round, read-only through the graph.
                         kernel_params.append(
                             cast(body_binding.pointers[array_base + slot_position],
                                  c_void_p))

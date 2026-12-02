@@ -11,7 +11,7 @@
 # beside the selection they serve.
 from __future__ import annotations
 
-from typing import List, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -156,11 +156,11 @@ def _opencl_device_index_for(suffix: str) -> int:
 
 
 def _has_compiled_kernel(kernel: PyKernel, node: object, array_params: set,
-                         backend: str) -> bool:
+                         backend: str, member_arrays: Optional[set] = None) -> bool:
     """Whether the kernel's cache already holds an entry that fits this node."""
     from .bindings import _fits_layout
     for cache_key, entry in kernel._cache.items():
         if cache_key.startswith(f"{backend}|") \
-                and _fits_layout(entry[0], node, array_params):
+                and _fits_layout(entry[0], node, array_params, member_arrays):
             return True
     return False

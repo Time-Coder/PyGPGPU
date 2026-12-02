@@ -53,6 +53,16 @@ def _extent_source(node: object, name: str) -> "Optional[object]":
         tail_prefix: str = f"_{kernel_param}_tail"
         if name.startswith(tail_prefix) or name.startswith(f"_{kernel_param}_stride"):
             return ("created", created_name)
+    for kernel_param, member_name in node.arg_members.items():  # ty: ignore[unresolved-attribute]
+        # A RECEIVER-MEMBER array (`self.table` feeding `v`): its extents
+        # derive from the call's instance per launch -- the same answer the
+        # plain path bakes from the caller's array.
+        prefix: str = f"_{kernel_param}_shape"
+        if name.startswith(prefix) and name[len(prefix):].isdigit():
+            return ("member", member_name)
+        tail_prefix: str = f"_{kernel_param}_tail"
+        if name.startswith(tail_prefix) or name.startswith(f"_{kernel_param}_stride"):
+            return ("member", member_name)
     return None
 
 
@@ -153,7 +163,23 @@ def _array_extents_from_values(plan: GraphPlan, param_names: List[str],
     return extents
 
 
-def _fits_layout(device_kernel: object, node: object, array_params: set) -> bool:
+def _member_arrays_of(node: object, instance: object) -> set:
+    """The kernel params fed by an NDARRAY receiver member (pointer carriers).
+
+    A member argument is a scalar fact until the instance's value says
+    otherwise: a scalar member fills a value slot, an ndarray member binds
+    the graph's own buffer and is a pointer carrier -- which is what the
+    layout match and the executor's buffer set both need. The first call's
+    instance is the fact, the same way a graph parameter's array-ness is.
+    """
+    if instance is None:
+        return set()
+    return {param for param, member in node.arg_members.items()  # ty: ignore[unresolved-attribute]
+            if isinstance(getattr(instance, member, None), np.ndarray)}
+
+
+def _fits_layout(device_kernel: object, node: object, array_params: set,
+                 member_arrays: Optional[set] = None) -> bool:
     """Whether a cache entry's parameter list fits the node's declared mapping.
 
     A magic-loop kernel's signature carries the shape extents of its arrays
@@ -166,18 +192,22 @@ def _fits_layout(device_kernel: object, node: object, array_params: set) -> bool
     parameter order comes from its raw function, because the PyKernel
     carries no parsed layout. A BODY CREATION is always an array (the plan's
     own buffer, sized by the frozen shape), so a parameter fed by one counts
-    the same way a mapped array parameter does. A METHOD-KERNEL node leads
-    its signature with the receiver struct pointer and trails the caller's
-    arrays with its `_self_<attr>` member arrays -- the executor binds both
-    from the per-call instance -- so they join the expected list in the
-    order the entry spells them.
+    the same way a mapped array parameter does -- and so does a parameter
+    fed by an NDARRAY receiver member (`member_arrays`, from the first
+    call's instance: the executor binds its own buffer for it). A
+    METHOD-KERNEL node leads its signature with the receiver struct pointer
+    and trails the caller's arrays with its `_self_<attr>` member arrays --
+    the executor binds both from the per-call instance -- so they join the
+    expected list in the order the entry spells them.
     """
     from .vet import _positional_params
+    member_arrays = member_arrays if member_arrays is not None else set()
     raw_order: List[str] = _positional_params(node.kernel.raw_func)  # ty: ignore[unresolved-attribute]
     mapped: List[str] = [name for name in raw_order
                          if (name in node.arg_params  # ty: ignore[unresolved-attribute]
                              and node.arg_params[name] in array_params)  # ty: ignore[unresolved-attribute]
-                         or name in node.arg_created]  # ty: ignore[unresolved-attribute]
+                         or name in node.arg_created  # ty: ignore[unresolved-attribute]
+                         or name in member_arrays]
     entry_pointers: List[str] = [name for name, arg in device_kernel.args.items()  # ty: ignore[unresolved-attribute]
                                  if arg.is_ptr]
     self_param: str = getattr(node.kernel, "_self_param", "") or ""  # ty: ignore[unresolved-attribute]

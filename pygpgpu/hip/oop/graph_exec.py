@@ -25,12 +25,15 @@ import numpy as np
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout, _host_pointer,
+                               _member_arrays_of,
                                _scalar_slot, graph_index_of)
-from ...cuda.oop.graph_base import ReceiverState, _pad_struct
+from ...cuda.oop.graph_base import ReceiverState
 from ..driver import HIP
 from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
 from .buffer import Buffer
 from .context import Context
+from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
+from .graph_receiver import _GraphReceiverMixin
 from .stream import Stream
 
 
@@ -103,7 +106,7 @@ class _NodeBinding:
         self.param_array: Optional[object] = None
 
 
-class GraphExecHIP:
+class GraphExecHIP(_GraphReceiverMixin):
     """One instantiated HIP graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -113,7 +116,10 @@ class GraphExecHIP:
     (the decorator's cache keys on the signature, so it builds a new executor
     instead of reaching this one). `array_params` is the set of graph
     parameter indexes that carry ARRAYS -- the fact that decides whether a
-    node argument is a pointer or a scalar carrier.
+    node argument is a pointer or a scalar carrier. The receiver-side state
+    (`_receiver_state_for` / `_member_arg_buffer`) comes from the composed
+    `_GraphReceiverMixin` (`graph_receiver.py`), whose shape the CUDA
+    executor spells inline.
     """
 
     def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
@@ -143,6 +149,10 @@ class GraphExecHIP:
         # fact): every node launching one method kernel binds the same
         # graph-owned struct and member buffers.
         self._receiver_states: Dict[int, ReceiverState] = {}
+        # A receiver-member ARGUMENT (`self.table` feeding a pointer
+        # parameter): one graph-lifetime buffer per member NAME, sized from
+        # the first call's array, refreshed per call by the receiver round.
+        self._member_arg_buffers: Dict[str, GraphBuffer] = {}
         self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
@@ -224,38 +234,6 @@ class GraphExecHIP:
             self._bindings.append(binding)
         self._exec = _instantiate(self._graph)
 
-    def _receiver_state_for(self, node: object) -> Optional[ReceiverState]:
-        """The receiver state one method-kernel node binds, or None.
-
-        Keyed by KERNEL, the same fact the CUDA executor pins: two nodes
-        launching the same method kernel share the struct and member
-        buffers (their contents are the instance's, identical for both).
-        """
-        kernel: object = node.kernel
-        if not getattr(kernel, "_is_method", False):
-            return None
-        cached: Optional[ReceiverState] = self._receiver_states.get(id(kernel))
-        if cached is not None:
-            return cached
-        # A body that reads only ndarray members carries no struct: the
-        # warm-up's record is absent, and the state degrades to the member
-        # arrays alone (a one-byte pad stands in for the struct buffer).
-        write_back: object = getattr(kernel, "_receiver_write_back", None)
-        struct_class: object = type(write_back[1]) if write_back \
-            else _pad_struct()
-        struct_attrs: List[str] = list(write_back[2]) if write_back else []
-        state: ReceiverState = ReceiverState(struct_class, struct_attrs,
-                                             self._instance, self.context,
-                                             kernel._self_param)
-        self_param: str = kernel._self_param
-        for name, arg_info in node.device_kernel.args.items():
-            if arg_info.is_ptr and name.startswith(f"_{self_param}_"):
-                member: str = name[len(f"_{self_param}_"):]
-                array_value: object = getattr(self._instance, member)
-                state.size_member(name, array_value)
-        self._receiver_states[id(kernel)] = state
-        return state
-
     def _kernel_binding(self, node: object,
                         receiver: Optional[ReceiverState]) -> _NodeBinding:
         """One kernel node's binding, with the receiver pointers spelled.
@@ -289,6 +267,16 @@ class GraphExecHIP:
                 holder: object = pointer(c_void_p(buffer.buffer.id.value))
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
+            elif name in node.arg_members:
+                # A receiver-member ARRAY argument (`self.table`): the
+                # executor's own graph-lifetime buffer for the member,
+                # refreshed per call by the receiver round.
+                arg_buffer: GraphBuffer = self._member_arg_buffer(
+                    node.arg_members[name])
+                binding.array_order.append((name, arg_buffer))
+                holder = pointer(c_void_p(arg_buffer.buffer.id.value))
+                binding.pointers.append(holder)
+                kernel_params.append(cast(holder, c_void_p))
             else:
                 buffer: GraphBuffer = self._node_buffer(node, name)
                 binding.array_order.append((name, buffer))
@@ -314,9 +302,11 @@ class GraphExecHIP:
         """
         kernel: object = node.kernel
         device_key: str = self.context.device.name
+        member_arrays: set = _member_arrays_of(node, self._instance)
         for cache_key, entry in kernel._cache.items():
             if cache_key.startswith(f"hip|{device_key}|") \
-                    and _fits_layout(entry[0], node, self._array_params):
+                    and _fits_layout(entry[0], node, self._array_params,
+                                     member_arrays):
                 return entry[0]
         raise RuntimeError(
             f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
@@ -374,6 +364,11 @@ class GraphExecHIP:
                 member_array: object = getattr(instance, member)
                 state.member_buffer(arg_name).buffer.set_data(
                     stream, member_array)
+        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
+        # parameter): their graph-owned buffers refresh from THIS call's
+        # instance too, before the launch, on the same stream.
+        for member, arg_buffer in self._member_arg_buffers.items():
+            arg_buffer.buffer.set_data(stream, getattr(instance, member))
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
             kernel_params: List[c_void_p] = []
@@ -391,6 +386,13 @@ class GraphExecHIP:
                     # instance, read fresh per launch -- the same value the
                     # struct pack and the oracle read.
                     _fill_scalar(slot, getattr(instance, node.arg_members[name]))
+                elif isinstance(source_array, tuple) and source_array[0] == "member":
+                    # A shape/stride extent of a receiver-member ARRAY: from
+                    # the call's instance, the same derivation the plain
+                    # path bakes from the caller's array.
+                    _fill_scalar(slot,
+                                 _extent_of(name,
+                                            getattr(instance, source_array[1])))
                 elif source_array is None:
                     _fill_scalar(slot, values[node.arg_params[name]])
                 elif isinstance(source_array, tuple) and source_array[0] == "created":
@@ -410,6 +412,15 @@ class GraphExecHIP:
                 if created_name is not None:
                     # A body creation: its buffer is the executor's own, no
                     # upload and no read-back -- the caller never sees it.
+                    kernel_params.append(
+                        cast(binding.pointers[array_base + slot_position],
+                             c_void_p))
+                    continue
+                if name in node.arg_members:
+                    # A receiver-member ARRAY argument: its graph-owned
+                    # buffer is bound and refreshed by the receiver round
+                    # above -- no upload, no read-back (read-only through a
+                    # graph; a kernel writing through it refused at build).
                     kernel_params.append(
                         cast(binding.pointers[array_base + slot_position],
                              c_void_p))
@@ -467,33 +478,3 @@ class GraphExecHIP:
             HIP.hipGraphDestroy(self._graph)
             self._graph = 0
 
-
-# ---------- raw driver wrappers (one error-checked call each) ----------
-
-def _new_graph() -> int:
-    from ..driver.hiptypes import CUgraph
-    graph_id: CUgraph = CUgraph()
-    HIP.hipGraphCreate(pointer(graph_id), 0)
-    return graph_id.value or 0
-
-
-def _add_kernel_node(graph_id: int, params: hipKernelNodeParams,
-                     parent_ids: List[int]) -> int:
-    from ..driver.hiptypes import CUgraph, CUgraphNode
-    node_id: CUgraphNode = CUgraphNode()
-    graph: CUgraph = CUgraph(graph_id)
-    if parent_ids:
-        parents: Tuple[CUgraphNode, ...] = tuple(CUgraphNode(pid) for pid in parent_ids)
-        parents_array = (CUgraphNode * len(parents))(*parents)
-        HIP.hipGraphAddKernelNode(pointer(node_id), graph, parents_array,
-                                  len(parents), pointer(params))
-    else:
-        HIP.hipGraphAddKernelNode(pointer(node_id), graph, None, 0, pointer(params))
-    return node_id.value or 0
-
-
-def _instantiate(graph_id: int) -> int:
-    from ..driver.hiptypes import CUgraph, CUgraphExec
-    exec_id: CUgraphExec = CUgraphExec()
-    HIP.hipGraphInstantiateWithFlags(pointer(exec_id), CUgraph(graph_id), 0)
-    return exec_id.value or 0

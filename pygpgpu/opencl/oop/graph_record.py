@@ -22,11 +22,14 @@ from __future__ import annotations
 from ctypes import c_size_t, c_int32, c_uint64, pointer, sizeof
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
+
 from ...graph.plan import GraphPlan
 from ...cuda.oop.graph_base import ReceiverState, _pad_struct
 from ...graph.bindings import (_array_extents_from_values,
                                _extent_of, _extent_of_shape, _extent_source,
-                               _fill_scalar, _fits_layout, _scalar_slot,
+                               _fill_scalar, _fits_layout, _member_arrays_of,
+                               _scalar_slot,
                                graph_index_of)
 from ..driver import CL
 from ..driver.cltypes import cl_kernel, cl_mem, cl_int
@@ -151,7 +154,7 @@ def _array_extents(plan: GraphPlan, param_names: List[str],
 def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
                 first_values: Tuple[object, ...], array_params: set,
                 instance: object = None
-                ) -> "Tuple[cl_command_buffer_khr, List[_NodeBinding], Dict[int, GraphBuffer], _PlatformEntryPoints, Dict[int, ReceiverState]]":
+                ) -> "Tuple[cl_command_buffer_khr, List[_NodeBinding], Dict[int, GraphBuffer], _PlatformEntryPoints, Dict[int, ReceiverState], Dict[str, GraphBuffer]]":
     """Record one command per plan node; answer the finalized buffer and state.
 
     The order is the plan's topological order, and each command's wait list
@@ -169,22 +172,34 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
     # reads `node.device_kernel` for the pointer-argument facts, the same
     # attribute the CUDA and HIP executors set.
     for node in plan.nodes:
-        node.device_kernel: object = _device_kernel(node, context, array_params)
+        node.device_kernel: object = _device_kernel(node, context, array_params,
+                                                    instance)
     array_extents: Dict[int, Tuple[int, object]] = \
         _array_extents_from_values(plan, param_names, first_values)
     array_buffers: Dict[int, GraphBuffer] = {}
     created_buffers: Dict[str, GraphBuffer] = {}
+    member_arg_buffers: Dict[str, GraphBuffer] = {}
     created_by_name: Dict[str, object] = {created.name: created
                                           for created in plan.created}
 
-    def array_buffer(graph_index: int, created_name: Optional[str]) -> GraphBuffer:
-        """The buffer one node argument reads: a parameter's, or a creation's.
+    def array_buffer(graph_index: int, created_name: Optional[str],
+                     member_name: Optional[str] = None) -> GraphBuffer:
+        """The buffer one node argument reads: a parameter's, a creation's, or a member's.
 
         A graph parameter's buffer is keyed by its parameter index; a body
-        creation's by its plan name, sized by the plan's frozen shape. The
-        two never collide -- a creation name that shadowed a parameter was
-        refused at build.
+        creation's by its plan name, sized by the plan's frozen shape; a
+        receiver-member ARRAY argument's by its member NAME, sized from the
+        first call's instance (its bytes are the instance's, refreshed per
+        call). The three keys never collide -- a creation name that shadowed
+        a parameter was refused at build.
         """
+        if member_name is not None:
+            if member_name not in member_arg_buffers:
+                array_value: object = getattr(instance, member_name)
+                nbytes: int = int(np.prod(array_value.shape, dtype=np.int64)) \
+                    * array_value.dtype.itemsize
+                member_arg_buffers[member_name] = GraphBuffer(context, nbytes)
+            return member_arg_buffers[member_name]
         if created_name is not None:
             if created_name not in created_buffers:
                 created: object = created_by_name[created_name]
@@ -252,7 +267,8 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
                 receiver_states[id(bound_binding.receiver_state)] = \
                     bound_binding.receiver_state
         entry_points.finalize(buffer_id)
-        return buffer_id, bindings, array_buffers, entry_points, receiver_states
+        return (buffer_id, bindings, array_buffers, entry_points,
+                receiver_states, member_arg_buffers)
     finally:
         context.release_sync_queue(queue)
 
@@ -329,6 +345,12 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                                          or name.startswith(f"_{self_param}_")):
                 buffer: GraphBuffer = (receiver.struct_buffer if name == self_param
                                        else receiver.member_buffer(name))
+            elif name in node.arg_members:
+                # A receiver-member ARRAY argument (`self.table`): the
+                # recording binds its own graph-lifetime buffer for the
+                # member -- its CONTENTS refresh per call (the `cl_mem`
+                # handle is the recording's, whose bytes change freely).
+                buffer = array_buffer(0, None, node.arg_members[name])
             else:
                 created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
                 if created_name is not None:
@@ -353,13 +375,17 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 # frozen-argument executor bakes for every scalar.
                 _fill_scalar(slot, node.arg_consts[name])
             elif name in node.arg_members:
-                # A receiver member (`self.factor`): this backend bakes the
-                # scalar VALUE into the recording, so the member's value at
-                # instantiation is what the command carries -- the
-                # decorator's cache key carries the member values (see
-                # `_frozen_member_signature`), and a changed member is a new
-                # recording, the same rule a call-site scalar takes.
-                _fill_scalar(slot, getattr(instance, node.arg_members[name]))
+                # A receiver member (`self.factor` scalar, or an ndarray
+                # member's SHAPE EXTENT): the scalar VALUE bakes into the
+                # recording (this backend's frozen-argument executor; the
+                # decorator's cache key carries the member values, see
+                # `_frozen_member_signature`), and an extent derives from
+                # the first call's array -- the instance is frozen with it.
+                member_value: object = getattr(instance, node.arg_members[name])
+                if isinstance(member_value, np.ndarray):
+                    _fill_scalar(slot, _extent_of(name, member_value))
+                else:
+                    _fill_scalar(slot, member_value)
             elif source_array is not None and isinstance(source_array, tuple) \
                     and source_array[0] == "created":
                 # A shape/stride extent of a BODY CREATION: the plan's own
@@ -381,7 +407,8 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
             CL.clSetKernelArg(handle, index, sizeof(type(slot)), pointer(slot))
 
 
-def _device_kernel(node: object, context: Context, array_params: set) -> object:
+def _device_kernel(node: object, context: Context, array_params: set,
+                   instance: object = None) -> object:
     """The compiled oop Kernel one node launches, from PyKernel's cache.
 
     The decorator's device path warm-launches every node's kernel with the
@@ -401,12 +428,13 @@ def _device_kernel(node: object, context: Context, array_params: set) -> object:
     # entry fits is this node's kernel, because the recording runs on the
     # context's platform runtime.
     device_names: List[str] = [device.name for device in context.devices]
+    member_arrays: set = _member_arrays_of(node, instance)
     for cache_key, entry in kernel._cache.items():
         if not cache_key.startswith("opencl|"):
             continue
         if cache_key.split("|")[1] not in device_names:
             continue
-        if _fits_layout(entry[0], node, array_params):
+        if _fits_layout(entry[0], node, array_params, member_arrays):
             return entry[0]
     raise RuntimeError(
         f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
