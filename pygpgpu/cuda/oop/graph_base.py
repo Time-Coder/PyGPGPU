@@ -1,16 +1,143 @@
 # The shared device-side shapes of the CUDA graph executor: one graph-owned
-# buffer, one node's per-call binding, and the bracket-to-grid derivation.
+# buffer, one node's per-call binding, the receiver state a method-kernel
+# node packs its instance through, and the bracket-to-grid derivation.
 #
 # Both halves of the executor import from here -- `graph_exec.py` (the
 # lifecycle and the per-call rounds) and `graph_conditional.py` (the runtime
-# `if` mixin, which composes into the executor class and so cannot import it)
-# -- which is what keeps the two halves free of an import cycle.
+# `if` mixin, which composes into the executor class and so cannot import
+# it) -- which is what keeps the two halves free of an import cycle.
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from inspect import signature
+
+import numpy as np
 
 from ..driver.cuinfo_sig_graph import CUDA_KERNEL_NODE_PARAMS
 from .context import Context
+
+
+def _pad_struct() -> object:
+    """A one-byte ctypes struct, for a method kernel with no scalar members.
+
+    A body that reads only ndarray members carries no struct in its device
+    signature; the state still allocates a one-byte buffer (the driver
+    refuses a zero-size allocation), whose contents nothing reads.
+    """
+    import ctypes
+
+    class _Pad(ctypes.Structure):
+        _fields_ = [("_pad", ctypes.c_uint8)]
+
+    return _Pad
+
+
+class _BufferShim:
+    """One graph-owned buffer, whatever shape the context answers.
+
+    The CUDA and HIP contexts answer a `GraphBuffer` whose `.buffer` is the
+    device buffer; the OpenCL one answers the device buffer itself. The
+    bindings and the launch round only ever touch `.buffer.id` and
+    `.buffer.set_data`, so the shim gives the OpenCL shape the same face.
+    """
+
+    def __init__(self, buffer: object) -> None:
+        self.buffer: object = buffer
+
+
+class ReceiverState:
+    """One method-KERNEL's receiver facts: struct, members, buffers.
+
+    The compiled kernel leads its device signature with the receiver struct
+    pointer (the kernel's own first parameter, `self`/`cls`) when the body
+    has scalar members, and trails the caller's params with one parameter
+    per ndarray member (`_self_<attr>`).
+    Every node launching that kernel binds the SAME graph-owned buffers (the
+    struct bytes and member arrays are the instance's, identical for every
+    node of the kernel), so the state is keyed per kernel and the per-call
+    launch refreshes their contents from the instance once. Members are
+    READ-ONLY through a graph (a node kernel that writes one is refused at
+    build), so there is no read-back round and no cross-node propagation to
+    order.
+    """
+
+    def __init__(self, struct_class: object, struct_attrs: List[str],
+                 instance: object, context: object,
+                 self_param: str) -> None:
+        import ctypes
+        self._context: object = context
+        self.self_param: str = self_param
+        self.struct_class: object = struct_class
+        self.struct_attrs: List[str] = list(struct_attrs)
+        # The per-call holder, packed from the instance; its bytes are what
+        # the upload copies.
+        self.holder: object = struct_class()
+        self.struct_buffer: object = self._make_buffer(
+            max(ctypes.sizeof(struct_class), 1))
+        self._member_buffers: Dict[str, object] = {}
+        self.pack(instance)
+
+    def _make_buffer(self, nbytes: int) -> object:
+        """One graph-owned buffer, created through the context's own call.
+
+        The CUDA and HIP contexts take `create_buffer(nbytes)` and answer the
+        device `Buffer`; the OpenCL one spells `(data, size, flags)` -- a
+        positional int would land in `data` (host data) and its `flags=None`
+        crashes the flag arithmetic, so the branch tests for a `data`
+        parameter and calls `(None, nbytes, 0)`, the graph's own creation
+        spelling. The `_BufferShim` gives whichever shape lacks a `.buffer`
+        the face the bindings read.
+        """
+        creator = getattr(self._context, "create_buffer")
+        if "data" in str(signature(creator).parameters.keys()):
+            # OpenCL's spelling: (data, size, flags). An int in `data` binds
+            # as host data and `flags=None` crashes the flag arithmetic, so
+            # the graph's own creation spelling (None, nbytes, 0) is used.
+            answer: object = creator(None, nbytes, 0)
+        else:
+            answer = creator(nbytes)
+        if hasattr(answer, "buffer"):
+            return answer
+        return _BufferShim(answer)
+
+    def pack(self, instance: object) -> object:
+        """Fill the holder from the instance; answer the holder.
+
+        The assignment is the same direct member store the plain path's
+        launch prep does; a complex member would need its conversion, which
+        a graph node's receiver does not carry in this round.
+        """
+        for name in self.struct_attrs:
+            setattr(self.holder, name, getattr(instance, name))
+        return self.holder
+
+    def member_buffer(self, arg_name: str) -> object:
+        """The graph-owned buffer one member array's device parameter binds.
+
+        A `GraphBuffer` on CUDA/HIP, the `_BufferShim` face over the OpenCL
+        device buffer -- whatever `_make_buffer` answered, whose `.buffer`
+        is the device-side object the bindings read.
+        """
+        return self._member_buffers[arg_name]
+
+    def members(self) -> List[Tuple[str, str]]:
+        """The member array bindings: (device arg name, instance attribute)."""
+        prefix: str = "_" + self.self_param + "_"
+        return [(arg_name, arg_name[len(prefix):])
+                for arg_name in sorted(self._member_buffers)]
+
+    def size_member(self, arg_name: str, array: object) -> None:
+        """Allocate one member array's buffer from its first call's shape."""
+        if arg_name in self._member_buffers:
+            return
+        nbytes: int = int(np.prod(array.shape, dtype=np.int64) or 1) \
+            * array.dtype.itemsize
+        self._member_buffers[arg_name] = self._make_buffer(nbytes)
+
+    def as_bytes(self) -> bytes:
+        """The holder's bytes, the upload's source."""
+        return bytes(self.holder)
 
 
 class GraphBuffer:
@@ -41,6 +168,11 @@ class _NodeBinding:
     def __init__(self) -> None:
         self.scalar_order: List[Tuple[str, object, Optional[object]]] = []
         self.array_order: List[Tuple[str, GraphBuffer]] = []
+        # A method-kernel node's receiver facts (None for a plain kernel
+        # node): the state the per-call launch packs the instance's members
+        # through, and the member parameters the launch uploads.
+        self.receiver_state: Optional[ReceiverState] = None
+        self.member_order: List[Tuple[str, str]] = []
         # The PERSISTENT c_void_p objects whose addresses the parameter array
         # holds: a `cast(pointer(c_void_p(...)), c_void_p)` built inline dies
         # at the end of the expression, leaving every pointer in the array

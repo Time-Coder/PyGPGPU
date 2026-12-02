@@ -166,17 +166,37 @@ def _fits_layout(device_kernel: object, node: object, array_params: set) -> bool
     parameter order comes from its raw function, because the PyKernel
     carries no parsed layout. A BODY CREATION is always an array (the plan's
     own buffer, sized by the frozen shape), so a parameter fed by one counts
-    the same way a mapped array parameter does.
+    the same way a mapped array parameter does. A METHOD-KERNEL node leads
+    its signature with the receiver struct pointer and trails the caller's
+    arrays with its `_self_<attr>` member arrays -- the executor binds both
+    from the per-call instance -- so they join the expected list in the
+    order the entry spells them.
     """
     from .vet import _positional_params
     raw_order: List[str] = _positional_params(node.kernel.raw_func)  # ty: ignore[unresolved-attribute]
-    expected: List[str] = [name for name in raw_order
-                           if (name in node.arg_params  # ty: ignore[unresolved-attribute]
-                               and node.arg_params[name] in array_params)  # ty: ignore[unresolved-attribute]
-                           or name in node.arg_created]  # ty: ignore[unresolved-attribute]
+    mapped: List[str] = [name for name in raw_order
+                         if (name in node.arg_params  # ty: ignore[unresolved-attribute]
+                             and node.arg_params[name] in array_params)  # ty: ignore[unresolved-attribute]
+                         or name in node.arg_created]  # ty: ignore[unresolved-attribute]
     entry_pointers: List[str] = [name for name, arg in device_kernel.args.items()  # ty: ignore[unresolved-attribute]
                                  if arg.is_ptr]
-    return entry_pointers == expected
+    self_param: str = getattr(node.kernel, "_self_param", "") or ""  # ty: ignore[unresolved-attribute]
+    if getattr(node.kernel, "_is_method", False) and self_param:  # ty: ignore[unresolved-attribute]
+        # The receiver's pointers are whatever the entry spells: the struct
+        # pointer is present only when the kernel has scalar members (a
+        # body that reads only ndarray members carries no struct), and the
+        # member arrays follow the caller's params. What must hold is that
+        # the NON-receiver pointers equal the mapped list in order, and the
+        # struct pointer is there exactly when the warm-up packed one.
+        write_back: object = getattr(node.kernel, "_receiver_write_back", None)  # ty: ignore[unresolved-attribute]
+        attrs: object = write_back[2] if write_back else ()  # ty: ignore[not-subscriptable]
+        struct_attrs: List[str] = [str(attr) for attr in attrs]  # ty: ignore[not-iterable]
+        other_ptrs: List[str] = [name for name in entry_pointers
+                                 if name != self_param
+                                 and not name.startswith(f"_{self_param}_")]
+        struct_present: bool = self_param in entry_pointers
+        return other_ptrs == mapped and struct_present == bool(struct_attrs)
+    return entry_pointers == mapped
 
 
 _SCALAR_SLOT_TYPES: Dict[str, Callable] = {

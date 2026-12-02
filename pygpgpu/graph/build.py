@@ -93,9 +93,17 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
         """The top context's launch tokens (a token cannot escape its body)."""
         return self._contexts[-1].tokens
 
-    def __init__(self, func: FunctionType, param_names: List[str]) -> None:
+    def __init__(self, func: FunctionType, param_names: List[str],
+                 receiver_name: Optional[str] = None,
+                 receiver_owner: Optional[object] = None) -> None:
         self._func: FunctionType = func
         self._filename: str = getattr(func.__code__, "co_filename", "")
+        # The method graph's receiver facts: the receiver PARAMETER's name
+        # (`self`/`cls`) and the owner class its `.<kernel>` calls resolve
+        # through. None for a plain graph, whose body calls kernels by name
+        # only.
+        self._receiver_name: Optional[str] = receiver_name
+        self._receiver_owner: Optional[object] = receiver_owner
         self._param_indexes: Dict[str, int] = {name: index
                                                for index, name in enumerate(param_names)}
         self._literals: LiteralFolder = LiteralFolder(func, self._param_indexes)
@@ -381,13 +389,27 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
             target = target.value
         if isinstance(target, ast.Subscript):
             self._refuse(func, "a kernel call carries one work-size bracket")
+        if isinstance(target, ast.Attribute):
+            # A method graph's receiver: `self.<kernel>(...)` records a node
+            # whose kernel is the owner class's method kernel, and the
+            # receiver's members travel for it per call. The receiver name
+            # must be spelled directly (`obj.self.<kernel>` refuses -- the
+            # callee's base is the receiver PARAMETER, not an outer name).
+            if isinstance(target.value, ast.Name) \
+                    and target.value.id == self._receiver_name:
+                kernel: object = self._receiver_kernel_of(target.attr, func)
+                return kernel, work_sizes, f"{self._receiver_name}.{target.attr}"
+            self._refuse(func,
+                         f"a graph body calls kernels by name (a method graph's "
+                         f"receiver reaches its own through "
+                         f"`{self._receiver_name or 'self'}.<kernel>(...)`)")
         if not isinstance(target, ast.Name):
             self._refuse(func, "a graph body calls kernels by name")
         name: str = target.id
         if name in self._tokens:
             self._refuse(func, f"'{name}' is a launch token, not a kernel")
-        kernel: object = self._kernel_of(name, func)
-        return kernel, work_sizes, name
+        kernel_of: object = self._kernel_of(name, func)
+        return kernel_of, work_sizes, name
 
     def _bracket_of(self, subscript: ast.Subscript) -> object:
         try:

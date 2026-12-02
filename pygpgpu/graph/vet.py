@@ -5,10 +5,11 @@
 # zoo than it admits: value-returning kernels (their claim-word read-back is a
 # per-launch host operation), multi-pass bodies (one node per pass is the
 # translator's business, not a graph's), nested launches (dynamic parallelism
-# is its own feature), method kernels (a receiver has no spelling in a graph
-# body) and array defaults the body does not pass (one object for the life of
-# the process, ordering undeclarable). Every refusal names its reason; each
-# check runs once per kernel object, however many body names alias it.
+# is its own feature) and array defaults the body does not pass (one object
+# for the life of the process, ordering undeclarable). A method kernel is
+# reached only through a method graph's receiver spelling (`self.<kernel>`);
+# a bare NAME still refuses. Every refusal names its reason; each check runs
+# once per kernel object, however many body names alias it.
 #
 # The mixin shares BodyBuilder's state: `kernels` (resolved per body name),
 # `_vetted` (kernel objects already checked), `_counts` (node-name ordinals)
@@ -32,6 +33,9 @@ class KernelVetMixin:
     _vetted: Set[int]
     _counts: Dict[str, int]
     _func: FunctionType
+    # A method graph's receiver name (`self`); set by the builder only when
+    # the body reaches a receiver spelling.
+    _receiver_name: str
 
     def _kernel_of(self, name: str, node: ast.expr) -> PyKernel:
         if name in self.kernels:
@@ -46,10 +50,63 @@ class KernelVetMixin:
         if getattr(value, "_is_method", False):
             self._refuse(node,
                          f"'{name}' is a method kernel: a graph body calls "
-                         f"module-level kernels (a method takes a receiver)")
+                         f"module-level kernels (a method takes a receiver), or "
+                         f"reaches one through the receiver (`self.{name}(...)`) in "
+                         f"a method graph")
         self._vet_kernel(value, name, node)
         self.kernels[name] = value
         return value
+
+    def _receiver_kernel_of(self, attribute: str, node: ast.expr) -> PyKernel:
+        """The method kernel a body's `self.<attribute>` call names.
+
+        A method GRAPH's receiver joins the data flow: `self.scale[(4,)](x, out)`
+        records a node whose kernel is the owner class's `scale` method kernel,
+        and the executor binds the receiver's members for it per call -- the
+        scalar ones packed into the struct the compiled kernel declares as its
+        first device argument, the ndarray ones as their own `_self_<attr>`
+        parameters. The owner resolves the same way a kernel's own classmethod
+        does, from the graph function's qualname; a bare NAME still refuses
+        (the receiver spelling is the only one that carries one).
+        """
+        full_name: str = f"{self._receiver_name}.{attribute}"
+        if full_name in self.kernels:
+            return self.kernels[full_name]
+        owner: object = getattr(self, "_receiver_owner", None)
+        value: object = getattr(owner, attribute, None)
+        if value is None or not isinstance(value, PyKernel):
+            self._refuse(node,
+                         f"'{self._receiver_name}.{attribute}' is not a @kernel "
+                         f"method of {getattr(owner, '__name__', owner)!r}: a graph "
+                         f"body's receiver calls are the owner class's kernels")
+        if not getattr(value, "_is_method", False):
+            self._refuse(node,
+                         f"'{self._receiver_name}.{attribute}' is not a method "
+                         f"kernel: the receiver spelling is for the owner class's "
+                         f"@kernel methods")
+        self._vet_kernel(value, full_name, node)
+        self._vet_receiver_writes(value, full_name, node)
+        self.kernels[full_name] = value
+        return value
+
+    def _vet_receiver_writes(self, kernel: PyKernel, name: str,
+                             node: ast.expr) -> None:
+        """Refuse a method kernel that WRITES a receiver member.
+
+        The receiver's members travel through a graph as read-only
+        configuration: each node's struct is packed from the instance at
+        launch-prep time, so a member one node writes would be invisible to
+        the packed copies of the others (and to the next call's pack). The
+        graph-parameter spelling is the way a data product crosses nodes.
+        """
+        for member in _receiver_member_writes(kernel):
+            self._refuse(node,
+                         f"'{name}' writes the receiver member '{member}': a graph "
+                         f"node's receiver members are read-only configuration, "
+                         f"packed per call from the instance. Mutate the member "
+                         f"between calls, or carry the product in an array "
+                         f"parameter the nodes share")
+
 
     def _vet_kernel(self, kernel: PyKernel, name: str, node: ast.expr) -> None:
         """The one-kernel structural checks, run once per kernel object."""
@@ -89,6 +146,43 @@ class KernelVetMixin:
 
     def _refuse_at(self, node: ast.AST, func: Callable, message: str) -> NoReturn:
         raise NotImplementedError  # BodyBuilder's own; declared for `self.`
+
+
+def _receiver_member_writes(kernel: PyKernel) -> "Set[str]":
+    """The receiver members a method kernel's body WRITES.
+
+    Three store shapes: `self.x = v`, `self.x += v` (augmented), and
+    `self.arr[i] = v` (a subscript store into a member array). The scan is a
+    store-root walk over the kernel's own body -- the same conservative
+    shape the graph audit's `param_io` applies to parameters.
+    """
+    receiver: str = getattr(kernel, "_self_param", "") or ""
+    if not receiver:
+        return set()
+    tree: ast.Module = parse_kernel_body(kernel.raw_func)
+    written: Set[str] = set()
+    for node in ast.walk(tree):
+        target: object = None
+        if isinstance(node, ast.Assign):
+            target = node.targets[0] if node.targets else None
+        elif isinstance(node, ast.AugAssign):
+            target = node.target
+        if not isinstance(target, (ast.Attribute, ast.Subscript)):
+            continue
+        base: object = target.value if isinstance(target, ast.Subscript) else target
+        while isinstance(base, ast.Subscript):
+            base = base.value
+        if isinstance(base, ast.Attribute):
+            base = base.value
+        if isinstance(base, ast.Name) and base.id == receiver:
+            member: str = ""
+            if isinstance(target, ast.Attribute):
+                member = target.attr
+            elif isinstance(target.value, ast.Attribute):
+                member = target.value.attr
+            if member:
+                written.add(member)
+    return written
 
 
 def _lookup_name(func: Callable, name: str) -> Optional[object]:

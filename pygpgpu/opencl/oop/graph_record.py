@@ -23,6 +23,7 @@ from ctypes import c_size_t, c_int32, c_uint64, pointer, sizeof
 from typing import Dict, List, Optional, Tuple
 
 from ...graph.plan import GraphPlan
+from ...cuda.oop.graph_base import ReceiverState, _pad_struct
 from ...graph.bindings import (_array_extents_from_values,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout, _scalar_slot,
@@ -148,9 +149,9 @@ def _array_extents(plan: GraphPlan, param_names: List[str],
 
 
 def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
-                first_values: Tuple[object, ...], array_params: set
-                ) -> Tuple[cl_command_buffer_khr, List[_NodeBinding],
-                           Dict[int, GraphBuffer], _PlatformEntryPoints]:
+                first_values: Tuple[object, ...], array_params: set,
+                instance: object = None
+                ) -> "Tuple[cl_command_buffer_khr, List[_NodeBinding], Dict[int, GraphBuffer], _PlatformEntryPoints, Dict[int, ReceiverState]]":
     """Record one command per plan node; answer the finalized buffer and state.
 
     The order is the plan's topological order, and each command's wait list
@@ -215,7 +216,7 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
             binding: _NodeBinding = _NodeBinding()
             handle: cl_kernel = _fresh_kernel(node.device_kernel)
             _bind_node(node, binding, handle, array_buffer, first_values,
-                       created_by_name)
+                       created_by_name, instance, context)
             parent_syncs: List[int] = [sync_points[parent]
                                        for parent in sorted(node.parents)]
             wait_array = (cl_sync_point_khr * len(parent_syncs))(*parent_syncs) \
@@ -245,8 +246,13 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
                     f"runtime -- pocl answers errors on the next call)")
             sync_points[index] = sync_out.value
             bindings.append(binding)
+        receiver_states: Dict[int, ReceiverState] = {}
+        for bound_binding in bindings:
+            if bound_binding.receiver_state is not None:
+                receiver_states[id(bound_binding.receiver_state)] = \
+                    bound_binding.receiver_state
         entry_points.finalize(buffer_id)
-        return buffer_id, bindings, array_buffers, entry_points
+        return buffer_id, bindings, array_buffers, entry_points, receiver_states
     finally:
         context.release_sync_queue(queue)
 
@@ -283,7 +289,8 @@ def _fresh_kernel(device_kernel: object) -> cl_kernel:
 
 def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                array_buffer, first_values: Tuple[object, ...],
-               created_by_name: Dict[str, object]) -> None:
+               created_by_name: Dict[str, object],
+               instance: object = None, context: object = None) -> None:
     """Bind every node argument onto the handle the record names.
 
     Arrays go through the graph's own `cl_mem` handles; scalars through
@@ -296,19 +303,44 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
     """
     device_kernel: object = node.device_kernel
     names: List[str] = list(device_kernel.args)
+    # A method-kernel node's receiver: the struct and member-array pointers
+    # bind to graph-owned buffers the executor refreshes per call (the
+    # OpenCL buffers' CONTENTS refresh -- a `cl_mem` handle is the
+    # recording's, whose bytes change freely).
+    receiver: Optional[ReceiverState] = None
+    self_param: str = getattr(node.kernel, "_self_param", "") or ""
+    if getattr(node.kernel, "_is_method", False) and self_param:
+        # A body that reads only ndarray members carries no struct: the
+        # warm-up's record is absent, and the state degrades to the member
+        # arrays alone (a one-byte pad stands in for the struct buffer).
+        write_back: object = getattr(node.kernel, "_receiver_write_back", None)  # ty: ignore[unresolved-attribute]
+        struct_class: object = type(write_back[1]) if write_back else _pad_struct()
+        struct_attrs: List[str] = list(write_back[2]) if write_back else []
+        receiver = ReceiverState(struct_class, struct_attrs,
+                                 instance, context, self_param)
+        for arg_name, arg_info in device_kernel.args.items():
+            if arg_info.is_ptr and arg_name.startswith(f"_{self_param}_"):
+                member: str = arg_name[len(f"_{self_param}_"):]
+                receiver.size_member(arg_name, getattr(instance, member))
     for name, arg_info in device_kernel.args.items():
         index: int = names.index(name)
         if arg_info.is_ptr:
-            created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
-            if created_name is not None:
-                # A body creation: the recording names the executor's own
-                # buffer, sized by the plan's frozen shape (the same
-                # graph-lifetime owner the parameters' buffers are).
-                buffer: GraphBuffer = array_buffer(-1, created_name)
+            if receiver is not None and (name == self_param
+                                         or name.startswith(f"_{self_param}_")):
+                buffer: GraphBuffer = (receiver.struct_buffer if name == self_param
+                                       else receiver.member_buffer(name))
             else:
-                graph_index: int = graph_index_of(node, name)
-                buffer: GraphBuffer = array_buffer(graph_index, None)
+                created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
+                if created_name is not None:
+                    # A body creation: the recording names the executor's own
+                    # buffer, sized by the plan's frozen shape (the same
+                    # graph-lifetime owner the parameters' buffers are).
+                    buffer = array_buffer(-1, created_name)
+                else:
+                    graph_index: int = graph_index_of(node, name)
+                    buffer = array_buffer(graph_index, None)
             binding.array_order.append((name, buffer))
+            binding.receiver_state = receiver
             mem_id: cl_mem = cl_mem(buffer.buffer.id.value)
             CL.clSetKernelArg(handle, index, sizeof(cl_mem), pointer(mem_id))
         else:
@@ -327,7 +359,7 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 # is a fact of the plan, not of the call).
                 created: object = created_by_name[source_array[1]]
                 _fill_scalar(slot,
-                             _extent_of_shape(name, tuple(created.shape)))  # ty: ignore[unresolved-attribute]
+                             _extent_of_shape(name, tuple(created.shape)))
             elif source_array is None:
                 # A body scalar: the graph parameter the call passed it as.
                 _fill_scalar(slot, first_values[node.arg_params[name]])

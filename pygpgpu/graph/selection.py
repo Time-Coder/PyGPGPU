@@ -11,11 +11,38 @@
 # beside the selection they serve.
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Set, Tuple
 
 import numpy as np
 
 from ..kernel import PyKernel
+
+
+def _signature_of_instance(instance: object) -> str:
+    """The receiver-member shapes a receiver-flow executor is cached against.
+
+    The executor binds graph-owned buffers sized by the first call's member
+    arrays and a struct typed by the first call's members, so a
+    differently-sized member array is a different instantiation -- the same
+    rule a differently-sized parameter follows. Scalars enter by type (the
+    struct's field widths are the members' own), so an instance whose
+    same-named member carries a different width instantiates another
+    executor rather than silently misbinding.
+    """
+    names: Set[str] = set(vars(instance))
+    names.update(name for name in vars(type(instance))
+                 if not name.startswith("_"))
+    parts: List[str] = []
+    for name in sorted(names):
+        try:
+            value: object = getattr(instance, name)
+        except AttributeError:
+            continue
+        if isinstance(value, np.ndarray):
+            parts.append(f"{name}={value.dtype.str}{value.shape}")
+        elif isinstance(value, (bool, int, float)):
+            parts.append(f"{name}={type(value).__name__}")
+    return ("|receiver:" + "|".join(parts)) if parts else ""
 
 
 def _signature_of(values: Tuple[object, ...]) -> str:

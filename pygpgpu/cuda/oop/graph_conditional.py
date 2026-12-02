@@ -27,7 +27,8 @@ from ...graph.plan import GraphConditional
 from ...graph.bindings import (_extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _scalar_slot)
 from .cond_set import _cond_set_function
-from .graph_base import GraphBuffer, _NodeBinding, _dispatch_of
+from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
+                         _dispatch_of)
 from .graph_lowlevel import _add_conditional_node, _add_kernel_node
 
 
@@ -140,7 +141,8 @@ class _ConditionalGraphMixin:
             for body_index_inner, body_node in enumerate(body):
                 body_parents: List[int] = [body_ids[parent]
                                            for parent in sorted(body_node.parents)]
-                body_binding: _NodeBinding = self._kernel_binding(body_node)
+                body_binding: _NodeBinding = self._kernel_binding(
+                    body_node, self._receiver_state_for(body_node))
                 inner_id: int = _add_kernel_node(body_graph, body_binding.params,
                                                  body_parents)
                 body_ids[body_index_inner] = inner_id
@@ -151,14 +153,20 @@ class _ConditionalGraphMixin:
         self._conditionals.append(bind)
         return node_id
 
-    def _kernel_binding(self, node: object) -> _NodeBinding:
+    def _kernel_binding(self, node: object,
+                        receiver: Optional[ReceiverState]) -> _NodeBinding:
         """One kernel node's binding: slots, holders and the params struct.
 
         Shared by the outer instantiation and the conditional bodies -- the
         only difference is WHICH graph the node lands in, which the caller
-        spells when it adds the node.
+        spells when it adds the node. A METHOD-KERNEL node's receiver
+        pointers (`self` and its `_self_<attr>` member arrays) bind to the
+        graph-owned buffers the receiver state carries, whose contents the
+        per-call launch refreshes from the instance.
         """
         binding: _NodeBinding = _NodeBinding()
+        binding.receiver_state = receiver
+        binding.member_order = []
         grid, block = _dispatch_of(node.work_sizes, node.kernel)
         device_kernel: object = node.device_kernel
         binding.params.func = device_kernel.id
@@ -166,6 +174,7 @@ class _ConditionalGraphMixin:
          binding.params.gridDimZ) = grid
         (binding.params.blockDimX, binding.params.blockDimY,
          binding.params.blockDimZ) = block
+        self_param: str = getattr(node.kernel, "_self_param", "") or ""
         kernel_params: List[c_void_p] = []
         for name, arg_info in device_kernel.args.items():
             if not arg_info.is_ptr:
@@ -175,10 +184,28 @@ class _ConditionalGraphMixin:
                 holder: object = pointer(slot)
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
-            else:
-                buffer: GraphBuffer = self._node_buffer(node, name)
+            elif receiver is not None and name == self_param:
+                # The receiver struct: the graph-owned buffer the per-call
+                # launch packs the instance's members into.
+                buffer: GraphBuffer = receiver.struct_buffer
                 binding.array_order.append((name, buffer))
                 holder: object = pointer(c_void_p(buffer.buffer.id.value))
+                binding.pointers.append(holder)
+                kernel_params.append(cast(holder, c_void_p))
+            elif receiver is not None and name.startswith(f"_{self_param}_"):
+                # An ndarray member (`_self_table`): its own graph-owned
+                # buffer, refreshed per call from the instance's attribute.
+                member: str = name[len(f"_{self_param}_"):]
+                member_buffer: GraphBuffer = receiver.member_buffer(name)
+                binding.array_order.append((name, member_buffer))
+                binding.member_order.append((name, member))
+                holder: object = pointer(c_void_p(member_buffer.buffer.id.value))
+                binding.pointers.append(holder)
+                kernel_params.append(cast(holder, c_void_p))
+            else:
+                buffer2: GraphBuffer = self._node_buffer(node, name)
+                binding.array_order.append((name, buffer2))
+                holder: object = pointer(c_void_p(buffer2.buffer.id.value))
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
         binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)

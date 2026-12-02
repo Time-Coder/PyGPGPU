@@ -25,6 +25,7 @@ from ctypes import pointer
 from typing import Dict, List, Optional, Tuple
 
 from ... import numpy as gnp
+import numpy as np
 from ...futures import Future
 from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import _deferred_workers, graph_index_of
@@ -35,6 +36,7 @@ from .command_queue import CommandQueue
 from .context import Context
 from .device import Device
 from .event import Event
+from ...cuda.oop.graph_base import ReceiverState
 from .graph_record import GraphBuffer, _NodeBinding, record_plan
 
 
@@ -63,7 +65,7 @@ class GraphExecOpenCL:
 
     def __init__(self, plan: GraphPlan, context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
-                 array_params: set) -> None:
+                 array_params: set, instance: object = None) -> None:
         if any(isinstance(node, GraphConditional) for node in plan.nodes):
             raise NotImplementedError(
                 "a runtime `if` in a graph body needs conditional graph nodes: "
@@ -77,10 +79,13 @@ class GraphExecOpenCL:
         self._written_by: set = written_params
         self._bindings: List[_NodeBinding] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
-        self._buffer, self._bindings, self._array_buffers, self._entry_points = \
-            record_plan(plan, context, param_names, first_values, array_params)
+        self._buffer, self._bindings, self._array_buffers, self._entry_points, receiver_states = \
+            record_plan(plan, context, param_names, first_values, array_params,
+                        instance)
+        self._receiver_states: Dict[int, ReceiverState] = receiver_states
 
-    def invoke(self, values: Tuple[object, ...], nonblocking: bool) -> object:
+    def invoke(self, values: Tuple[object, ...], nonblocking: bool,
+               instance: object = None) -> object:
         """One graph call: upload, one enqueue, read back, answer a Future.
 
         The enqueue runs on the context's asynchronous queue (the same pool
@@ -105,7 +110,7 @@ class GraphExecOpenCL:
             def run_when_free() -> None:
                 worker_queue: CommandQueue = self.context.get_async_queue(device, blocking=True)
                 try:
-                    events: List[Event] = self.launch(values, worker_queue)
+                    events: List[Event] = self.launch(values, worker_queue, instance)
                     if not nonblocking:
                         worker_queue.wait()
                         self._drain(events)
@@ -130,7 +135,7 @@ class GraphExecOpenCL:
             future.result()
             return None
         try:
-            events: List[Event] = self.launch(values, queue)
+            events: List[Event] = self.launch(values, queue, instance)
         except BaseException:
             self.context.release_async_queue(queue)
             raise
@@ -163,20 +168,48 @@ class GraphExecOpenCL:
                 callback(event, event.status)
             event.on_completed_callbacks.clear()
 
-    def launch(self, values: List[object], queue: CommandQueue) -> List[Event]:
+    def launch(self, values: List[object], queue: CommandQueue,
+               instance: object = None) -> List[Event]:
         """Upload every array, enqueue the command buffer once, read back.
 
         The copies run OUTSIDE the command buffer, on the same queue: the
         uploads are enqueued before it and the read-backs after, and a queue
         orders its own commands -- so the recorded kernels read the uploaded
         bytes and the read-back lands after every node has run. The command
-        buffer itself is ONE enqueue carrying the whole DAG.
+        buffer itself is ONE enqueue carrying the whole DAG. A receiver-flow
+        method graph's struct and member buffers refresh here too: a
+        `cl_mem` handle is the recording's, and its CONTENTS change freely
+        (what the upload round already does for every array).
         """
         uploaded: Dict[int, object] = {}
         upload_events: List[Event] = []
+        # The receiver round first: a method-kernel node's struct and member
+        # buffers refresh from THIS call's instance (the recording's
+        # `cl_mem` handles are the binding's, whose bytes change freely --
+        # what the array upload round already relies on).
+        self._receiver_states: Dict[int, ReceiverState] = getattr(
+            self, "_receiver_states", {})
+        for state in self._receiver_states.values():
+            state.pack(instance)
+            event: object = state.struct_buffer.buffer.set_data(
+                queue, np.frombuffer(state.as_bytes(), dtype=np.uint8))
+            if event is not None:
+                upload_events.append(event)
+            for arg_name, member in state.members():
+                member_event: object = state.member_buffer(arg_name).buffer.set_data(
+                    queue, getattr(instance, member))
+                if member_event is not None:
+                    upload_events.append(member_event)
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
+            self_param: str = getattr(node.kernel, "_self_param", "") or ""
             for name, buffer in binding.array_order:
+                if binding.receiver_state is not None and self_param \
+                        and (name == self_param
+                             or name.startswith(f"_{self_param}_")):
+                    # A receiver pointer: refreshed by the receiver round
+                    # above, from this call's instance.
+                    continue
                 created_name: Optional[str] = node.arg_created.get(name)
                 if created_name is not None:
                     # A body creation: its buffer is the recording's own, no

@@ -37,10 +37,11 @@ import numpy as np
 from ..driver import CUDA
 from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
-                               _extent_of, _extent_of_shape, _extent_source,
+                               _extent_of, _extent_of_shape,
                                _fill_scalar, _fits_layout, _host_pointer,
-                               _scalar_slot, graph_index_of)
-from .graph_base import GraphBuffer, _NodeBinding, _dispatch_of
+                               graph_index_of)
+from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
+                         _pad_struct)
 from .context import Context
 from .stream import Stream
 from ... import numpy as gnp
@@ -63,7 +64,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
 
     def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
-                 array_params: set) -> None:
+                 array_params: set, instance: object = None) -> None:
         """`first_values` freezes the per-parameter byte counts at instantiation.
 
         A later call with a differently-sized array is a signature change; the
@@ -71,7 +72,10 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         instead of reaching this one with mismatched buffers. `array_params`
         is the set of graph parameter indexes that carry ARRAYS (the
         decorator's first-call flags) -- the fact that decides whether a node
-        argument is a pointer or a scalar carrier.
+        argument is a pointer or a scalar carrier. `instance` is the first
+        call's receiver: a receiver-flow method graph's member buffers are
+        sized from it (a differently-sized member is a signature change the
+        decorator's cache keys separately).
         """
         self.plan: "GraphPlan" = plan
         self.context: Context = context
@@ -91,6 +95,11 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         # carrying the handle, the generated condition-setter node's binding
         # and every body's node bindings (see `_ConditionalBind`).
         self._conditionals: List[_ConditionalBind] = []
+        # The receiver-flow states, keyed by kernel: every node launching
+        # one method kernel binds the same graph-owned struct and member
+        # buffers, refreshed per call from the instance.
+        self._receiver_states: Dict[int, ReceiverState] = {}
+        self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
         self._param_names: List[str] = param_names
@@ -116,7 +125,8 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 nodes.append(node)
         return nodes
 
-    def invoke(self, values: Tuple[object, ...], nonblocking: bool) -> object:
+    def invoke(self, values: Tuple[object, ...], nonblocking: bool,
+               instance: object = None) -> object:
         """One graph call: update, upload, launch, read back, answer a Future.
 
         The launch runs on the context's ASYNC pool (the same pool every
@@ -136,7 +146,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 self.context.make_current()
                 queued: Stream = self.context.get_async_stream(blocking=True)
                 try:
-                    self.launch(values, queued)
+                    self.launch(values, queued, instance)
                 except BaseException as error:
                     future.set_exception(error)
                 finally:
@@ -146,7 +156,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
             _deferred_workers().submit(run_when_free)
             return future
         try:
-            self.launch(values, stream)
+            self.launch(values, stream, instance)
         except BaseException:
             self.context.release_async_stream(stream)
             raise
@@ -181,38 +191,49 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 continue
             parent_ids: List[int] = [id_by_index[parent]
                                      for parent in sorted(node.parents)]
-            binding: _NodeBinding = _NodeBinding()
-            grid, block = _dispatch_of(node.work_sizes, node.kernel)
-            device_kernel: object = node.device_kernel
-            binding.params.func = device_kernel.id
-            (binding.params.gridDimX, binding.params.gridDimY,
-             binding.params.gridDimZ) = grid
-            (binding.params.blockDimX, binding.params.blockDimY,
-             binding.params.blockDimZ) = block
-            kernel_params: List[c_void_p] = []
-            for name, arg_info in device_kernel.args.items():
-                if not arg_info.is_ptr:
-                    slot: object = _scalar_slot(arg_info.base_type_str)
-                    source_array: Optional[object] = _extent_source(node, name)
-                    binding.scalar_order.append((name, slot, source_array))
-                    holder: object = pointer(slot)
-                    binding.pointers.append(holder)
-                    kernel_params.append(cast(holder, c_void_p))
-                else:
-                    buffer: GraphBuffer = self._node_buffer(node, name)
-                    binding.array_order.append((name, buffer))
-                    # The c_void_p holder is PERSISTENT (see binding.pointers):
-                    # an inline temp would dangle before the launch ran.
-                    holder: object = pointer(c_void_p(buffer.buffer.id.value))
-                    binding.pointers.append(holder)
-                    kernel_params.append(cast(holder, c_void_p))
-            binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
-            binding.params.kernelParams = cast(binding.param_array, POINTER(c_void_p))
+            receiver: Optional[ReceiverState] = self._receiver_state_for(node)
+            binding: _NodeBinding = self._kernel_binding(node, receiver)
             node_id: int = _add_kernel_node(self._graph, binding.params, parent_ids)
             id_by_index[index] = node_id
             self._nodes.append(node_id)
             self._bindings.append(binding)
         self._exec = _instantiate(self._graph)
+
+    def _receiver_state_for(self, node: object) -> Optional[ReceiverState]:
+        """The receiver state one method-kernel node binds, or None.
+
+        Keyed by KERNEL: two nodes launching the same method kernel share
+        the struct and member buffers (their contents are the instance's,
+        identical for both). The struct class and member names come from the
+        kernel's own warm-up record (`_receiver_write_back`), which the
+        decorator's warm-up left on the kernel with the first call's
+        instance.
+        """
+        kernel: object = node.kernel
+        if not getattr(kernel, "_is_method", False):
+            return None
+        cached: Optional[ReceiverState] = self._receiver_states.get(id(kernel))
+        if cached is not None:
+            return cached
+        # A body that reads only ndarray members carries no struct: the
+        # warm-up's record is absent, and the state degrades to the member
+        # arrays alone (a one-byte pad stands in for the struct buffer).
+        write_back: object = getattr(kernel, "_receiver_write_back", None)
+        struct_class: object = type(write_back[1]) if write_back \
+            else _pad_struct()
+        struct_attrs: List[str] = list(write_back[2]) if write_back else []
+        state: ReceiverState = ReceiverState(struct_class, struct_attrs,
+                                             self._instance, self.context,
+                                             kernel._self_param)
+        # The member array buffers, sized from the first call's instance.
+        self_param: str = kernel._self_param
+        for name, arg_info in node.device_kernel.args.items():
+            if arg_info.is_ptr and name.startswith(f"_{self_param}_"):
+                member: str = name[len(f"_{self_param}_"):]
+                array_value: object = getattr(self._instance, member)
+                state.size_member(name, array_value)
+        self._receiver_states[id(kernel)] = state
+        return state
 
     def _device_kernel(self, node: object) -> object:
         """The compiled oop Kernel one node launches, from PyKernel's cache.
@@ -264,7 +285,8 @@ class GraphExecCUDA(_ConditionalGraphMixin):
 
     # ---------- per call ----------
 
-    def launch(self, values: List[object], stream: Stream) -> None:
+    def launch(self, values: List[object], stream: Stream,
+               instance: object = None) -> None:
         """Update every node's parameters, upload, launch once, read back.
 
         The whole graph is ONE enqueue: the upload round runs before it (gnp
@@ -281,6 +303,18 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         context.make_current()
         uploaded: Dict[int, object] = {}
         self._stream: Stream = stream
+        # The receiver's members first: a method-kernel node's struct and
+        # member-array buffers are refreshed from THIS call's instance, so
+        # the graph reads the receiver the caller passed (two instances
+        # share one executor; the upload happens per call, before the
+        # launch, on the same stream the launch runs on).
+        for state in self._receiver_states.values():
+            state.pack(instance)
+            state.struct_buffer.buffer.set_data(
+                stream, np.frombuffer(state.as_bytes(), dtype=np.uint8))
+            for arg_name, member in state.members():
+                member_array: object = getattr(instance, member)
+                state.member_buffer(arg_name).buffer.set_data(stream, member_array)
         # The setter nodes first: the condition value the branch reads is
         # this call's, filled from the graph parameter and updated on the
         # setter node before the launch.
@@ -320,11 +354,23 @@ class GraphExecCUDA(_ConditionalGraphMixin):
             for slot_position, (name, slot, _source) in enumerate(binding.scalar_order):
                 kernel_params.append(cast(binding.pointers[slot_position], c_void_p))
             array_base: int = len(binding.scalar_order)
+            self_param: str = getattr(node.kernel, "_self_param", "") or ""
             for slot_position, (name, buffer) in enumerate(binding.array_order):
                 created_name: Optional[str] = node.arg_created.get(name)
                 if created_name is not None:
                     # A body creation: its buffer is the executor's own, no
                     # upload and no read-back -- the caller never sees it.
+                    kernel_params.append(
+                        cast(binding.pointers[array_base + slot_position],
+                             c_void_p))
+                    continue
+                if binding.receiver_state is not None \
+                        and (name == self_param
+                             or name.startswith(f"_{self_param}_")):
+                    # A receiver pointer (the struct, or a member array): the
+                    # receiver round above refreshed its contents from this
+                    # call's instance -- no upload here, and the caller never
+                    # sees the bytes (members are read-only through a graph).
                     kernel_params.append(
                         cast(binding.pointers[array_base + slot_position],
                              c_void_p))

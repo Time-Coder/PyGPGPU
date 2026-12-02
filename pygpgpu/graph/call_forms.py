@@ -17,10 +17,17 @@ if TYPE_CHECKING:
 
 
 class _GraphCall:
-    """A backend-selected graph: `pipeline['cuda'](...)`, `pipeline['python'](...)`."""
+    """A backend-selected graph: `pipeline['cuda'](...)`, `pipeline['python'](...)`.
 
-    def __init__(self, graph: GraphKernel, selector: object) -> None:
+    A receiver-flow method graph binds its receiver into the call
+    (`h.pipeline['cuda'](...)` -- the bracket on the bound form carries the
+    bound receiver the same way the bound call does).
+    """
+
+    def __init__(self, graph: GraphKernel, selector: object,
+                 instance: object = None) -> None:
         self._graph: GraphKernel = graph
+        self._instance: object = instance
         self._backend: str = ""
         self._device: Optional[int] = None
         if not isinstance(selector, str):
@@ -52,12 +59,14 @@ class _GraphCall:
 
     def __call__(self, *args: object, **kwargs: object) -> object:
         return self._graph._invoke(args, kwargs, nonblocking=False,
-                                   backend=self._backend, device=self._device)
+                                   backend=self._backend, device=self._device,
+                                   instance=self._instance)
 
     def launch(self, *args: object, **kwargs: object) -> Future:
         result: object = self._graph._invoke(args, kwargs, nonblocking=True,
                                              backend=self._backend,
-                                             device=self._device)
+                                             device=self._device,
+                                             instance=self._instance)
         if not isinstance(result, Future):
             raise RuntimeError("the graph's non-blocking launch answered no future")
         return result
@@ -66,11 +75,11 @@ class _GraphCall:
 class _BoundGraphMethod:
     """A method graph bound to its receiver: `obj.pipeline(...)`.
 
-    Reached through `GraphKernel.__get__`. The receiver is BINDING SYNTAX
-    only -- a graph node is a module-level kernel launched with graph
-    parameters, so the receiver never enters the plan and the bound form's
-    parameters are the graph's own. It carries `__self__` the way a python
-    `MethodType` does, so tests and callers can read what it bound.
+    Reached through `GraphKernel.__get__`. The receiver travels with every
+    call: a receiver-flow method graph feeds its body's `self.<kernel>`
+    nodes from it, and the executor packs the instance's members per call.
+    It carries `__self__` the way a python `MethodType` does, so tests and
+    callers can read what it bound.
     """
 
     def __init__(self, graph: GraphKernel, receiver: object) -> None:
@@ -83,15 +92,17 @@ class _BoundGraphMethod:
     def __call__(self, *args: object, **kwargs: object) -> object:
         backend, device = self._graph._probe()
         return self._graph._invoke(args, kwargs, nonblocking=False,
-                                   backend=backend, device=device)
+                                   backend=backend, device=device,
+                                   instance=self.__self__)
 
     def launch(self, *args: object, **kwargs: object) -> Future:
         backend, device = self._graph._probe()
         result: object = self._graph._invoke(args, kwargs, nonblocking=True,
-                                             backend=backend, device=device)
+                                             backend=backend, device=device,
+                                             instance=self.__self__)
         if not isinstance(result, Future):
             raise RuntimeError("the graph's non-blocking launch answered no future")
         return result
 
     def __getitem__(self, item: object) -> "_GraphCall":
-        return _GraphCall(self._graph, item)
+        return _GraphCall(self._graph, item, self.__self__)

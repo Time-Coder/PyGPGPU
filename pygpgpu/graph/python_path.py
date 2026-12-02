@@ -24,10 +24,11 @@ def compile_body(raw_func: FunctionType, names: List[str]) -> CodeType:
     A module-level `exec` cannot carry a `return` ("'return' outside
     function"), but the graph's body is a FUNCTION body -- a body `return`
     is exactly how the author answers the call's values. The synthetic
-    function's parameters are `names` (the graph's own parameters, the
-    kernels the body calls, and the body's creations, in that order): every
-    name the body reads as a local is one of them, bound positionally by
-    `run_body`.
+    function's parameters are `names` (a method graph's receiver name first,
+    then the graph's own parameters, the kernels the body calls, and the
+    body's creations, in that order): every name the body reads as a local
+    is one of them, bound positionally by `run_body` -- the receiver from
+    the call's instance, the parameters from the call.
     """
     statements: List[ast.stmt] = _function_body(parse_kernel_body(raw_func))
     args: ast.arguments = ast.arguments(

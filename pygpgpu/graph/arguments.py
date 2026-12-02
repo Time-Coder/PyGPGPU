@@ -60,6 +60,13 @@ class ArgumentBinder:
         plan, frozen at build.
         """
         kernel_params: List[str] = _positional_params(kernel.raw_func)
+        if getattr(kernel, "_is_method", False):
+            # A method kernel reached through the receiver: its first
+            # parameter never passes through the call site (the executor
+            # binds the receiver's packed members for it), so the binding
+            # maps the call's arguments onto the remaining parameters.
+            kernel_params = [name for name in kernel_params
+                             if name != kernel._self_param]
         mapping: Dict[str, int] = {}
         consts: Dict[str, object] = {}
         created: Dict[str, str] = {}
