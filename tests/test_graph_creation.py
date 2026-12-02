@@ -50,6 +50,104 @@ def test_a_body_creation_flows_between_nodes(gpu_backend):
     np.testing.assert_array_equal(oracle, out)
 
 
+def test_a_runtime_branch_runs_the_taken_body_on_cuda(gpu_backend):
+    """`if flag:` decides on the DEVICE, per call, with no host round trip.
+
+    The condition value travels to the generated setter kernel
+    (`cudaGraphSetConditional`) as the call's own parameter, and the
+    conditional node reads it when the graph runs -- both calls here share
+    ONE executor and ONE instantiated graph; only the parameter changes.
+    The other backends refuse the plan by name, and the python oracle
+    (the body exec'd as written) answers the same numbers.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def fill_local(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    @graph
+    def pipeline(flag, out):
+        if flag:
+            fill_local[(4,)](out, 1.0)
+        else:
+            fill_local[(4,)](out, 2.0)
+
+    if gpu_backend in ("hip", "opencl"):
+        with pytest.raises(NotImplementedError, match="conditional graph nodes"):
+            pipeline[gpu_backend](np.int32(1), np.zeros(4, dtype=np.float32))
+        return
+
+    out = np.zeros(4, dtype=np.float32)
+    pipeline["cuda"](np.int32(1), out)
+    np.testing.assert_array_equal(out, np.full(4, 1.0, dtype=np.float32))
+
+    out2 = np.zeros(4, dtype=np.float32)
+    pipeline["cuda"](np.int32(0), out2)
+    np.testing.assert_array_equal(out2, np.full(4, 2.0, dtype=np.float32))
+
+    # One executor serves both calls (the signature is unchanged: the
+    # condition is a scalar parameter).
+    assert len(pipeline._executors) == 1
+
+    # The oracle agrees on both branches.
+    oracle = np.zeros(4, dtype=np.float32)
+    pipeline["python"](np.int32(1), oracle)
+    np.testing.assert_array_equal(oracle, out)
+    oracle2 = np.zeros(4, dtype=np.float32)
+    pipeline["python"](np.int32(0), oracle2)
+    np.testing.assert_array_equal(oracle2, out2)
+
+
+def test_the_spine_after_a_conditional_is_ordered(gpu_backend):
+    """A bare call after the `if` inherits the edge: the branch boundary orders.
+
+    The conditional joins the spine persistently -- the same reach a bare
+    call's self-wait gives -- so the launches after it read whichever
+    branch's writes, on the device exactly as the oracle's total order does.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def fill_local(out, v):
+        for i in range(out.shape[0]):
+            out[i] = v
+
+    @kernel
+    def scale_local(a, out):
+        for i in range(out.shape[0]):
+            out[i] = a[i] * 10.0
+
+    @graph
+    def pipeline(flag, out):
+        if flag:
+            fill_local[(4,)](out, 3.0)
+        scale_local[(4,)](out, out)
+
+    if gpu_backend in ("hip", "opencl"):
+        with pytest.raises(NotImplementedError, match="conditional graph nodes"):
+            pipeline[gpu_backend](np.int32(1), np.zeros(4, dtype=np.float32))
+        return
+
+    out = np.zeros(4, dtype=np.float32)
+    pipeline["cuda"](np.int32(1), out)
+    np.testing.assert_array_equal(out, np.full(4, 30.0, dtype=np.float32))
+
+    out2 = np.zeros(4, dtype=np.float32)
+    pipeline["cuda"](np.int32(0), out2)
+    np.testing.assert_array_equal(out2, np.zeros(4, dtype=np.float32))
+
+    oracle = np.zeros(4, dtype=np.float32)
+    pipeline["python"](np.int32(1), oracle)
+    np.testing.assert_array_equal(oracle, out)
+    oracle2 = np.zeros(4, dtype=np.float32)
+    pipeline["python"](np.int32(0), oracle2)
+    np.testing.assert_array_equal(oracle2, out2)
+
+
 def test_a_created_buffer_between_free_limbs_is_audited(gpu_backend):
     """A creation is a data flow: two limbs writing it with no order are refused.
 

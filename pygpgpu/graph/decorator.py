@@ -23,7 +23,7 @@ from ..kernel.decorator.devices import list_devices
 from .audit import audit, written_params_of
 from .build import BodyBuilder
 from .call_forms import _BoundGraphMethod, _GraphCall
-from .plan import GraphPlan
+from .plan import GraphConditional, GraphPlan
 from .python_path import compile_body, launch_body, run_body
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
@@ -270,8 +270,8 @@ class GraphKernel:
             # from the given index until a platform carries the extension.
             opencl_index = _opencl_graph_device_index(0 if device is None
                                                       else device)
-        for node in plan.nodes:
-            kernel: PyKernel = node.kernel
+        for node in self._all_kernel_nodes(plan):
+            kernel: PyKernel = node.kernel  # ty: ignore[unresolved-attribute]
             if _has_compiled_kernel(kernel, node, array_params, backend):
                 continue
             # The node's own positional arguments, in the kernel's declaration
@@ -283,19 +283,20 @@ class GraphKernel:
             signature_parameters = inspect.signature(kernel.raw_func).parameters
             values: List[object] = []
             for name in _positional_params(kernel.raw_func):
-                if name in node.arg_params:
-                    values.append(bound[node.arg_params[name]])
-                elif name in node.arg_created:
+                if name in node.arg_params:  # ty: ignore[unresolved-attribute]
+                    values.append(bound[node.arg_params[name]])  # ty: ignore[unresolved-attribute]
+                elif name in node.arg_created:  # ty: ignore[unresolved-attribute]
                     # A body creation: a fresh numpy array of the plan's
                     # frozen shape, exactly what the node's real launch
                     # would carry (the device buffer the executor binds is
                     # the same size).
-                    created: object = self._created_by_name(plan, node.arg_created[name])
+                    created: object = self._created_by_name(plan, node.arg_created[name])  # ty: ignore[unresolved-attribute]
                     values.append(np.zeros(created.shape,  # ty: ignore[unresolved-attribute]
                                            dtype=created.dtype))  # ty: ignore[unresolved-attribute]
-                elif name in node.arg_consts:
-                    values.append(node.arg_consts[name])
+                elif name in node.arg_consts:  # ty: ignore[unresolved-attribute]
+                    values.append(node.arg_consts[name])  # ty: ignore[unresolved-attribute]
                 else:
+                    values.append(signature_parameters[name].default)
                     values.append(signature_parameters[name].default)
             if backend == "opencl":
                 # The device must travel as the device selector (the kernel
@@ -315,6 +316,22 @@ class GraphKernel:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
         flags: List[bool] = self._array_flags or []
         return set(index for index, flag in enumerate(flags) if flag)
+
+    @staticmethod
+    def _all_kernel_nodes(plan: GraphPlan) -> "List[object]":
+        """Every kernel node the plan carries, outer and conditional bodies.
+
+        A branch may run on any call, so its nodes warm, bind and read back
+        exactly like the outer ones -- the executor walks the same lists.
+        """
+        nodes: List[object] = []
+        for node in plan.nodes:
+            if isinstance(node, GraphConditional):
+                for body in node.bodies:
+                    nodes.extend(body)
+            else:
+                nodes.append(node)
+        return nodes
 
     @staticmethod
     def _created_by_name(plan: GraphPlan, name: str) -> object:

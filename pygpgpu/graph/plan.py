@@ -81,6 +81,54 @@ class CreatedBuffer:
                 f"dtype={self.dtype})")
 
 
+class GraphConditional:
+    """A runtime `if` in a `@graph` body: one condition, one or two bodies.
+
+    Spelled `if flag:` over a graph parameter. The condition VALUE is set on
+    the device by a generated kernel upstream of the node (`cudaGraphSetConditional`
+    -- the handle travels to that kernel as an argument), so the branch the
+    launches take is decided per call, on the device, with no host round
+    trip. `bodies` carries the taken branch and (when the body spelled an
+    `else`) the else branch, each as a node list whose parents and tokens
+    are BODY-LOCAL: the body is its own little plan, audited and launched
+    as one. The node joins the spine persistently -- every node recorded
+    after the statement inherits an edge from it, the same reach a bare
+    call's self-wait gives -- so the branch boundary orders the arrays
+    across it, and the caller's arrays are written by whichever branch ran.
+    """
+
+    def __init__(self, name: str, condition_param: str,
+                 bodies: "List[List[GraphNode]]", parents: Set[int]) -> None:
+        self.name: str = name
+        self.condition_param: str = condition_param
+        self.bodies: List[List[GraphNode]] = bodies
+        self.parents: Set[int] = set(parents)
+        # The statement that spelled the condition names this node in the
+        # audit's refusals, the way a launch token does.
+        self.token: Optional[str] = None
+
+    def __repr__(self) -> str:
+        return (f"GraphConditional({self.name!r}, on={self.condition_param!r}, "
+                f"bodies={len(self.bodies)}, parents={sorted(self.parents)})")
+
+
+class _Recording:
+    """One walk context: the outer plan, or one conditional body's.
+
+    Nodes, the persistent set, the `with` scopes and the launch tokens are
+    per context: a body's edges are BODY-LOCAL node indexes (the body is its
+    own little plan, audited and launched as one), and a token bound inside
+    a branch is forgotten when the branch ends -- the branch may never run,
+    so a wait outside it would block forever.
+    """
+
+    def __init__(self) -> None:
+        self.nodes: List[object] = []
+        self.persistent: Set[int] = set()
+        self.scopes: List[Set[int]] = []
+        self.tokens: Dict[str, int] = {}
+
+
 class GraphPlan:
     """The node list and edge set of one `@graph` body, in creation order.
 

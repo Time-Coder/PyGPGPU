@@ -30,9 +30,10 @@ from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import parse_kernel_body
 from .arguments import ArgumentBinder
+from .branch_walk import _BranchWalkMixin
 from .creation import CreationRecorder, is_creation_call
 from .literals import LiteralFolder
-from .plan import CreatedBuffer, GraphNode, GraphPlan
+from .plan import CreatedBuffer, GraphNode, GraphPlan, _Recording
 from .vet import KernelVetMixin, _function_body
 
 
@@ -56,7 +57,7 @@ def _unwrap_slice(node: ast.expr) -> ast.expr:
     return node
 
 
-class BodyBuilder(KernelVetMixin):
+class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
     """Walks one `@graph` function's body, refusing or recording, statement by statement.
 
     The graph object owns one builder result per function (the plan is static);
@@ -72,13 +73,40 @@ class BodyBuilder(KernelVetMixin):
     _vetted: Set[int]
     _counts: Dict[str, int]
 
+    @property
+    def _nodes(self) -> List[object]:
+        """The top context's node list -- where `_record_call` records."""
+        return self._contexts[-1].nodes
+
+    @property
+    def _persistent(self) -> Set[int]:
+        """The top context's persistent set (mutable in place, so a property works)."""
+        return self._contexts[-1].persistent
+
+    @property
+    def _scopes(self) -> List[Set[int]]:
+        """The top context's `with` scope stack."""
+        return self._contexts[-1].scopes
+
+    @property
+    def _tokens(self) -> Dict[str, int]:
+        """The top context's launch tokens (a token cannot escape its body)."""
+        return self._contexts[-1].tokens
+
     def __init__(self, func: FunctionType, param_names: List[str]) -> None:
         self._func: FunctionType = func
         self._filename: str = getattr(func.__code__, "co_filename", "")
         self._param_indexes: Dict[str, int] = {name: index
                                                for index, name in enumerate(param_names)}
         self._literals: LiteralFolder = LiteralFolder(func, self._param_indexes)
-        self._nodes: List[GraphNode] = []
+        # The recording contexts: the outer plan first, one per conditional
+        # body as the walk descends into one. Nodes, the persistent set, the
+        # `with` scopes and the launch tokens are CONTEXT-LOCAL -- a body's
+        # edges are body-local indexes and a token bound in a branch cannot
+        # escape it (the branch may never run, so a wait outside would
+        # block forever). The properties below delegate to the TOP context,
+        # which is what makes every statement walk body-agnostic.
+        self._contexts: List[_Recording] = [_Recording()]
         # A body `return`'s answer: the graph parameters it named, in the
         # statement's order, and whether the statement spelled a tuple. The
         # walk stops at the return -- statements after it are unreachable
@@ -88,38 +116,34 @@ class BodyBuilder(KernelVetMixin):
         self._return_seen: bool = False
         self._stopped: bool = False
         self.kernels: Dict[str, PyKernel] = {}
-        # The persistent set: bare calls self-wait into it, and `fa.wait()` /
-        # `fa.result()` statements add their tokens to it. Every node recorded
-        # while a token is in this set inherits the edge -- that is what makes
-        # the bare-call chain and the statement waits reach everything after
-        # them. The scoped alternative is a `with` block (see `_scopes`).
-        self._persistent: Set[int] = set()
-        self._scopes: List[Set[int]] = []
-        self._tokens: Dict[str, int] = {}
         self._vetted: Set[int] = set()
+        # The node-name dedup: shared across contexts, so a kernel called in
+        # the outer plan and again in a branch body carries distinct names
+        # (`fill`, `fill#2`) in the audit's messages.
         self._counts: Dict[str, int] = {}
         # The body's own creations (`tmp = np.zeros(4, ...)`): the recorder
         # owns the tables, the binder reads the same dict LIVE (a creation
         # recorded before a call is visible to that call's binding, python's
-        # own order), and the plan carries the list at build's end. It reads
-        # `_tokens`, so it is built AFTER that table exists.
+        # own order), and the plan carries the list at build's end. Creations
+        # are SHARED across contexts: a buffer a branch body creates is the
+        # plan's own, visible to the nodes after the conditional too.
         self._creations: CreationRecorder = CreationRecorder(
             self._literals, self._param_indexes, self._tokens, self._refuse)
         self._created_index: Dict[str, object] = self._creations.created
         self._binder: ArgumentBinder = ArgumentBinder(
             self._literals, self._param_indexes, self._refuse,
             self._created_index)
-        self._created_index: Dict[str, object] = self._creations.created
 
     def build(self) -> GraphPlan:
         """The plan of the whole body: nodes in creation order, edges as declared."""
         statements: List[ast.stmt] = _body_statements(self._func)
         self._walk_body(statements)
-        if not self._nodes:
+        outer: List[object] = self._contexts[0].nodes
+        if not outer:
             self._refuse(statements[0],
                          f"'{self._func.__name__}' launches no kernel: a graph body "
                          f"launches at least one kernel")
-        plan: GraphPlan = GraphPlan(list(self._nodes), self._returned_params)
+        plan: GraphPlan = GraphPlan(list(outer), self._returned_params)  # ty: ignore[invalid-argument-type]
         plan.return_is_tuple = self._return_is_tuple
         created_list: List[CreatedBuffer] = []
         for created in self._creations.created.values():
@@ -187,55 +211,6 @@ class BodyBuilder(KernelVetMixin):
         """
         self._creations.walk_creation(statement)
 
-    def _walk_return(self, statement: ast.Return) -> None:
-        """A body `return` names graph parameters the caller gets back.
-
-        The values ARE the caller's own objects: an array graph parameter is
-        the array object the call passed, and the launches have written it in
-        place -- `return out` hands back the same object python's `return out`
-        would, with the launches' result inside. A tuple return carries
-        several parameters in the statement's order; a bare `return` (or
-        `return None`) answers None and still stops the walk, python's own
-        unreachable-code rule. Two refusals keep the boundary honest: a
-        VALUE expression (`return x + 1`) has no plan fact to travel in (the
-        nodes are launches, and no claim word is readable between them), and
-        a name that is not a graph parameter has nothing to hand back.
-
-        The walk STOPS here: every statement after the return is unreachable
-        python, and recording nodes python would never run would make the
-        device plan launch work the oracle skips -- so the builder marks the
-        stop and `_walk_body` honors it.
-        """
-        value: Optional[ast.expr] = statement.value
-        if value is None or (isinstance(value, ast.Constant)
-                             and value.value is None):
-            self._returned_params = []
-            self._stopped = True
-            return
-        names: List[str] = []
-        positions: List[ast.expr] = (list(value.elts)
-                                     if isinstance(value, ast.Tuple)
-                                     else [value])
-        is_tuple: bool = isinstance(value, ast.Tuple)
-        for position in positions:
-            if not isinstance(position, ast.Name):
-                self._refuse(position,
-                             "a graph body's return names the graph parameters "
-                             "it hands back: the values ARE the caller's arrays, "
-                             "written in place by the launches -- a computed "
-                             "expression has no plan fact to travel in")
-            name: str = position.id
-            if name not in self._param_indexes:
-                self._refuse(position,
-                             f"'{name}' is not a parameter of this graph: a return "
-                             f"hands back the graph's own arrays, written in place "
-                             f"by the launches")
-            names.append(name)
-        self._returned_params = names
-        self._return_is_tuple = is_tuple
-        self._return_seen = True
-        self._stopped = True
-
     def _walk_assignment(self, statement: ast.Assign) -> None:
         targets: List[ast.expr] = statement.targets
         if len(targets) != 1 or not isinstance(targets[0], ast.Name):
@@ -277,32 +252,6 @@ class BodyBuilder(KernelVetMixin):
             self._walk_body(statement.body)
         finally:
             self._scopes.pop()
-
-    def _walk_if(self, statement: ast.If) -> None:
-        """One branch of a build-time-decidable `if`: only the taken side is walked.
-
-        The topology is fixed per graph, so a branch whose condition the BUILD
-        cannot answer is refused -- but a LITERAL condition (`if True:`,
-        `if DEBUG:` over a module constant) is decidable right here, and the
-        untaken branches never reach the plan. This is the `for`-unrolling
-        contract's mirror: a literal `for` unrolls at build, a literal `if`
-        folds at build, and both keep the plan static with no runtime cost.
-        A runtime condition has no build-time answer; the refusal names the
-        graph-parameter spelling that WOULD carry it (conditional nodes are
-        their own feature, on the backends whose graph API has one).
-        """
-        condition: Optional[bool] = self._literal_bool(statement.test)
-        if condition is None:
-            self._refuse(statement.test,
-                         "a graph body's `if` needs a build-time-decidable "
-                         "condition: a literal or a module constant (`if "
-                         "DEBUG:`) -- a condition the build cannot answer "
-                         "changes the topology per call; pass the value as a "
-                         "graph parameter and branch in the kernels")
-        if condition:
-            self._walk_body(statement.body)
-        else:
-            self._walk_body(statement.orelse)
 
     def _literal_bool(self, node: ast.expr) -> Optional[bool]:
         """The truth of a build-time-decidable condition, or None (the folder's)."""

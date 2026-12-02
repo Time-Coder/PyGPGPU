@@ -19,7 +19,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .. import numpy as gnp
-from .plan import GraphPlan
+from .plan import GraphConditional, GraphPlan
 
 
 def _extent_source(node: object, name: str) -> "Optional[object]":
@@ -123,14 +123,21 @@ def _array_extents_from_values(plan: GraphPlan, param_names: List[str],
     pointer argument fed by it -- pointer-ness lives on the compiled layout,
     which the warm-up left in the kernel's cache; a parameter that only feeds
     scalars gets no buffer and never takes part in the copy rounds. The plan's
-    nodes must have `device_kernel` resolved BEFORE this runs.
+    nodes must have `device_kernel` resolved BEFORE this runs. A CONDITIONAL
+    body's nodes count: a branch may run on any call, so its arrays are
+    allocated (and read back) regardless of whether it did.
     """
     wanted: set = set()
     for node in plan.nodes:
-        device_kernel: object = node.device_kernel  # ty: ignore[unresolved-attribute]
-        for name, arg_info in device_kernel.args.items():  # ty: ignore[unresolved-attribute]
-            if arg_info.is_ptr and name in node.arg_params:
-                wanted.add(node.arg_params[name])
+        if isinstance(node, GraphConditional):
+            node_iterable: List[object] = [b for body in node.bodies for b in body]
+        else:
+            node_iterable = [node]
+        for walked in node_iterable:
+            device_kernel: object = walked.device_kernel  # ty: ignore[unresolved-attribute]
+            for name, arg_info in device_kernel.args.items():  # ty: ignore[unresolved-attribute]
+                if arg_info.is_ptr and name in walked.arg_params:  # ty: ignore[unresolved-attribute]
+                    wanted.add(walked.arg_params[name])  # ty: ignore[unresolved-attribute]
     extents: Dict[int, Tuple[int, np.dtype]] = {}
     for graph_index in sorted(wanted):
         value: object = values[graph_index]

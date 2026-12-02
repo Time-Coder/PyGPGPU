@@ -26,11 +26,11 @@
 from __future__ import annotations
 
 import ast
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Set, Tuple, Union
 
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import parse_kernel_body
-from .plan import GraphPlan
+from .plan import GraphConditional, GraphNode, GraphPlan
 
 
 def _root_names(target: ast.expr) -> Set[str]:
@@ -117,6 +117,24 @@ def param_io(kernel: PyKernel) -> "Tuple[Set[str], Set[str]]":
     return reads, writes
 
 
+def _nodes_of(plan: GraphPlan) -> "List[GraphNode]":
+    """The plan's nodes, conditionals flattened to (conditional, body_nodes) pairs.
+
+    The consumers below need every KERNEL node there is -- a conditional's
+    body nodes carry the same graph-parameter facts the outer ones do (they
+    warm, bind and read back identically), and the CONDITIONAL itself
+    carries the UNION of its bodies' IO for the outer reachability check.
+    """
+    flat: List[GraphNode] = []
+    for node in plan.nodes:
+        if isinstance(node, GraphConditional):
+            for body in node.bodies:
+                flat.extend(body)
+        else:
+            flat.append(node)
+    return flat
+
+
 def written_params_of(plan: GraphPlan) -> set:
     """The graph parameter indexes at least one node WRITES (the read-back set).
 
@@ -124,10 +142,12 @@ def written_params_of(plan: GraphPlan) -> set:
     facts are the source, so a parameter no node writes (or touches at all)
     never takes part in the copy-back round. A body CREATION is never in the
     set: its bytes live in the executor's own buffer between calls, and
-    nothing travels home to the caller.
+    nothing travels home to the caller. A CONDITIONAL body's writes count --
+    the branch may run on any call, so its arrays come home regardless of
+    whether it did.
     """
     written: set = set()
-    for node in plan.nodes:
+    for node in _nodes_of(plan):
         _reads: Set[str]
         writes: Set[str]
         _reads, writes = param_io(node.kernel)
@@ -135,6 +155,27 @@ def written_params_of(plan: GraphPlan) -> set:
             if kernel_param in writes:
                 written.add(graph_param)
     return written
+
+
+def _io_of_node(node: "Union[GraphNode, GraphConditional]") -> "Tuple[Set[str], Set[str]]":
+    """One node's (reads, writes) over the GRAPH's parameters and creations.
+
+    Retained for callers that want a conditional's IO as one union; the
+    outer audit attributes each body node's IO to the conditional's slot
+    instead (see `attribute` inside `audit`), which keeps the per-parameter
+    mappings exact.
+    """
+    if isinstance(node, GraphConditional):
+        reads: Set[str] = set()
+        writes: Set[str] = set()
+        for body_node in (body for body in node.bodies for body in body):
+            body_reads: Set[str]
+            body_writes: Set[str]
+            body_reads, body_writes = param_io(body_node.kernel)
+            reads |= body_reads
+            writes |= body_writes
+        return reads, writes
+    return param_io(node.kernel)
 
 
 def audit(plan: GraphPlan, array_flags: List[bool],
@@ -146,19 +187,29 @@ def audit(plan: GraphPlan, array_flags: List[bool],
     are skipped). The check runs per array: every node that WRITES it must
     reach every other node that touches it. A body CREATION is checked the
     same way under its own name -- it is a data flow between nodes exactly
-    like a parameter's array, only one the caller never sees.
+    like a parameter's array, only one the caller never sees. A CONDITIONAL
+    node carries the union of its bodies' IO (see `_io_of_node`), and each
+    body is audited separately as its own plan -- two branches are mutually
+    exclusive at runtime, so writes in different bodies never race.
     """
     # The per-array node sets: a graph parameter is keyed by its INDEX, a
     # creation by its NAME (the two never collide -- a creation name is
     # refused at build if it shadows a parameter).
     writes_by_array: Dict[object, List[int]] = {}
     touches_by_array: Dict[object, List[int]] = {}
-    io: List[Tuple[Set[str], Set[str]]] = [param_io(node.kernel)
-                                           for node in plan.nodes]
-    for index, node in enumerate(plan.nodes):
+
+    def attribute(node: GraphNode, index: int) -> None:
+        """Attribute one node's IO to the plan slot `index` (a body node's lands on its conditional).
+
+        The conditional joins the spine persistently -- everything before it
+        is its ancestor, everything after it its descendant -- so recording
+        each body node's touches against the CONDITIONAL's slot makes the
+        outer reachability check sound: the branch boundary orders the
+        arrays across it, whichever branch ran.
+        """
         reads: Set[str]
         writes: Set[str]
-        reads, writes = io[index]
+        reads, writes = param_io(node.kernel)
         for kernel_param, graph_param in node.arg_params.items():
             if not array_flags[graph_param]:
                 continue
@@ -171,6 +222,13 @@ def audit(plan: GraphPlan, array_flags: List[bool],
                 writes_by_array.setdefault(created_name, []).append(index)
             if kernel_param in reads:
                 touches_by_array.setdefault(created_name, []).append(index)
+
+    for index, node in enumerate(plan.nodes):
+        if isinstance(node, GraphConditional):
+            for body_node in (b for body in node.bodies for b in body):
+                attribute(body_node, index)
+            continue
+        attribute(node, index)
 
     for array in sorted(writes_by_array, key=str):
         array_name: str = (param_names[array] if isinstance(array, int)
@@ -214,3 +272,13 @@ def audit(plan: GraphPlan, array_flags: List[bool],
                     f"'{other_node.name}' also touches, and the graph declares no "
                     f"dependence ordering them: before '{other_node.name}' "
                     f"launches, declare the dependence with {hint}")
+
+    # Each conditional body is its own little plan: audited with the same
+    # rules over body-local edges. Two branches are mutually exclusive at
+    # runtime, so writes in different bodies never race and are never
+    # checked against each other.
+    for node in plan.nodes:
+        if not isinstance(node, GraphConditional):
+            continue
+        for body in node.bodies:
+            audit(GraphPlan(list(body), None), array_flags, param_names)

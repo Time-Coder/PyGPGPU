@@ -35,6 +35,27 @@ def _add_kernel_node(graph_id: int, params: CUDA_KERNEL_NODE_PARAMS,
     return node_id.value or 0
 
 
+def _add_conditional_node(graph_id: int, parent_ids: List[int],
+                          params: object) -> int:
+    """One conditional node through `cuGraphAddNode` (CUDA 12.4+).
+
+    `params` is the `CUgraphNodeParams` whose conditional member spells the
+    handle, the node type, the body count and the `phGraph_out` array CUDA
+    populates with the body graphs DURING the call -- the caller reads them
+    back out of that array afterwards and creates the bodies' nodes inside.
+    """
+    node_id: CUgraphNode = CUgraphNode()
+    graph: CUgraph = CUgraph(graph_id)
+    if parent_ids:
+        parents: Tuple[CUgraphNode, ...] = tuple(CUgraphNode(pid) for pid in parent_ids)
+        parents_array = (CUgraphNode * len(parents))(*parents)
+        CUDA.cuGraphAddNode(pointer(node_id), graph, parents_array,
+                            len(parents), params)
+    else:
+        CUDA.cuGraphAddNode(pointer(node_id), graph, None, 0, params)
+    return node_id.value or 0
+
+
 def _instantiate(graph_id: int) -> int:
     exec_id: CUgraphExec = CUgraphExec()
     CUDA.cuGraphInstantiateWithFlags(pointer(exec_id), CUgraph(graph_id), 0)

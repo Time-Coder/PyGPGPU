@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ... import numpy as gnp
 from ...futures import Future
-from ...graph.plan import GraphPlan
+from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout, _host_pointer,
@@ -115,6 +115,12 @@ class GraphExecHIP:
     def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
                  array_params: set) -> None:
+        if any(isinstance(node, GraphConditional) for node in plan.nodes):
+            raise NotImplementedError(
+                "a runtime `if` in a graph body needs conditional graph nodes: "
+                "only cuda carries them (CUDA 12.4+'s cuGraphAddNode) -- hip's "
+                "graph API has no conditional node, and neither does opencl's "
+                "command buffer")
         self.plan: "GraphPlan" = plan
         self.context: Context = context
         self._graph: int = 0

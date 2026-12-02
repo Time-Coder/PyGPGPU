@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 from ... import numpy as gnp
 from ...futures import Future
-from ...graph.plan import GraphPlan
+from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import _deferred_workers, graph_index_of
 from ..driver import CL
 from ..driver.cltypes import cl_event
@@ -64,6 +64,12 @@ class GraphExecOpenCL:
     def __init__(self, plan: GraphPlan, context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
                  array_params: set) -> None:
+        if any(isinstance(node, GraphConditional) for node in plan.nodes):
+            raise NotImplementedError(
+                "a runtime `if` in a graph body needs conditional graph nodes: "
+                "only cuda carries them (CUDA 12.4+'s cuGraphAddNode) -- opencl's "
+                "command buffer has no conditional command, and neither does "
+                "hip's graph API")
         self.plan: GraphPlan = plan
         self.context: Context = context
         self._first_values: Tuple[object, ...] = first_values

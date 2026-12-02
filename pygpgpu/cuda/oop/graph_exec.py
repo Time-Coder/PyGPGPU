@@ -35,99 +35,20 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ..driver import CUDA
-from ..driver.cuinfo_sig_graph import CUDA_KERNEL_NODE_PARAMS
-from ...graph.plan import GraphPlan
+from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout, _host_pointer,
                                _scalar_slot, graph_index_of)
-from .buffer import Buffer
+from .graph_base import GraphBuffer, _NodeBinding, _dispatch_of
 from .context import Context
 from .stream import Stream
 from ... import numpy as gnp
 from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
+from .graph_conditional import _ConditionalBind, _ConditionalGraphMixin
 
 
-def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[int, int, int],
-                                                                        Tuple[int, int, int]]:
-    """The (grid, block) triple a node's bracket names, CUDA's pair spelling.
-
-    The graph freezes the launch geometry, so a node's bracket is REQUIRED --
-    the automatic-size machinery reads argument shapes per call, and a shape
-    that changed between calls would either refuse or silently launch the old
-    grid. The graph path demands the bracket be spelled in the body.
-    """
-    if work_sizes is None:
-        raise ValueError(
-            f"the graph node launching '{kernel.raw_func.__name__}' carries no "
-            f"work-size bracket: a graph freezes the launch geometry, so every "
-            f"kernel call inside a @graph body spells one "
-            f"(`kernel[(blocks, threads)](...)`) or "
-            f"`kernel[total](...)` for a bare item count")
-    sizes: object = work_sizes
-    if isinstance(sizes, int) or (isinstance(sizes, tuple) and len(sizes) == 1):
-        # A bare item count: one thread per item, matching the plain path's
-        # spelling (blocks = total, threads = 1).
-        total: int = int(sizes[0]) if isinstance(sizes, tuple) else int(sizes)
-        return (total, 1, 1), (1, 1, 1)
-    if not isinstance(sizes, tuple):
-        raise ValueError(f"the bracket {sizes!r} is not a work size")
-    if len(sizes) == 2 and all(isinstance(part, int) for part in sizes):
-        blocks: int = int(sizes[0])
-        threads: int = int(sizes[1])
-        return (blocks, 1, 1), (threads, 1, 1)
-    raise ValueError(
-        f"the bracket {sizes!r} is not a graph launch shape: a graph node takes "
-        f"`[total]` or `[(blocks, threads)]`")
-
-
-class GraphBuffer:
-    """A device buffer owned by a graph for its whole lifetime.
-
-    Not a pool buffer: `context.get_buffer` hands out blocks a launch releases
-    on completion, and a graph's baked pointers must survive between calls.
-    The backing `Buffer` is created directly and never returned to the pool.
-    The buffer's `_host_ptr` is re-bound per call (`set_data` does it for the
-    upload; `bind_data` for a read-only argument), which is what points the
-    device-to-host copy of the read-back round at the right array.
-    """
-
-    def __init__(self, context: Context, nbytes: int) -> None:
-        self.buffer: Buffer = context.create_buffer(nbytes)
-        self.nbytes: int = nbytes
-
-
-class _NodeBinding:
-    """One node's per-call binding state: the slots the parameters point at.
-
-    `kernel_params` is rebuilt per call (the driver copies the array's
-    contents at update time); `scalar_slots` and `array_slots` are the stable
-    storage the pointers name -- the ctypes objects live as long as this
-    binding does, which is as long as the graph does.
-    """
-
-    def __init__(self) -> None:
-        self.scalar_order: List[Tuple[str, object, Optional[int]]] = []
-        self.array_order: List[Tuple[str, GraphBuffer]] = []
-        # The PERSISTENT c_void_p objects whose addresses the parameter array
-        # holds: a `cast(pointer(c_void_p(...)), c_void_p)` built inline dies
-        # at the end of the expression, leaving every pointer in the array
-        # dangling -- the illegal-address launch this class existed to avoid.
-        # The device pointer of each array slot and each scalar slot lives on
-        # this list for the graph's lifetime.
-        self.pointers: List[object] = []
-        self.params: CUDA_KERNEL_NODE_PARAMS = CUDA_KERNEL_NODE_PARAMS()
-        self.params.extra = None
-        self.params.sharedMemBytes = 0
-        # The pointer array the LAST SetParams (or Add) baked must stay alive:
-        # the driver reads it during the update call only, but ctypes would
-        # free an unreferenced array the moment the call returns, and the NEXT
-        # call's rebuild would be too late if this binding's params struct is
-        # the one the graph's baked state points through.
-        self.param_array: Optional[object] = None
-
-
-class GraphExecCUDA:
+class GraphExecCUDA(_ConditionalGraphMixin):
     """One instantiated CUDA graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -136,7 +57,8 @@ class GraphExecCUDA:
     call's arrays freeze the per-parameter byte counts: a later call with a
     differently-sized array is a signature change and re-instantiates (the
     decorator's cache keys on the signature, so it builds a new executor
-    instead of reaching this one).
+    instead of reaching this one). Runtime conditionals (`if flag:`)
+    materialize through the `_ConditionalGraphMixin` half.
     """
 
     def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
@@ -156,7 +78,7 @@ class GraphExecCUDA:
         self._graph: int = 0
         self._exec: int = 0
         self._nodes: List[int] = []
-        self._bindings: List[_NodeBinding] = []
+        self._bindings: List[Optional[_NodeBinding]] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
         # The body's own creations (`tmp = np.zeros(4, ...)`): name -> the
         # graph-lifetime buffer the executor allocated for it, sized by the
@@ -165,8 +87,14 @@ class GraphExecCUDA:
         self._created_buffers: Dict[str, GraphBuffer] = {}
         self._created_by_name: Dict[str, object] = {
             created.name: created for created in plan.created}
+        # The runtime conditionals (`if flag:`): one entry per conditional,
+        # carrying the handle, the generated condition-setter node's binding
+        # and every body's node bindings (see `_ConditionalBind`).
+        self._conditionals: List[_ConditionalBind] = []
         self._written_by: set = written_params
         self._array_params: set = array_params
+        self._param_names: List[str] = param_names
+        self._first_values: Tuple[object, ...] = first_values
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, np.dtype]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -174,8 +102,19 @@ class GraphExecCUDA:
 
     def _resolve_device_kernels(self) -> None:
         """Resolve every node's compiled oop Kernel before anything else reads it."""
-        for node in self.plan.nodes:
+        for node in self._all_kernel_nodes():
             node.device_kernel: object = self._device_kernel(node)
+
+    def _all_kernel_nodes(self) -> "List[object]":
+        """Every kernel node: the outer ones plus each conditional body's."""
+        nodes: List[object] = []
+        for node in self.plan.nodes:
+            if isinstance(node, GraphConditional):
+                for body in node.bodies:
+                    nodes.extend(body)
+            else:
+                nodes.append(node)
+        return nodes
 
     def invoke(self, values: Tuple[object, ...], nonblocking: bool) -> object:
         """One graph call: update, upload, launch, read back, answer a Future.
@@ -234,6 +173,12 @@ class GraphExecCUDA:
         id_by_index: Dict[int, int] = {}
         self._nodes = []
         for index, node in enumerate(self.plan.nodes):
+            if isinstance(node, GraphConditional):
+                node_id: int = self._add_conditional(node, id_by_index)
+                id_by_index[index] = node_id
+                self._nodes.append(node_id)
+                self._bindings.append(None)
+                continue
             parent_ids: List[int] = [id_by_index[parent]
                                      for parent in sorted(node.parents)]
             binding: _NodeBinding = _NodeBinding()
@@ -248,7 +193,7 @@ class GraphExecCUDA:
             for name, arg_info in device_kernel.args.items():
                 if not arg_info.is_ptr:
                     slot: object = _scalar_slot(arg_info.base_type_str)
-                    source_array: Optional[int] = _extent_source(node, name)
+                    source_array: Optional[object] = _extent_source(node, name)
                     binding.scalar_order.append((name, slot, source_array))
                     holder: object = pointer(slot)
                     binding.pointers.append(holder)
@@ -325,13 +270,32 @@ class GraphExecCUDA:
         The whole graph is ONE enqueue: the upload round runs before it (gnp
         arrays already on the device skip it), the read-back round is queued
         behind it on the same stream, so a future attached to this stream's
-        completion settles after every copy has landed.
+        completion settles after every copy has landed. A conditional's
+        bodies participate fully: the setter node's value slot is filled
+        from the condition parameter, and every body node's params are
+        updated the same way the outer nodes' are (their SetParams names
+        the nested node handles, which belong to the graph the exec was
+        instantiated from).
         """
         context = self.context
         context.make_current()
         uploaded: Dict[int, object] = {}
         self._stream: Stream = stream
+        # The setter nodes first: the condition value the branch reads is
+        # this call's, filled from the graph parameter and updated on the
+        # setter node before the launch.
+        for bind in self._conditionals:
+            _fill_scalar(bind.value_slot, values[bind.param_index])
+            CUDA.cuGraphExecKernelNodeSetParams_v2(self._exec, bind.setter_id,
+                                                   pointer(bind.setter_params))
         for index, node in enumerate(self.plan.nodes):
+            if isinstance(node, GraphConditional):
+                self._update_conditional_bodies(node,
+                                                self._conditionals[
+                                                    self._conditional_ordinal(
+                                                        node, index)],
+                                                values, uploaded)
+                continue
             binding: _NodeBinding = self._bindings[index]
             kernel_params: List[c_void_p] = []
             for name, slot, source_array in binding.scalar_order:
@@ -380,7 +344,9 @@ class GraphExecCUDA:
         CUDA.cuGraphLaunch(self._exec, stream.id)
         # The read-back round: every array at least one node WRITES comes home
         # once, behind the launch on the SAME stream -- a completion attached
-        # to the stream therefore covers the copies too.
+        # to the stream therefore covers the copies too. A CONDITIONAL body's
+        # writes count (the branch may run on any call), which is what
+        # `written_params_of` already carries.
         for graph_index, buffer in self._array_buffers.items():
             if graph_index not in self._written_by:
                 continue

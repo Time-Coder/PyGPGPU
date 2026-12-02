@@ -37,15 +37,124 @@ _CONSTANT_ARRAY = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
 
 
 def test_a_branch_is_refused():
+    """A runtime `if` over a NON-parameter is refused; bare-parameter takes the node path.
+
+    The runtime spelling reads its condition from a graph parameter the call
+    supplies; `not` and comparisons would need device code the plan does not
+    carry, so they are refused with the bare-name spelling.
+    """
     @graph
     def pipeline(x, out, flag):
-        if flag:
+        if not flag:
             fill[(4,)](out)
         copy[(4,)](x, out)
 
-    with pytest.raises(SyntaxError, match="build-time-decidable"):
+    with pytest.raises(SyntaxError, match="bare graph parameter"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32),
               np.float32(1.0))
+
+    @graph
+    def unknown(x, out, flag):
+        if mystery:  # ty: ignore[unresolved-reference]
+            fill[(4,)](out)
+
+    with pytest.raises(SyntaxError, match="not a parameter of this graph"):
+        _plan(unknown, np.zeros(4, np.float32), np.zeros(4, np.float32),
+              np.float32(1.0))
+
+
+def test_a_runtime_branch_records_both_bodies():
+    """`if flag:` over a graph parameter records a conditional node.
+
+    The condition value is set on the device by a generated kernel upstream
+    of the node, so the branch the launches take is decided per call with no
+    host round trip. The node joins the spine persistently, and each branch
+    is its own little plan (body-local edges and tokens).
+    """
+    @kernel
+    def fill_two(out):
+        for i in range(out.shape[0]):
+            out[i] = 2.0
+
+    @graph
+    def both(flag, out):
+        if flag:
+            fill[(4,)](out)
+        else:
+            fill_two[(4,)](out)
+
+    plan: GraphPlan = _plan(both, np.int32(1), np.zeros(4, np.float32))
+    conditional: object = plan.nodes[0]
+    assert conditional.name == "if#1"
+    assert conditional.condition_param == "flag"
+    assert len(conditional.bodies) == 2
+    assert [node.name for node in conditional.bodies[0]] == ["fill"]
+    assert [node.name for node in conditional.bodies[1]] == ["fill_two"]
+    # The spine self-wait applies to the node, the same reach a bare call gives.
+    assert plan.nodes[0].parents == set()
+
+
+def test_a_runtime_if_without_else_carries_one_body():
+    @graph
+    def single(flag, out):
+        if flag:
+            fill[(4,)](out)
+
+    plan: GraphPlan = _plan(single, np.int32(1), np.zeros(4, np.float32))
+    assert len(plan.nodes[0].bodies) == 1
+
+
+def test_a_runtime_elif_is_refused():
+    """One branch pair is what the executors carry; a chained `elif` refuses."""
+    @graph
+    def chained(flag, out):
+        if flag:
+            fill[(4,)](out)
+        elif True:
+            fill[(4,)](out)
+
+    with pytest.raises(SyntaxError, match="runtime `elif`"):
+        _plan(chained, np.int32(1), np.zeros(4, np.float32))
+
+
+def test_a_nested_runtime_if_is_refused():
+    """One level of branches; a runtime `if` inside a body refuses."""
+    @graph
+    def nested(flag, out):
+        if flag:
+            if flag:
+                fill[(4,)](out)
+
+    with pytest.raises(SyntaxError, match="cannot nest inside a conditional body"):
+        _plan(nested, np.int32(1), np.zeros(4, np.float32))
+
+
+def test_a_token_cannot_escape_its_branch():
+    """A token bound inside a branch is body-local: waiting it outside refuses.
+
+    The branch may never run, so a wait outside it would block forever --
+    the context's token table dies with the branch.
+    """
+    @graph
+    def escape(flag, out):
+        if flag:
+            fa = fill[(4,)].launch(out)
+        fa.wait()
+
+    with pytest.raises(SyntaxError, match="is not a launch token"):
+        _plan(escape, np.int32(1), np.zeros(4, np.float32))
+
+
+def test_a_return_inside_a_branch_is_refused():
+    """The call's answer cannot depend on a branch that may never run."""
+    @graph
+    def answering(flag, out):
+        if flag:
+            fill[(4,)](out)
+            return out
+
+    with pytest.raises(SyntaxError, match="return inside a runtime"):
+        _plan(answering, np.int32(1), np.zeros(4, np.float32))
 
 
 def test_a_literal_branch_folds_at_build():
