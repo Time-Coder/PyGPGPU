@@ -57,8 +57,21 @@ class GraphPlan:
     node), so no cycle check is needed -- the spelling cannot build a cycle.
     """
 
-    def __init__(self, nodes: List[GraphNode]) -> None:
+    def __init__(self, nodes: List[GraphNode],
+                 returned_params: Optional[List[str]] = None) -> None:
         self.nodes: List[GraphNode] = nodes
+        # The graph parameters a body `return` statement named, in the
+        # statement's own order (`return out` carries one, `return a, b`
+        # carries two). The caller's answer rebuilds the tuple spelling from
+        # these names; an array graph parameter IS the caller's own object,
+        # so the return hands back what the launches wrote -- python's
+        # identity semantics, with nothing copied. A bare `return` carries
+        # the empty list and answers None.
+        self.returned_params: List[str] = list(returned_params or [])
+        # Whether the winning `return` spelled a tuple (`return a, b`), which
+        # decides the shape of the call's answer exactly as it decides a
+        # python function's.
+        self.return_is_tuple: bool = False
 
     def children(self) -> List[Set[int]]:
         """The edge set inverted: the direct descendants of each node."""

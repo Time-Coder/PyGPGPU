@@ -81,6 +81,15 @@ class BodyBuilder(KernelVetMixin):
         self._binder: ArgumentBinder = ArgumentBinder(
             self._literals, self._param_indexes, self._refuse)
         self._nodes: List[GraphNode] = []
+        # A body `return`'s answer: the graph parameters it named, in the
+        # statement's order, and whether the statement spelled a tuple. The
+        # walk stops at the return -- statements after it are unreachable
+        # python, and the device plan must not launch work the oracle skips.
+        self._returned_params: List[str] = []
+        self._return_is_tuple: bool = False
+        self._return_seen: bool = False
+        self._stopped: bool = False
+        self._return_seen: bool = False
         self.kernels: Dict[str, PyKernel] = {}
         # The persistent set: bare calls self-wait into it, and `fa.wait()` /
         # `fa.result()` statements add their tokens to it. Every node recorded
@@ -101,12 +110,19 @@ class BodyBuilder(KernelVetMixin):
             self._refuse(statements[0],
                          f"'{self._func.__name__}' launches no kernel: a graph body "
                          f"launches at least one kernel")
-        return GraphPlan(list(self._nodes))
+        plan: GraphPlan = GraphPlan(list(self._nodes), self._returned_params)
+        plan.return_is_tuple = self._return_is_tuple
+        return plan
 
     # ---------- statements ----------
 
     def _walk_body(self, statements: List[ast.stmt]) -> None:
         for statement in statements:
+            if self._stopped:
+                # Statements after a body `return` are unreachable python: the
+                # walk stops, and the plan records no node the oracle would
+                # never run.
+                return
             self._walk_statement(statement)
 
     def _walk_statement(self, statement: ast.stmt) -> None:
@@ -137,14 +153,61 @@ class BodyBuilder(KernelVetMixin):
                          "a graph body cannot loop on a runtime condition: the topology "
                          "is fixed per graph")
         elif isinstance(statement, ast.Return):
-            self._refuse(statement,
-                         "a graph body returns nothing: results travel through the "
-                         "output arrays the caller passed")
+            self._walk_return(statement)
         else:
             self._refuse(statement,
                          "a graph body's statements are kernel launches, token bindings "
                          "(`fa = kernel.launch(...)`), token waits, `with` joins and "
                          "literal `for` loops")
+
+    def _walk_return(self, statement: ast.Return) -> None:
+        """A body `return` names graph parameters the caller gets back.
+
+        The values ARE the caller's own objects: an array graph parameter is
+        the array object the call passed, and the launches have written it in
+        place -- `return out` hands back the same object python's `return out`
+        would, with the launches' result inside. A tuple return carries
+        several parameters in the statement's order; a bare `return` (or
+        `return None`) answers None and still stops the walk, python's own
+        unreachable-code rule. Two refusals keep the boundary honest: a
+        VALUE expression (`return x + 1`) has no plan fact to travel in (the
+        nodes are launches, and no claim word is readable between them), and
+        a name that is not a graph parameter has nothing to hand back.
+
+        The walk STOPS here: every statement after the return is unreachable
+        python, and recording nodes python would never run would make the
+        device plan launch work the oracle skips -- so the builder marks the
+        stop and `_walk_body` honors it.
+        """
+        value: Optional[ast.expr] = statement.value
+        if value is None or (isinstance(value, ast.Constant)
+                             and value.value is None):
+            self._returned_params = []
+            self._stopped = True
+            return
+        names: List[str] = []
+        positions: List[ast.expr] = (list(value.elts)
+                                     if isinstance(value, ast.Tuple)
+                                     else [value])
+        is_tuple: bool = isinstance(value, ast.Tuple)
+        for position in positions:
+            if not isinstance(position, ast.Name):
+                self._refuse(position,
+                             "a graph body's return names the graph parameters "
+                             "it hands back: the values ARE the caller's arrays, "
+                             "written in place by the launches -- a computed "
+                             "expression has no plan fact to travel in")
+            name: str = position.id
+            if name not in self._param_indexes:
+                self._refuse(position,
+                             f"'{name}' is not a parameter of this graph: a return "
+                             f"hands back the graph's own arrays, written in place "
+                             f"by the launches")
+            names.append(name)
+        self._returned_params = names
+        self._return_is_tuple = is_tuple
+        self._return_seen = True
+        self._stopped = True
 
     def _walk_assignment(self, statement: ast.Assign) -> None:
         targets: List[ast.expr] = statement.targets

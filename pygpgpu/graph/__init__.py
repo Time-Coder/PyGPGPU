@@ -16,6 +16,7 @@ two executions of the same declared DAG. Device launching (cuda/hip, via the
 cuGraph*/hipGraph* driver layer) lands as the next step; the other backends
 have no graph API and refuse by name.
 """
+from .call_forms import _BoundGraphMethod, _GraphCall
 from .decorator import GraphKernel, graph
 
 __all__ = [

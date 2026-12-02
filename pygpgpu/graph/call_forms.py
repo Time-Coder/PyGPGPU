@@ -1,0 +1,97 @@
+# The call forms of a @graph object: the backend bracket, the bound method.
+#
+# `pipeline['cuda'](...)` selects the backend a device launch needs and
+# `pipeline['python'](...)` the oracle; a method graph's `__get__` answers a
+# `_BoundGraphMethod`, whose receiver is binding syntax only. Both forms
+# delegate to `GraphKernel._invoke` -- this module spells the SELECTION, the
+# invocation path and its return-value rebuild live on the decorator.
+from __future__ import annotations
+
+from typing import List, Optional, TYPE_CHECKING
+
+from ..futures import Future
+from .selection import _opencl_device_index_for
+
+if TYPE_CHECKING:
+    from .decorator import GraphKernel
+
+
+class _GraphCall:
+    """A backend-selected graph: `pipeline['cuda'](...)`, `pipeline['python'](...)`."""
+
+    def __init__(self, graph: GraphKernel, selector: object) -> None:
+        self._graph: GraphKernel = graph
+        self._backend: str = ""
+        self._device: Optional[int] = None
+        if not isinstance(selector, str):
+            raise ValueError(
+                "a graph has no work size of its own: the brackets belong to the "
+                "kernel calls inside the body")
+        parts: List[str] = selector.split(":", 1)
+        if parts[0] == "python":
+            self._backend = "python"
+            return
+        if parts[0] in ("cuda", "hip"):
+            self._backend = parts[0]
+            if len(parts) == 2:
+                self._device = int(parts[1])
+            return
+        if parts[0] in ("opencl", "ocl", "cl"):
+            self._backend = "opencl"
+            if len(parts) == 2:
+                # The suffix is the flat cross-platform device index (the
+                # numbering `list_devices` spells) or a name substring; both
+                # resolve to one Device, and the graph records on its
+                # platform's runtime.
+                self._device = _opencl_device_index_for(parts[1])
+            return
+        raise ValueError(
+            f"'{selector}' has no graph API: a graph launches on cuda, hip or "
+            f"opencl (the cl_khr_command_buffer extension), or runs serially "
+            f"on 'python'")
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        return self._graph._invoke(args, kwargs, nonblocking=False,
+                                   backend=self._backend, device=self._device)
+
+    def launch(self, *args: object, **kwargs: object) -> Future:
+        result: object = self._graph._invoke(args, kwargs, nonblocking=True,
+                                             backend=self._backend,
+                                             device=self._device)
+        if not isinstance(result, Future):
+            raise RuntimeError("the graph's non-blocking launch answered no future")
+        return result
+
+
+class _BoundGraphMethod:
+    """A method graph bound to its receiver: `obj.pipeline(...)`.
+
+    Reached through `GraphKernel.__get__`. The receiver is BINDING SYNTAX
+    only -- a graph node is a module-level kernel launched with graph
+    parameters, so the receiver never enters the plan and the bound form's
+    parameters are the graph's own. It carries `__self__` the way a python
+    `MethodType` does, so tests and callers can read what it bound.
+    """
+
+    def __init__(self, graph: GraphKernel, receiver: object) -> None:
+        self._graph: GraphKernel = graph
+        self.__self__: object = receiver
+
+    def __repr__(self) -> str:
+        return f"<bound graph {self._graph._name} of {self.__self__!r}>"
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        backend, device = self._graph._probe()
+        return self._graph._invoke(args, kwargs, nonblocking=False,
+                                   backend=backend, device=device)
+
+    def launch(self, *args: object, **kwargs: object) -> Future:
+        backend, device = self._graph._probe()
+        result: object = self._graph._invoke(args, kwargs, nonblocking=True,
+                                             backend=backend, device=device)
+        if not isinstance(result, Future):
+            raise RuntimeError("the graph's non-blocking launch answered no future")
+        return result
+
+    def __getitem__(self, item: object) -> "_GraphCall":
+        return _GraphCall(self._graph, item)

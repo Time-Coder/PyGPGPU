@@ -306,6 +306,51 @@ def test_a_literal_branch_folds_on_the_device(gpu_backend):
     np.testing.assert_array_equal(out, x + 1.0)
 
 
+def test_a_return_answers_the_callers_own_object(gpu_backend):
+    """A body `return out` hands back the array the launches wrote.
+
+    The values ARE the caller's own objects: the executor's read-back round
+    pulls the launches' writes home (or marks a gnp array device-written),
+    and the blocking call rebuilds the return statement's shape from the
+    plan -- the identity python's `return out` gives, with nothing copied.
+    The non-blocking spelling answers a Future whose `.result()` is the join.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @graph
+    def pipeline(x, out):
+        add[(4,)](x, out)
+        return out
+
+    x = np.arange(4, dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    answer = pipeline[gpu_backend](x, out)
+    assert answer is out
+    np.testing.assert_array_equal(out, x + 1.0)
+
+    @graph
+    def two(x, a, b):
+        add[(4,)](x, a)
+        add[(4,)](a, b)
+        return a, b
+
+    a = np.zeros(4, dtype=np.float32)
+    b = np.zeros(4, dtype=np.float32)
+    first, second = two[gpu_backend](x, a, b)
+    assert first is a and second is b
+    np.testing.assert_array_equal(a, x + 1.0)
+    np.testing.assert_array_equal(b, x + 2.0)
+
+    # A bare return answers None, the value python's own bare return gives.
+    @graph
+    def bare(out):
+        fill[(4,)](out)
+        return
+
+    assert bare[gpu_backend](np.zeros(4, dtype=np.float32)) is None
+
+
 def test_a_constant_scalar_argument_reaches_the_device(gpu_backend):
     """A build-time scalar argument travels from the plan's snapshot, not a parameter.
 

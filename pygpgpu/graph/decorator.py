@@ -9,7 +9,6 @@
 # tokens are real futures and the waits are real blocking joins.
 from __future__ import annotations
 
-import ast
 import inspect
 from types import CodeType, FunctionType
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING, cast
@@ -21,14 +20,30 @@ from ..image import Image
 from ..kernel import PyKernel
 from ..kernel.decorator.binding import _bind_arguments
 from ..kernel.decorator.devices import list_devices
-from ..kernel.translator.source_text import parse_kernel_body
 from .audit import audit, written_params_of
-from .build import BodyBuilder, _function_body
+from .build import BodyBuilder
+from .call_forms import _BoundGraphMethod, _GraphCall
 from .plan import GraphPlan
-from .selection import (_has_compiled_kernel, _opencl_device_index_for,
-                        _opencl_flat_devices, _opencl_graph_device_index,
-                        _signature_of, _signature_of_frozen)
+from .python_path import compile_body, launch_body, run_body
+from .selection import (_has_compiled_kernel, _opencl_flat_devices,
+                        _opencl_graph_device_index, _signature_of,
+                        _signature_of_frozen)
 from .vet import _positional_params
+
+
+def graph(func: FunctionType) -> GraphKernel:
+    """Decorate a function whose body is a fixed DAG of kernel launches.
+
+    Inside the body: bare calls chain in python's order (each also waits for
+    everything declared before it, so a plain sequential body is a linear
+    chain); `fa = kernel.launch(...)` starts a parallel limb and binds a token;
+    `fa.wait()` / `fa.result()` make every following launch depend on `fa`;
+    `with fa, fb:` scopes that dependence to the block; a literal `for`
+    unrolls; a build-time-decidable `if` folds. The plan is built and audited
+    once -- the audit refuses a graph whose declared edges miss an ordering
+    its arrays require.
+    """
+    return GraphKernel(func)
 
 if TYPE_CHECKING:
     from ..cuda.oop.graph_exec import GraphExecCUDA
@@ -167,14 +182,31 @@ class GraphKernel:
                                                     skip_first=self._is_method)
         # The plan and the audit run on EVERY backend: a shape the device would
         # refuse is refused here too, before the body executes anything.
-        self._plan_for(bound)
+        plan: GraphPlan = self._plan_for(bound)
         if backend == "python":
             if nonblocking:
                 return self._launch_python(bound)
             return self._run_python(bound)
         executor: "GraphExecCUDA" = cast("GraphExecCUDA",
                                          self._executor_for(bound, backend, device))
-        return executor.invoke(bound, nonblocking)
+        future: object = executor.invoke(bound, nonblocking)
+        # A body `return` hands back the graph parameters it named: the values
+        # ARE the caller's own objects, and the executor's read-back round has
+        # already pulled the launches' writes home (or marked a gnp array
+        # device-written, whose next host read pulls the bytes). The
+        # non-blocking spelling answers the executor's Future -- `.result()`
+        # is the join, not the delivery, because the arrays travel through
+        # the caller's own references -- and the blocking spelling rebuilds
+        # the return statement's shape from the plan.
+        if nonblocking:
+            return future
+        if not plan.returned_params:
+            return None
+        values: List[object] = [bound[self._params.index(name)]
+                                for name in plan.returned_params]
+        if plan.return_is_tuple:
+            return tuple(values)
+        return values[0]
 
     def _executor_for(self, bound: Tuple[object, ...], backend: str,
                       device: Optional[int]) -> object:
@@ -364,137 +396,32 @@ class GraphKernel:
 
     # ---------- the python backend ----------
 
-    def _body_code(self) -> CodeType:
-        """The body compiled as a module: no argument binding, names from locals."""
-        if self._body_code_obj is None:
-            statements: List[ast.stmt] = _function_body(parse_kernel_body(self.raw_func))
-            module: ast.Module = ast.Module(body=statements, type_ignores=[])
-            filename: str = getattr(self.raw_func.__code__, "co_filename", "<graph>")
-            self._body_code_obj = compile(module, filename, "exec")
-        return self._body_code_obj
+    def _kernel_names(self) -> List[str]:
+        """The body's own parameter names followed by the kernels it calls."""
+        return list(self._params) + [name for name in self._kernel_map
+                                     if name not in self._params]
+
+    def _python_kernels(self) -> List[object]:
+        """Every kernel the body names, as its `["python"]` bracket, in name order."""
+        return [self._kernel_map[name]["python"] for name in self._kernel_map
+                if name not in self._params]
 
     def _run_python(self, bound: Tuple[object, ...]) -> object:
         """Run the body as written: serial kernels, real futures, real joins.
 
-        The kernel names are bound to their `["python"]` bracket: the graph's
-        serial run is the oracle, so the launches INSIDE it must be the
-        interpreter's too -- a bare kernel call would probe for a device and
-        run there, and the oracle would no longer be serial or device-free.
-        The tokens are real futures, so `wait`/`result` block and `with`
-        joins.
+        The launches inside the body are the interpreter's -- the oracle must
+        stay serial and device-free -- and a body `return` answers the call
+        natively, the value the plan's `returned_params` spell on the device
+        path. The compiled unit and the call live in `python_path.py`.
         """
-        namespace: Dict[str, object] = dict(zip(self._params, bound))
-        namespace.update({name: kernel["python"]
-                          for name, kernel in self._kernel_map.items()})
-        exec(self._body_code(), self.raw_func.__globals__,
-             namespace)  # noqa: S102 - the graph body itself
-        return None
+        if self._body_code_obj is None:
+            self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
+        return run_body(self.raw_func, self._body_code_obj, self._kernel_names(),
+                        bound, self._python_kernels())
 
     def _launch_python(self, bound: Tuple[object, ...]) -> Future:
-        from ..kernel.python_backend.frame import _pool
+        if self._body_code_obj is None:
+            self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
+        return launch_body(self.raw_func, self._body_code_obj,
+                           self._kernel_names(), bound, self._python_kernels())
 
-        future: Future = Future()
-
-        def run() -> None:
-            try:
-                future.set_result(self._run_python(bound))
-            except BaseException as error:
-                future.set_exception(error)
-
-        _pool().submit(run)
-        return future
-
-
-class _GraphCall:
-    """A backend-selected graph: `pipeline['cuda'](...)`, `pipeline['python'](...)`."""
-
-    def __init__(self, graph: GraphKernel, selector: object) -> None:
-        self._graph: GraphKernel = graph
-        self._backend: str = ""
-        self._device: Optional[int] = None
-        if not isinstance(selector, str):
-            raise ValueError(
-                "a graph has no work size of its own: the brackets belong to the "
-                "kernel calls inside the body")
-        parts: List[str] = selector.split(":", 1)
-        if parts[0] == "python":
-            self._backend = "python"
-            return
-        if parts[0] in ("cuda", "hip"):
-            self._backend = parts[0]
-            if len(parts) == 2:
-                self._device = int(parts[1])
-            return
-        if parts[0] in ("opencl", "ocl", "cl"):
-            self._backend = "opencl"
-            if len(parts) == 2:
-                # The suffix is the flat cross-platform device index (the
-                # numbering `list_devices` spells) or a name substring; both
-                # resolve to one Device, and the graph records on its
-                # platform's runtime.
-                self._device = _opencl_device_index_for(parts[1])
-            return
-        raise ValueError(
-            f"'{selector}' has no graph API: a graph launches on cuda, hip or "
-            f"opencl (the cl_khr_command_buffer extension), or runs serially "
-            f"on 'python'")
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        return self._graph._invoke(args, kwargs, nonblocking=False,
-                                   backend=self._backend, device=self._device)
-
-    def launch(self, *args: object, **kwargs: object) -> Future:
-        result: object = self._graph._invoke(args, kwargs, nonblocking=True,
-                                             backend=self._backend,
-                                             device=self._device)
-        if not isinstance(result, Future):
-            raise RuntimeError("the graph's non-blocking launch answered no future")
-        return result
-
-
-class _BoundGraphMethod:
-    """A method graph bound to its receiver: `obj.pipeline(...)`.
-
-    Reached through `GraphKernel.__get__`. The receiver is BINDING SYNTAX
-    only -- a graph node is a module-level kernel launched with graph
-    parameters, so the receiver never enters the plan and the bound form's
-    parameters are the graph's own. It carries `__self__` the way a python
-    `MethodType` does, so tests and callers can read what it bound.
-    """
-
-    def __init__(self, graph: GraphKernel, receiver: object) -> None:
-        self._graph: GraphKernel = graph
-        self.__self__: object = receiver
-
-    def __repr__(self) -> str:
-        return f"<bound graph {self._graph._name} of {self.__self__!r}>"
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        backend, device = self._graph._probe()
-        return self._graph._invoke(args, kwargs, nonblocking=False,
-                                   backend=backend, device=device)
-
-    def launch(self, *args: object, **kwargs: object) -> Future:
-        backend, device = self._graph._probe()
-        result: object = self._graph._invoke(args, kwargs, nonblocking=True,
-                                             backend=backend, device=device)
-        if not isinstance(result, Future):
-            raise RuntimeError("the graph's non-blocking launch answered no future")
-        return result
-
-    def __getitem__(self, item: object) -> "_GraphCall":
-        return _GraphCall(self._graph, item)
-
-
-def graph(func: FunctionType) -> GraphKernel:
-    """Decorate a function whose body is a fixed DAG of kernel launches.
-
-    Inside the body: bare calls chain in python's order (each also waits for
-    everything declared before it, so a plain sequential body is a linear
-    chain); `fa = kernel.launch(...)` starts a parallel limb and binds a token;
-    `fa.wait()` / `fa.result()` make every following launch depend on `fa`;
-    `with fa, fb:` scopes that dependence to the block; a literal `for`
-    unrolls. The plan is built and audited once -- the audit refuses a graph
-    whose declared edges miss an ordering its arrays require.
-    """
-    return GraphKernel(func)

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import graph, kernel
+from pygpgpu.graph.plan import GraphPlan
 from _helpers.test_graph_core_helpers import _plan
 
 
@@ -155,13 +156,92 @@ def test_a_runtime_loop_is_refused():
         _plan(pipeline, np.zeros(4, np.float32), np.int32(3))
 
 
-def test_a_return_is_refused():
+def test_a_return_names_its_parameters():
+    """A body `return` records the graph parameters it hands back.
+
+    The values ARE the caller's own objects -- an array graph parameter is
+    written in place by the launches -- so the plan carries the NAMES, the
+    walk stops at the statement (statements after it are unreachable
+    python), and a tuple return keeps the tuple spelling.
+    """
     @graph
     def pipeline(x, out):
         copy[(4,)](x, out)
         return out
 
-    with pytest.raises(SyntaxError, match="returns nothing"):
+    plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32),
+                            np.zeros(4, np.float32))
+    assert plan.returned_params == ["out"]
+    assert plan.return_is_tuple is False
+    assert [node.name for node in plan.nodes] == ["copy"]
+
+    @graph
+    def two(x, a, b):
+        copy[(4,)](x, a)
+        copy[(4,)](a, b)
+        return a, b
+
+    plan: GraphPlan = _plan(two, np.zeros(4, np.float32),
+                            np.zeros(4, np.float32), np.zeros(4, np.float32))
+    assert plan.returned_params == ["a", "b"]
+    assert plan.return_is_tuple is True
+
+
+def test_a_return_stops_the_walk():
+    """Statements after a body `return` are unreachable python: no plan node.
+
+    The device plan must not launch work the python oracle would never run,
+    so the walk stops at the return -- the nodes after it do not exist.
+    """
+    @graph
+    def pipeline(x, out):
+        copy[(4,)](x, out)
+        return out
+        fill[(4,)](out)
+
+    plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32),
+                            np.zeros(4, np.float32))
+    assert [node.name for node in plan.nodes] == ["copy"]
+
+    @graph
+    def bare(x, out):
+        copy[(4,)](x, out)
+        return
+
+    plan: GraphPlan = _plan(bare, np.zeros(4, np.float32),
+                            np.zeros(4, np.float32))
+    assert plan.returned_params == []
+
+    @graph
+    def bare_none(x, out):
+        copy[(4,)](x, out)
+        return None
+
+    plan: GraphPlan = _plan(bare_none, np.zeros(4, np.float32),
+                            np.zeros(4, np.float32))
+    assert plan.returned_params == []
+
+
+def test_a_computed_return_is_refused():
+    """A return of a computed expression has no plan fact to travel in."""
+
+    @graph
+    def pipeline(x):
+        copy[(4,)](x, x)
+        return x + 1
+
+    with pytest.raises(SyntaxError, match="names the graph parameters"):
+        _plan(pipeline, np.zeros(4, np.float32))
+
+
+def test_a_return_of_an_unknown_name_is_refused():
+
+    @graph
+    def pipeline(x, out):
+        copy[(4,)](x, out)
+        return mystery  # ty: ignore[unresolved-reference]
+
+    with pytest.raises(SyntaxError, match="is not a parameter of this graph"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
 
 
