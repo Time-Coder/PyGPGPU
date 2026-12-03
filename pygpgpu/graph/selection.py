@@ -11,11 +11,9 @@
 # beside the selection they serve.
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set, Tuple
+from typing import List, Set, Tuple
 
 import numpy as np
-
-from ..kernel import PyKernel
 
 
 def _signature_of_instance(instance: object) -> str:
@@ -153,25 +151,3 @@ def _opencl_device_index_for(suffix: str) -> int:
         if candidate is device:
             return index
     raise ValueError(f"opencl device '{suffix}' not found")
-
-
-def _has_compiled_kernel(kernel: PyKernel, node: object, array_params: set,
-                         backend: str, member_arrays: Optional[set] = None,
-                         device_keys: Optional[List[str]] = None,
-                         expected_dtypes: Optional[Dict[str, np.dtype]] = None) -> bool:
-    """Whether the kernel's cache already holds an entry that fits this node.
-
-    The probe and each executor's `_device_kernel` read ONE match
-    (`bindings._matching_cache_entry`), so a warm-up that skips cannot leave
-    the executor's own lookup empty: the same device keys, the same layout
-    and the same dtype facts decide both. The device keys narrow the probe
-    to the devices this graph runs on -- an entry compiled for another
-    device of the same backend is not this one's, and skipping the warm-up
-    because of it left the executor's lookup to answer "missed this node".
-    """
-    from .bindings import _matching_cache_entry
-    entry: object = _matching_cache_entry(kernel, node, array_params,
-                                          member_arrays or set(),
-                                          device_keys or [backend],
-                                          expected_dtypes or {})
-    return entry is not None

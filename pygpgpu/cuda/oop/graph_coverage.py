@@ -22,8 +22,8 @@ def check_call_coverage(plan: GraphPlan, values: Tuple[object, ...],
     """Re-run every node's bracket-vs-domain coverage with THIS call's values.
 
     A conditional's body nodes participate: the branch may run on any call,
-    so its counted domains count too (the same reach
-    `_DevicePathMixin._all_kernel_nodes` gives the warm-up's check).
+    so its counted domains count too (the same reach the warm-up's
+    `_all_kernel_nodes` gives its check).
     """
     nodes: List[object] = []
     for node in plan.nodes:

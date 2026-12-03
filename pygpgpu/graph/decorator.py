@@ -24,6 +24,7 @@ from ..kernel import PyKernel
 from ..kernel.decorator.binding import _bind_arguments
 from .call_forms import _BoundGraphMethod, _GraphCall
 from .device_path import _DevicePathMixin
+from .warmup import _WarmupMixin
 from .oracle_path import _OraclePathMixin
 from .plan import GraphPlan
 
@@ -46,7 +47,7 @@ def graph(func: FunctionType) -> GraphKernel:
     return GraphKernel(func)
 
 
-class GraphKernel(_DevicePathMixin, _OraclePathMixin):
+class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
     """A @graph function: the plan is built and audited once, then reused.
 
     `pipeline(...)` runs it; `pipeline.launch(...)` answers a

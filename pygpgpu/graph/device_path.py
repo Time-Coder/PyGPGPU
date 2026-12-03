@@ -1,29 +1,27 @@
 # The device path of a `@graph` call, as a mixin `GraphKernel` composes.
 #
 # The executor cache (keyed like a kernel's, on the argument SIGNATURE), the
-# warm-up that puts every node's kernel in its cache, the backend selection
-# the bare call and the bracket selectors read, and the plan build+audit.
-# All of it reads the host object's own state through `self` -- the same
-# shape the builder's mixins declare -- so the class-level annotations here
-# name exactly what the real definitions carry.
+# backend selection the bare call and the bracket selectors read, and the
+# plan build+audit. All of it reads the host object's own state through
+# `self` -- the same shape the builder's mixins declare -- so the class-level
+# annotations here name exactly what the real definitions carry. The warm-up
+# that puts every node's kernel in its cache (and resolves the coverage
+# facts each launch is checked against) is its own mixin, in `warmup.py`.
 from __future__ import annotations
 
-import inspect
 from types import FunctionType
 from typing import Dict, List, Optional, Set, Tuple, cast
 
 import numpy as np
 
 from ..image import Image
-from ..kernel import PyKernel
 from .audit import param_io, written_params_of
-from .bindings import const_slot_value, _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
-from .coverage import _node_coverage
-from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
-from .selection import (_has_compiled_kernel, _opencl_flat_devices,
+from .bindings import const_slot_value
+from .plan import GraphPlan
+from .selection import (_opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
                         _signature_of_frozen, _signature_of_instance)
-from .vet import _positional_params
+from .warmup import _all_kernel_nodes, _array_param_set_of
 
 
 class _DevicePathMixin:
@@ -88,7 +86,7 @@ class _DevicePathMixin:
                 device_keys: List[str] = [chosen.name for chosen in context.devices]  # ty: ignore[unresolved-attribute]
             else:
                 device_keys = [context.device.name]  # ty: ignore[unresolved-attribute]
-            self._warm_kernels(plan, bound, backend, device_keys, instance)
+            self._warm_kernels(plan, bound, backend, device_keys, instance)  # ty: ignore[unresolved-attribute]
             # One import and one construction per branch: the executor and its
             # context are the branch's OWN classes (a shared scope would make
             # both names unions, and every cross pairing a type error). The
@@ -122,150 +120,9 @@ class _DevicePathMixin:
             self._executors[key] = executor
         return executor
 
-    def _warm_kernels(self, plan: GraphPlan, bound: Tuple[object, ...],
-                      backend: str, device_keys: List[str],
-                      instance: object = None) -> None:
-        """Compile every node's kernel WITHOUT executing it.
-
-        A graph node needs the device handle (`CUfunction`) and the parsed
-        argument layout in its kernel's cache, and only the kernel's own
-        compile puts both there. The warm-up therefore runs the kernel's
-        PREPARE phase only -- the backend/device resolution, the argument
-        typing and the compile -- and never the launch: the old warm-up ran
-        each node's kernel for real on the caller's own arrays, so the
-        graph's first call answered every kernel's effect twice (the
-        reference's G-01), and an unsupported node kernel managed one real
-        run before its error surfaced (G-07). The prepare phase's only host
-        work is the host-region discovery run, which executes on isolated
-        copies, and the created-value evaluation, which builds new arrays --
-        neither touches the caller's data.
-
-        The device keys name the devices the executor resolves its context
-        from, so a kernel is compiled on the device the graph launches it
-        on, and the skip probe (`_has_compiled_kernel`) reads the same
-        keys -- a compile for another device of the backend does not satisfy
-        this node.
-        """
-        array_params: set = self._array_param_set()
-        for node in self._all_kernel_nodes(plan):
-            kernel: PyKernel = node.kernel
-            member_arrays: set = _member_arrays_of(node, instance)
-            created_by_name: Dict[str, object] = {
-                created.name: created for created in plan.created}
-            expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
-                node, bound, instance, created_by_name)
-            if _has_compiled_kernel(kernel, node, array_params, backend,
-                                    member_arrays, device_keys,
-                                    expected_dtypes):
-                continue
-            # The node's own positional arguments, in the kernel's declaration
-            # order: a mapped graph parameter takes the call's value, a
-            # build-time scalar the plan snapshotted, an omitted scalar its
-            # default (an array default was refused at build). The values are
-            # what the TYPES are read from -- nothing is launched -- so the
-            # caller's arrays pass unchanged. A method kernel's receiver
-            # param is absent from that list (the binder skipped it); the
-            # INSTANCE supplies it instead -- the same first call's receiver
-            # the executor's buffers are sized from.
-            signature_parameters = inspect.signature(kernel.raw_func).parameters
-            values: List[object] = []
-            for name in _positional_params(kernel.raw_func):
-                if name == kernel._self_param:
-                    continue
-                if name in node.arg_params:
-                    values.append(bound[node.arg_params[name]])
-                elif name in node.arg_members:
-                    # A receiver member (`self.factor`): the same value the
-                    # per-call fill reads -- the instance's, at this first
-                    # call.
-                    values.append(getattr(instance, node.arg_members[name]))
-                elif name in node.arg_created:
-                    # A body creation: a fresh numpy array of the plan's
-                    # frozen shape, whose dtype is the one the node's
-                    # signature carries.
-                    created: CreatedBuffer = self._created_by_name(
-                        plan, node.arg_created[name])
-                    values.append(np.zeros(created.shape, dtype=created.dtype))
-                elif name in node.arg_consts:
-                    values.append(node.arg_consts[name])
-                else:
-                    values.append(signature_parameters[name].default)
-            warm_instance: object = instance if getattr(kernel, "_is_method", False) \
-                else None
-            # One prepare, no launch: `plan.entry` lands in the kernel's
-            # `_cache` at the end of the prepare phase (`_prepare_launch`),
-            # which is the fact `_has_compiled_kernel` and the executor's
-            # `_device_kernel` both read. The device key selects the device
-            # the graph launches on (the same `_resolve_device` call the
-            # real launch path makes).
-            from ..kernel.decorator.launch_plan import LaunchPlan  # noqa: PLC0415 (import cycle)
-            warm_plan: object = LaunchPlan()
-            device_sel: str = device_keys[0]
-            kernel._prepare_launch(warm_plan, warm_instance, tuple(values),
-                                   backend, device_sel, None, None, "call")
-            # The warm values travel with the node: a body creation's extent
-            # reads the fresh array the warm-up built (its shape IS the
-            # plan's frozen shape), which the domain derivation resolves by
-            # device parameter name.
-            node._warm_values = {
-                name: value for name, value
-                in zip(_positional_params(kernel.raw_func), values)
-                if name != kernel._self_param}
-            # The coverage facts the entry records (its launch dimensions and
-            # the parameter-name table): the per-call invoke re-runs the
-            # check with them, because a counted domain reads the call's own
-            # n and only the VALUE decides the comparison.
-            entry: object = _matching_cache_entry(
-                kernel, node, array_params, member_arrays, device_keys,
-                expected_dtypes)
-            if entry is not None:
-                node._coverage_dims = entry[2]
-                node._coverage_param_names = entry[8].get("param_names") or {}
-                node._coverage_member_names = list(
-                    entry[8].get("work_size_members") or [])
-        # The coverage check runs for EVERY node, skip or warm: a bracket
-        # smaller than the loop's domain leaves part of the domain unwritten,
-        # which the plain launch refuses with its own check -- the same rule,
-        # resolved from the compiled entry's launch dimensions and the first
-        # call's values. `_coverage_dims` stays None for a node whose kernel
-        # has no launch dimensions (a gid-style body states its domain with
-        # the bracket alone).
-        for node in self._all_kernel_nodes(plan):
-            if node._coverage_dims is None:
-                continue
-            _node_coverage(node, node._coverage_dims,
-                           node._coverage_param_names,
-                           node._coverage_member_names,
-                           bound, instance)
-
     def _array_param_set(self) -> set:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
-        flags: List[bool] = self._array_flags or []
-        return set(index for index, flag in enumerate(flags) if flag)
-
-    @staticmethod
-    def _all_kernel_nodes(plan: GraphPlan) -> "List[GraphNode]":
-        """Every kernel node the plan carries, outer and conditional bodies.
-
-        A branch may run on any call, so its nodes warm, bind and read back
-        exactly like the outer ones -- the executor walks the same lists.
-        """
-        nodes: List[GraphNode] = []
-        for node in plan.nodes:
-            if isinstance(node, GraphConditional):
-                for body in node.bodies:
-                    nodes.extend(body)
-            else:
-                nodes.append(node)
-        return nodes
-
-    @staticmethod
-    def _created_by_name(plan: GraphPlan, name: str) -> CreatedBuffer:
-        """The plan's CreatedBuffer one body creation name answers."""
-        for created in plan.created:
-            if created.name == name:
-                return created
-        raise KeyError(f"the plan carries no creation named '{name}'")
+        return _array_param_set_of(self._array_flags)
 
     @staticmethod
     def _vet_object_arguments(plan: GraphPlan, bound: Tuple[object, ...],
@@ -284,7 +141,7 @@ class _DevicePathMixin:
         kinds every executor binds; anything else an object makes of the
         value is refused here.
         """
-        for node in _DevicePathMixin._all_kernel_nodes(plan):
+        for node in _all_kernel_nodes(plan):
             for kernel_param, graph_index in node.arg_params.items():
                 value: object = bound[graph_index]
                 if isinstance(value, np.ndarray):
@@ -315,7 +172,7 @@ class _DevicePathMixin:
         """
         if instance is None:
             return
-        for node in _DevicePathMixin._all_kernel_nodes(plan):
+        for node in _all_kernel_nodes(plan):
             for kernel_param, member in node.arg_members.items():
                 if not isinstance(getattr(instance, member, None), np.ndarray):
                     continue
@@ -343,7 +200,7 @@ class _DevicePathMixin:
         same answer costs one more recording.
         """
         parts: List[str] = []
-        for node in _DevicePathMixin._all_kernel_nodes(plan):
+        for node in _all_kernel_nodes(plan):
             for name, _expr in sorted(node.const_exprs.items()):
                 value: object = const_slot_value(
                     node, name, node.arg_consts.get(name), plan)
@@ -362,7 +219,7 @@ class _DevicePathMixin:
         if instance is None:
             return ""
         names: Set[str] = set()
-        for node in _DevicePathMixin._all_kernel_nodes(plan):
+        for node in _all_kernel_nodes(plan):
             names.update(node.arg_members.values())
         if not names:
             return ""

@@ -1,0 +1,192 @@
+# The warm-up of a `@graph` call: compile every node's kernel WITHOUT
+# launching it, and resolve the coverage facts each node's launch is
+# checked against.
+#
+# A graph node needs the device handle and the parsed argument layout in
+# its kernel's cache, and only the kernel's own compile puts both there --
+# which is why the warm-up runs the kernel's PREPARE phase only. Whether
+# the kernel still compiles or is already in the cache (another graph or a
+# plain call put it there), the node carries the same facts: the coverage
+# fields come from the cache entry, and a body creation's domain extent
+# from the warm values -- the two coverage checks (instantiation and per
+# call) read them, so an already-compiled node cannot lose the check.
+from __future__ import annotations
+
+import inspect
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+from ..kernel import PyKernel
+from .bindings import _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
+from .coverage import _node_coverage
+from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
+from .vet import _positional_params
+
+
+def _all_kernel_nodes(plan: GraphPlan) -> "List[GraphNode]":
+    """Every kernel node the plan carries, outer and conditional bodies.
+
+    A branch may run on any call, so its nodes warm, bind and read back
+    exactly like the outer ones -- the executor walks the same lists.
+    """
+    nodes: List[GraphNode] = []
+    for node in plan.nodes:
+        if isinstance(node, GraphConditional):
+            for body in node.bodies:
+                nodes.extend(body)
+        else:
+            nodes.append(node)
+    return nodes
+
+
+def _created_by_name(plan: GraphPlan, name: str) -> CreatedBuffer:
+    """The plan's CreatedBuffer one body creation name answers."""
+    for created in plan.created:
+        if created.name == name:
+            return created
+    raise KeyError(f"the plan carries no creation named '{name}'")
+
+
+def _array_param_set_of(flags: Optional[List[bool]]) -> set:
+    """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
+    return set(index for index, flag in enumerate(flags or []) if flag)
+
+
+class _WarmupMixin:
+    """The warm-up: compile every node's kernel without launching it.
+
+    The host object's own state is declared here as annotations -- the same
+    pattern `_DevicePathMixin` follows -- so `ty` resolves what `self` reads;
+    the composed class carries the real definitions and the MRO gives them
+    to `self`.
+    """
+
+    _array_flags: Optional[List[bool]]
+
+    def _warm_kernels(self, plan: GraphPlan, bound: Tuple[object, ...],
+                      backend: str, device_keys: List[str],
+                      instance: object = None) -> None:
+        """Compile every node's kernel WITHOUT executing it.
+
+        A graph node needs the device handle (`CUfunction`) and the parsed
+        argument layout in its kernel's cache, and only the kernel's own
+        compile puts both there. The warm-up therefore runs the kernel's
+        PREPARE phase only -- the backend/device resolution, the argument
+        typing and the compile -- and never the launch: the old warm-up ran
+        each node's kernel for real on the caller's own arrays, so the
+        graph's first call answered every kernel's effect twice (the
+        reference's G-01), and an unsupported node kernel managed one real
+        run before its error surfaced (G-07). The prepare phase's only host
+        work is the host-region discovery run, which executes on isolated
+        copies, and the created-value evaluation, which builds new arrays --
+        neither touches the caller's data.
+
+        The device keys name the devices the executor resolves its context
+        from, so a kernel is compiled on the device the graph launches it
+        on, and the entry match (`_matching_cache_entry`) reads the same
+        keys -- a compile for another device of the backend does not satisfy
+        this node.
+        """
+        array_params: set = _array_param_set_of(self._array_flags)
+        for node in _all_kernel_nodes(plan):
+            kernel: PyKernel = node.kernel
+            member_arrays: set = _member_arrays_of(node, instance)
+            created_by_name: Dict[str, object] = {
+                created.name: created for created in plan.created}
+            expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
+                node, bound, instance, created_by_name)
+            # The node's own positional arguments, in the kernel's declaration
+            # order: a mapped graph parameter takes the call's value, a
+            # build-time scalar the plan snapshotted, an omitted scalar its
+            # default (an array default was refused at build). The values are
+            # what the TYPES are read from -- nothing is launched -- so the
+            # caller's arrays pass unchanged. A method kernel's receiver
+            # param is absent from that list (the binder skipped it); the
+            # INSTANCE supplies it instead -- the same first call's receiver
+            # the executor's buffers are sized from. BOTH branches build
+            # them: the prepare compiles with them, and the node's warm
+            # values (below) record them either way.
+            signature_parameters = inspect.signature(kernel.raw_func).parameters
+            values: List[object] = []
+            for name in _positional_params(kernel.raw_func):
+                if name == kernel._self_param:
+                    continue
+                if name in node.arg_params:
+                    values.append(bound[node.arg_params[name]])
+                elif name in node.arg_members:
+                    # A receiver member (`self.factor`): the same value the
+                    # per-call fill reads -- the instance's, at this first
+                    # call.
+                    values.append(getattr(instance, node.arg_members[name]))
+                elif name in node.arg_created:
+                    # A body creation: a fresh numpy array of the plan's
+                    # frozen shape, whose dtype is the one the node's
+                    # signature carries.
+                    created: CreatedBuffer = _created_by_name(
+                        plan, node.arg_created[name])
+                    values.append(np.zeros(created.shape, dtype=created.dtype))
+                elif name in node.arg_consts:
+                    values.append(node.arg_consts[name])
+                else:
+                    values.append(signature_parameters[name].default)
+            # The warm values travel with the node on BOTH branches: a body
+            # creation's extent reads the fresh array the warm-up built (its
+            # shape IS the plan's frozen shape) through `_warm_creation_value`
+            # -- and a node skipped as already-compiled owes the plan the
+            # same fact, or a creation-fed domain would raise KeyError later.
+            node._warm_values = {
+                name: value for name, value
+                in zip(_positional_params(kernel.raw_func), values)
+                if name != kernel._self_param}
+            # The one cache match, the same one each executor's
+            # `_device_kernel` reads: whether the kernel still compiles
+            # decides only whether the prepare below runs -- the entry is
+            # what the coverage facts come from on BOTH branches. The skip
+            # branch is exactly where they used to be lost: a node whose
+            # kernel another graph (or a plain call) had compiled carried no
+            # coverage fields, and a bracket smaller than the loop's domain
+            # then wrote only part of it and returned (G-04's other half).
+            entry: object = _matching_cache_entry(
+                kernel, node, array_params, member_arrays, device_keys,
+                expected_dtypes)
+            if entry is None:
+                # One prepare, no launch: `plan.entry` lands in the kernel's
+                # `_cache` at the end of the prepare phase
+                # (`_prepare_launch`), which is the fact the executor's
+                # `_device_kernel` reads. The device key selects the device
+                # the graph launches on (the same `_resolve_device` call the
+                # real launch path makes).
+                warm_instance: object = instance if getattr(kernel, "_is_method", False) \
+                    else None
+                from ..kernel.decorator.launch_plan import LaunchPlan  # noqa: PLC0415 (import cycle)
+                warm_plan: object = LaunchPlan()
+                device_sel: str = device_keys[0]
+                kernel._prepare_launch(warm_plan, warm_instance, tuple(values),
+                                       backend, device_sel, None, None, "call")
+                entry = _matching_cache_entry(
+                    kernel, node, array_params, member_arrays, device_keys,
+                    expected_dtypes)
+            if entry is not None:
+                # The coverage facts the entry records (its launch dimensions
+                # and the parameter-name table): the per-call invoke re-runs
+                # the check with them, because a counted domain reads the
+                # call's own n and only the VALUE decides the comparison.
+                node._coverage_dims = entry[2]
+                node._coverage_param_names = entry[8].get("param_names") or {}
+                node._coverage_member_names = list(
+                    entry[8].get("work_size_members") or [])
+        # The coverage check runs for EVERY node, skip or warm: a bracket
+        # smaller than the loop's domain leaves part of the domain unwritten,
+        # which the plain launch refuses with its own check -- the same rule,
+        # resolved from the compiled entry's launch dimensions and the first
+        # call's values. `_coverage_dims` stays None for a node whose kernel
+        # has no launch dimensions (a gid-style body states its domain with
+        # the bracket alone).
+        for node in _all_kernel_nodes(plan):
+            if node._coverage_dims is None:
+                continue
+            _node_coverage(node, node._coverage_dims,
+                           node._coverage_param_names,
+                           node._coverage_member_names,
+                           bound, instance)

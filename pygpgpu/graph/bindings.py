@@ -257,7 +257,7 @@ def _matching_cache_entry(kernel: "PyKernel", node: object, array_params: set,
     """The kernel's cache ENTRY one node launches, or None.
 
     The ONE match every reader of the cache shares -- the warm-up's
-    already-compiled probe (`_has_compiled_kernel`), each executor's
+    already-compiled probe and coverage-facts fetch, each executor's
     `_device_kernel`, and the coverage check the warm-up applies -- so the
     readers can never disagree: an entry is this node's when its key names
     one of the devices the graph runs on AND its parameter layout fits the
