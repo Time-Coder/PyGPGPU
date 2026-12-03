@@ -179,6 +179,26 @@ in the second session, both caught before anything was committed:
   the pykernels directory is shared by every module the process compiled, and a
   newest/first read raced whatever compiled around the launch.
 
+## Final verification
+
+Three full-suite runs on the final tree
+(`python -m pytest tests/ -q --timeout 300`):
+
+1. One failure: `test_kernel_method_calls.py::test_a_method_called_from_a_helper[cuda]`.
+   That run had started on a cache tree written by the K-17 INTERMEDIATE code
+   (the mid-fix verification executed the receiver-guard intermediate, whose
+   generated sources carried an extra argument), so the profile was a
+   mid-transition cache, not the final code.
+2. Clean: 6415 passed, 742 skipped.
+3. Clean: 6415 passed, 742 skipped.
+
+Two consecutive clean runs on the final code. The one failure did not
+reproduce standalone, in targeted groups, or in either later full run, and
+the cache design cannot serve a stale binary (the `.meta` pickles the full
+`clean_code`, validity is digest-based, the binary name embeds the source
+hash) -- so a silent wrong-answer pickup is ruled out; the single flake was
+the transition artifact above.
+
 ## The probe environment
 
 The dev machine has cuda:0 (RTX 4070), hip:0 (gfx1036), opencl:0-2 (pocl
