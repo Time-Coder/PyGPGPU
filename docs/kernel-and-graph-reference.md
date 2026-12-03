@@ -47,7 +47,6 @@ the reproducer on every backend.
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
-| K-16 | S4 | kernel host region | A creation sized with `int(...)` raises `IndexError` instead of the documented message |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
 | G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
@@ -394,23 +393,6 @@ body that needs python's raise must check on the host.
 documented limits: the device spells each refusal where the translator can
 carry it, and the python backend keeps running the body as written -- the
 oracle is python's, not the device's.
-
-<a id="k-16"></a>
-### K-16 (S4) A creation sized with `int(...)` raises `IndexError`
-
-```python
-@kernel
-def k(x, out):
-    n = int(x.shape[0])
-    tmp = np.zeros(n, np.float32)
-    for i in range(out.shape[0]):
-        out[i] = tmp[i]
-# IndexError: list index out of range
-```
-
-AGENTS.md documents this as refused with "'tmp' cannot be created here: ...
-could not be evaluated on the host". The message is missing; the refusal
-itself is correct.
 
 <a id="k-17"></a>
 ### K-17 (S3) A method helper's call refuses with the receiver counted as an omitted argument

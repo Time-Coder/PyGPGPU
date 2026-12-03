@@ -252,6 +252,7 @@ from .init import _InitMixin
 from .member_atomic import _MemberAtomicMixin
 from .per_item import _PerItemStateMixin
 from .shared_shapes import baked_shared_shapes
+from .tail_recursion_setup import convert_tail_recursion
 from . import tail_recursion
 
 

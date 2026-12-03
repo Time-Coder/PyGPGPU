@@ -175,6 +175,7 @@ class _PhasesMixin:
                 self_struct_type=self.self_struct_type,
                 struct_arg_classes=self.struct_arg_classes,
                 host_creation_values=self.host_creation_values,
+                host_region_values=self.host_region_values,
                 host_executed_lines=sorted(self.host_statement_lines),
                 type_map=self.type_map)
             # The tree is the same function, so the phase is visited by transplanting its

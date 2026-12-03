@@ -9,6 +9,7 @@ import numpy as np
 
 from .init_receiver import bind_receiver_parameters
 from .param_kinds import _refuse_parameter_kinds
+from .tail_recursion_setup import convert_tail_recursion
 from .notation import DeviceType, HostValueEntry, OuterVarEntry, ReturnLayoutEntry, ReturnPosition, Translated
 from .source_text import parse_kernel_body, _source_first_line, _trimmed_source
 
@@ -26,6 +27,7 @@ class _InitMixin:
                      self_owner:Optional[type]=None, launch_backend:Optional[str]=None,
                      host_creation_values:Optional[Dict[str, object]]=None,
                      host_executed_lines:Optional[List[int]]=None,
+                     host_region_values:Optional[Dict[str, object]]=None,
                      self_struct_members:Optional[Dict[str, str]]=None,
                      self_struct_type:object=None,
                      struct_arg_classes:Optional[Dict[str, type]]=None,
@@ -151,13 +153,19 @@ class _InitMixin:
             # the caller packs separately (see _emit_device_call).
             self.receiver_as_argument:bool = receiver_as_argument
             # Objects the host already built for statements above the magic loop, keyed by the
-            # name the body assigns them to (see _host_created_assignment).
+            # name the body assigns them to (see _host_created_assignment). This dict is the
+            # launch's own creation builder (`_host_created_values`), NOT the wider region
+            # discovery: a creation the body names binds as a parameter only when the launch
+            # can build it, or the shape check dies on the short argument list (K-16).
             self.host_creation_values:Dict[str, object] = dict(host_creation_values or {})
             # The values every *host region* bound, created or not, keyed the same way, and the
             # line numbers of the statements the interpreter actually ran. A statement in that
             # set is host work -- it runs once, on the host, before the launch -- so the device
-            # must not run it too (see _host_statement_lines and _bind_host_statement).
-            self.host_region_values:Dict[str, object] = dict(host_creation_values or {})
+            # must not run it too (see _host_statement_lines and _bind_host_statement). Wider
+            # than the creation dict: the host statements' own bindings read it.
+            self.host_region_values:Dict[str, object] = dict(
+                host_region_values if host_region_values is not None
+                else (host_creation_values or {}))
             # The caller's actual arguments, in positional order, so a compile-time fact the
             # body needs can read the *value* a parameter carries this launch. Only
             # `local_array_per_group`'s shape reads it today: a shared buffer's size is baked into
@@ -193,44 +201,9 @@ class _InitMixin:
             except SyntaxError as e:
                 raise SyntaxError(f"cannot parse function source: {e}") from None
             if not is_kernel:
-                # A self-recursive helper whose recursive calls all sit in tail position
-                # is compiled into a loop before its own translation begins: the cycle
-                # would otherwise be refused, while MSL and OpenCL C cannot recurse at
-                # all and CUDA's per-thread stack overflows silently. A body that
-                # recurses but does not convert falls through to the native-recursion
-                # unlock when that can take it (the backends that allow recursion and a
-                # signature the call site can spell -- see scalar_recursion); only a
-                # body neither pass converts keeps the refusal, positioned at the
-                # offending call. A body that does not recurse leaves the tree exactly
-                # as parsed.
-                from .tail_recursion import tail_loop_tree, TailRecursionError
-                from .errors import _syntax_error
-                from .scalar_recursion import RECURSIVE_BACKENDS  # noqa: PLC0415
-                pointer_params:Set[str] = {
-                    name for name, t in
-                    [(arg.arg, t) for arg, t in zip(self.tree.args.posonlyargs
-                                                    + self.tree.args.args,
-                                                    param_types[:len(self.tree.args.posonlyargs)
-                                                                 + len(self.tree.args.args)])]
-                    if isinstance(t, tuple)}
-                converted:Optional[ast.FunctionDef] = None
-                try:
-                    converted = tail_loop_tree(
-                        self.tree, func, getattr(func, "__globals__", None),
-                        pointer_params, self_name=self_param or None)
-                except TailRecursionError as caught:
-                    if self.backend in RECURSIVE_BACKENDS:
-                        # The native unlock may still take the shape the loop
-                        # conversion refused (a pointer-parameter rebinding, say);
-                        # leave the tree as parsed and let the call-site machinery
-                        # decide. The verdict is the call sites' question now.
-                        pass
-                    else:
-                        raise _syntax_error(
-                            str(caught), getattr(caught, "node", None), self.filename,
-                            self.source_text, self.first_line) from None
-                if converted is not None:
-                    self.tree = converted
+                # A self-recursive helper's tail calls become a loop before the walk:
+                # the subject, and its refusals, live in tail_recursion_setup.py.
+                convert_tail_recursion(self)
 
             self.params:List[Translated] = []
             self.shapes_used:List[Tuple[str, int]] = []
