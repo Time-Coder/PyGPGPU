@@ -8,18 +8,13 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 import numpy as np
 
 from .init_receiver import bind_receiver_parameters
-from .notation import (
-    DeviceType,
-    HostValueEntry,
-    OuterVarEntry,
-    ReturnLayoutEntry,
-    ReturnPosition,
-    Translated,
-)
+from .param_kinds import _refuse_parameter_kinds
+from .notation import DeviceType, HostValueEntry, OuterVarEntry, ReturnLayoutEntry, ReturnPosition, Translated
 from .source_text import parse_kernel_body, _source_first_line, _trimmed_source
 
 if TYPE_CHECKING:
     from . import FunctionTranslator
+
 
 
 class _InitMixin:
@@ -436,8 +431,7 @@ class _InitMixin:
                 # The skipped names are simply absent from the scope, so a body that reads one
                 # is refused by name (see `_emit_descriptor_read`).
                 args = args[leading_skips:]
-            if self.tree.args.vararg or self.tree.args.kwarg or self.tree.args.kwonlyargs:
-                raise SyntaxError("*args/**kwargs/keyword-only args are not supported", self.tree.args) from None
+            _refuse_parameter_kinds(self.tree.args)
             # Default values are accepted: a kernel argument is always supplied by the
             # caller, so a default is a convenience for reading the signature rather than
             # something the device code has to represent.

@@ -9,6 +9,7 @@ from .notation import (
     PTR,
     Translated,
 )
+from .call_defaults import _bind_omitted_defaults
 from .receivers import (
     _helper_globals,
 )
@@ -22,6 +23,8 @@ from .walk import (
 from .scalar_recursion import (
     mark_in_progress,
 )
+
+
 
 
 class _DeviceCallMixin:
@@ -85,16 +88,15 @@ class _DeviceCallMixin:
                     code = temporary
                 args[index] = (f"&({code})", (PTR, value_t))
         call_codes:List[str] = [c for c, _ in args]
-        if self_param and not class_constants:
-            # The receiver is a method's first parameter, exactly as in the signature the
-            # callee builds (see FunctionTranslator.__init__), so it is passed first. The
-            # array attributes come after the caller's arguments, as their own parameters.
-            # A cross-class classmethod call carries no receiver at all: the callee's
-            # `cls.<attr>` reads are compile-time constants (see class_constants), so the
-            # callee's signature has no cls parameter to fill.
-            if self.self_struct_members and not receiver_as_argument:
-                call_codes.insert(0, self.self_param)
-            call_codes.extend(f"_self_{attr}" for attr in self_types)
+        # The receiver is a method's first parameter, exactly as in the signature the
+        # callee builds (see FunctionTranslator.__init__), so it is passed first. The
+        # array attributes come after the caller's arguments, as their own parameters.
+        # A cross-class classmethod call carries no receiver at all: the callee's
+        # `cls.<attr>` reads are compile-time constants (see class_constants), so the
+        # callee's signature has no cls parameter to fill.
+        if self.self_struct_members and not receiver_as_argument:
+            call_codes.insert(0, self.self_param)
+        call_codes.extend(f"_self_{attr}" for attr in self_types)
         # The caller's own arguments come first, then the receiver struct, then the array
         # attributes -- the same order the callee binds them in, and the same order the
         # call codes below follow.
@@ -105,6 +107,10 @@ class _DeviceCallMixin:
                                     else [])
                                  + list(self_types.values()))
 
+        # A parameter the call site omits but the helper declares with a default
+        # binds the default's own type (the K-11 fix, see the helper below).
+        _bind_omitted_defaults(name, raw_func, args, call_codes, param_types,
+                               node, self.type_map)
         # The helper's generated code embeds where its raise sites land in the *caller's*
         # table (`EXCEPTION_BASE`), so two call sites with different bases are two different
         # functions. Only a raising helper has a base at all, and a non-raising one keys
