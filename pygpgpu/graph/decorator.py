@@ -177,6 +177,17 @@ class GraphKernel(_DevicePathMixin, _OraclePathMixin):
         return _BoundGraphMethod(self, obj)
 
     def __getitem__(self, item: object) -> "_GraphCall":
+        # A METHOD graph's bracket on the bare GraphKernel (reached through a
+        # `@classmethod`-wrapped graph's `__func__`, where python's own
+        # descriptor returned a MethodType that cannot carry the bracket)
+        # resolves the receiver the way `_strip_receiver` does: the owner
+        # class for a classmethod graph, the descriptor's last binding for
+        # an instance-method one. Without it the call reached the build with
+        # no receiver at all, and every `self.<kernel>` node refused (the
+        # G-14 shape).
+        if self._is_method:
+            receiver: object = self._receiver_owner_of()
+            return _GraphCall(self, item, receiver)
         return _GraphCall(self, item)
 
     def __call__(self, *args: object, **kwargs: object) -> object:
@@ -237,17 +248,31 @@ class GraphKernel(_DevicePathMixin, _OraclePathMixin):
         executor: "GraphExecCUDA" = cast("GraphExecCUDA",
                                          self._executor_for(bound, backend, device,
                                                             instance))
-        future: object = executor.invoke(bound, nonblocking, instance)
+        future: Future = cast(Future, executor.invoke(bound, nonblocking, instance))
         # A body `return` hands back the graph parameters it named: the values
         # ARE the caller's own objects, and the executor's read-back round has
         # already pulled the launches' writes home (or marked a gnp array
-        # device-written, whose next host read pulls the bytes). The
-        # non-blocking spelling answers the executor's Future -- `.result()`
-        # is the join, not the delivery, because the arrays travel through
-        # the caller's own references -- and the blocking spelling rebuilds
-        # the return statement's shape from the plan.
+        # device-written, whose next host read pulls the bytes). The blocking
+        # spelling rebuilds the return statement's shape from the plan and
+        # answers it; the non-blocking spelling DELIVERS the same shape on
+        # the future -- `.result()` is the delivery, not just the join: the
+        # executor future settles when the launch and its copies have landed,
+        # and a relay then hands the return shape over (the G-11 split, where
+        # a device answered None while python answered the array).
         if nonblocking:
-            return future
+            if not plan.returned_params:
+                return future
+            delivered: Future = Future()
+            values: List[object] = [bound[self._params.index(name)]
+                                    for name in plan.returned_params]
+            answer: object = (tuple(values) if plan.return_is_tuple
+                              else values[0])
+
+            def relay(_settled: object) -> None:
+                delivered.set_result(answer)
+
+            future.add_done_callback(relay)
+            return delivered
         if not plan.returned_params:
             return None
         values: List[object] = [bound[self._params.index(name)]

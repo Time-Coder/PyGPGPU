@@ -81,26 +81,44 @@ class KernelVetMixin:
         parameters. The owner resolves the same way a kernel's own classmethod
         does, from the graph function's qualname; a bare NAME still refuses
         (the receiver spelling is the only one that carries one).
+
+        The class attribute may carry a bound form rather than the kernel
+        itself: an INSTANCE method reads through the kernel's `__get__` (a
+        `_BoundKernelMethod`), and a CLASSMETHOD kernel reads through
+        python's own `classmethod` descriptor (a bound `MethodType` wrapping
+        the kernel) -- a classmethod graph's `cls.k` reaches exactly that.
+        Both unwrap through `__func__` to the PyKernel the plan records (the
+        G-14 fix: the vet demanded the PyKernel itself and refused every
+        classmethod spelling).
         """
         full_name: str = f"{self._receiver_name}.{attribute}"
         if full_name in self.kernels:
             return self.kernels[full_name]
         owner: object = getattr(self, "_receiver_owner", None)
-        value: object = getattr(owner, attribute, None)
-        if value is None or not isinstance(value, PyKernel):
+        attribute_value: object = getattr(owner, attribute, None)
+        unwrapped: object = attribute_value
+        if isinstance(unwrapped, types.MethodType):
+            # python's own binding rule: the classmethod descriptor returned
+            # a MethodType wrapping the PyKernel.
+            unwrapped = unwrapped.__func__
+        elif hasattr(unwrapped, "__func__"):
+            # The kernel's own descriptor: `_BoundKernelMethod.__func__` is
+            # the PyKernel it wraps.
+            unwrapped = unwrapped.__func__
+        if unwrapped is None or not isinstance(unwrapped, PyKernel):
             self._refuse(node,
-                         f"'{self._receiver_name}.{attribute}' is not a @kernel "
+                         f"'{full_name}' is not a @kernel "
                          f"method of {getattr(owner, '__name__', owner)!r}: a graph "
                          f"body's receiver calls are the owner class's kernels")
-        if not getattr(value, "_is_method", False):
+        if not getattr(unwrapped, "_is_method", False):
             self._refuse(node,
-                         f"'{self._receiver_name}.{attribute}' is not a method "
+                         f"'{full_name}' is not a method "
                          f"kernel: the receiver spelling is for the owner class's "
                          f"@kernel methods")
-        self._vet_kernel(value, full_name, node)
-        self._vet_receiver_writes(value, full_name, node)
-        self.kernels[full_name] = value
-        return value
+        self._vet_kernel(unwrapped, full_name, node)
+        self._vet_receiver_writes(unwrapped, full_name, node)
+        self.kernels[full_name] = unwrapped
+        return unwrapped
 
     def _vet_receiver_writes(self, kernel: PyKernel, name: str,
                              node: ast.expr) -> None:
