@@ -48,6 +48,7 @@ the reproducer on every backend.
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-16 | S4 | kernel host region | A creation sized with `int(...)` raises `IndexError` instead of the documented message |
+| K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
 | G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
 ## 2. `@graph`: what a body may contain
@@ -300,7 +301,7 @@ what was observed.
 | Helper with a defaulted parameter the call omits | supported (the default binds) |
 | Helper with a keyword-only parameter | refused (the kind named) |
 | Class values with `__add__` | refused ("a structure cannot be used with '+'") |
-| Method kernels, `self.helper(...)` | supported |
+| Method kernels, `self.helper(...)` | supported (a method *kernel*); a plain method helper's call refuses ([K-17](#k-17)) |
 
 ### 4.5 Host regions, scope and launches
 
@@ -410,6 +411,41 @@ def k(x, out):
 AGENTS.md documents this as refused with "'tmp' cannot be created here: ...
 could not be evaluated on the host". The message is missing; the refusal
 itself is correct.
+
+<a id="k-17"></a>
+### K-17 (S3) A method helper's call refuses with the receiver counted as an omitted argument
+
+```python
+class RaisingHelper:
+    def augmented(self, x):          # a plain method the kernel body calls
+        return np.float32(2 * x)
+
+    @kernel
+    def draw(self):
+        for i, j in np.ndindex(self.image.shape[0], self.image.shape[1]):
+            self.image[i, j] = self.augmented(np.float32(i + j))
+
+viewer.draw["cuda"]()        # python: runs   cuda: SyntaxError: the call of
+                             # 'augmented' omits 'x' and the helper declares no default
+```
+
+Every call spelling whose callee declares a receiver refuses the same way: a plain
+method helper (`self.augmented(x)`), a class-body descriptor's `__get__`/`__set__`
+(the call is named `'__get__ of <attr>'`), a classmethod helper, `super().method(...)`
+and `Base.method(self, ...)`. The recorded failures are `tests/test_kernel_regressions_objects.py`
+(eight tests), `tests/test_kernel_regressions_types.py`, `tests/test_kernel_subclass_override.py`,
+`tests/test_kernel_descriptors.py`, `tests/test_kernel_classmethod_*.py` (nine tests),
+`tests/test_kernel_nested_launch.py::test_a_method_with_two_magic_loops_runs_both_passes`
+and one `test_examples.py` script, on cuda, hip and opencl.
+
+The cause: `_bind_omitted_defaults` (added with K-10/K-11) compares `len(args)` against
+ALL of the callee's declared parameters, **including the receiver**, while a method call's
+`args` list excludes it (the receiver travels through `self_param`/`call_codes`
+separately, see `_emit_device_call`). `self.augmented(np.float32(i + j))` therefore
+answers `len(args) == 1` against `[self, x]` and refuses the one argument the call did
+supply. The refusal is deterministic -- python runs the same body, so the two backends
+disagree -- and a module-level helper call (`scale_of(i, j)`, whose `args` list carries
+every argument) keeps working, which is why the plain-helper tests still pass.
 
 ## 6. Answers to the ten questions
 
