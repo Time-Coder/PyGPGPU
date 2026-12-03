@@ -173,7 +173,11 @@ in the second session, both caught before anything was committed:
 - Tests UPDATED to the refused shape (the guarded member store):
   `tests/test_kernel_generated_layout.py`,
   `tests/test_blackbox_usage_round2.py`,
-  `tests/test_kernel_classmethod_kernels.py`.
+  `tests/test_kernel_classmethod_kernels.py`. Their generated-source readers
+  (`_source_of`/`_generated_source`, and `test_kernel_typing.py`'s) now target the
+  kernel's own module file by SOURCE-STEM instead of "newest/first in the directory":
+  the pykernels directory is shared by every module the process compiled, and a
+  newest/first read raced whatever compiled around the launch.
 
 ## The probe environment
 
