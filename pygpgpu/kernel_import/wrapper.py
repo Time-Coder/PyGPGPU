@@ -263,15 +263,45 @@ class KernelImportWrapper:
             return
         tables:Dict[str, Dict[str, type]] = _scalar_tables(backend)
         scalar_types:Dict[str, type] = tables.get("basic", {})
+        vec_types:Dict[str, type] = tables.get("vec", {})
+        import numpy as _np
         from ..kernel.translator import (  # noqa: PLC0415 (import cycle)
             check_integer_range,
             ctypes_device_type_name,
         )
 
         for (name, type_str), value in zip(signature, bound):
-            if type_str.strip().endswith("*"):
-                continue                 # a buffer's dtype is checked by the dispatch
-            expected:Optional[type] = scalar_types.get(type_str.strip())
+            pointer:bool = type_str.strip().endswith("*")
+            base:str = (type_str.strip()[:-1].strip() if pointer else type_str.strip())
+            if pointer:
+                # A bracket names the backend outright, so `_declaration_accepts`'s dtype
+                # gate (the bare call's backend-selection check) never runs: the launch's
+                # own binding then CONVERTED the array to the declared element dtype
+                # (`astype`), and a float64 argument into a `float*` lost range and
+                # precision with nothing reported (K-07). The declared element type is the
+                # caller's contract with that source, so a mismatch refuses here, with
+                # both types named. An element type neither table carries (a struct, a
+                # vector the backend spells differently) is the launch binding's business.
+                if not isinstance(value, _np.ndarray):
+                    continue
+                expected:object = (scalar_types.get(base) or vec_types.get(base))
+                if expected is None:
+                    continue
+                try:
+                    declared_dtype:object = _np.dtype(expected)
+                except TypeError:
+                    continue
+                if declared_dtype != value.dtype:
+                    raise TypeError(
+                        f"{self._name}[{backend}]: parameter '{name}' is declared "
+                        f"'{base}*' but the argument is a {value.dtype} array: a "
+                        f"handwritten kernel's pointer is the caller's contract with "
+                        f"that source, and converting silently loses range or precision "
+                        f"({value.dtype} -> {declared_dtype}). Pass a "
+                        f"{declared_dtype} array, or declare the parameter with the "
+                        f"dtype the array carries")
+                continue
+            expected = scalar_types.get(base)
             if expected is None:
                 continue
             declared:Optional[str] = ctypes_device_type_name(expected)

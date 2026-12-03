@@ -42,7 +42,6 @@ the reproducer on every backend.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
-| K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
@@ -319,20 +318,6 @@ what was observed.
 | An `inline` block assigning a local after its loop | refused: the tail binds a local in the launch's own namespace, not the caller's |
 
 ## 5. `@kernel`: defects
-
-<a id="k-07"></a>
-### K-07 (S1) `kernel_import`: a wrong-dtype pointer argument converts silently
-
-```python
-vecops.negate["opencl"](np.array([1e40, 16777217.0, 0.1, -2.5], np.float64), 4)
-# result: [-inf, -16777216.0, -0.10000000149, 2.5]   (exact: [-1e40, -16777217, -0.1, 2.5])
-```
-
-The parameter is declared `float*`. A float64 array is converted to float32,
-negated, and converted back, losing range and precision; an int64 array goes
-through float the same way. AGENTS.md states that a `.metal` module refuses a
-wrong dtype at the call; the OpenCL path does not. The kernel also accepts
-`n = 100` over 4 elements (a handwritten kernel's own bound, by design).
 
 <a id="k-13"></a>
 ### K-13 (S3) Python raises, the device returns a value

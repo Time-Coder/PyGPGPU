@@ -193,6 +193,30 @@ def test_brackets_do_not_mutate_the_module_attribute(vecops, gpu_backend):
     np.testing.assert_allclose(out, a + b + 1.0)
 
 
+def test_a_wrong_dtype_pointer_argument_is_refused(vecops):
+    """K-07: `float*` refuses a float64 array instead of converting silently.
+
+    A bracket names the backend outright, so the bare call's backend-selection dtype
+    gate never ran, and the launch's own binding converted the array to the declared
+    element dtype -- a float64 argument into a `float*` lost range and precision
+    (1e40 became -inf) with nothing reported. The declared element type is the
+    caller's contract with that source, so the mismatch refuses with both named.
+    """
+    values:np.ndarray = np.array([1e40, 16777217.0, 0.1, -2.5], np.float64)
+    with pytest.raises(TypeError, match="'float\\*'"):
+        vecops.negate["opencl"](values, 4)
+    # The refusal happens before any launch, so the caller's array is untouched.
+    assert values[0] == 1e40
+
+
+def test_the_matching_dtype_still_launches(vecops):
+    """The dtype the declaration names keeps working, in place."""
+
+    values:np.ndarray = np.array([1.0, 2.0, -3.0], np.float32)
+    vecops.negate["opencl"](values, 3)
+    np.testing.assert_allclose(values, [-1.0, -2.0, 3.0])
+
+
 def test_a_missing_runtime_defers_its_error_to_first_use():
     """A machine without a runtime can still import a module whose source exists.
 
