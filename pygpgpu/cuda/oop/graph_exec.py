@@ -29,7 +29,8 @@
 # call's duration.
 from __future__ import annotations
 
-from ctypes import c_void_p, cast, pointer, POINTER
+import threading
+from ctypes import pointer
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -37,7 +38,6 @@ import numpy as np
 from ..driver import CUDA
 from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
-                               _extent_of, _extent_of_shape,
                                _fill_scalar, _host_pointer,
                                _matching_cache_entry, _member_arrays_of,
                                _node_arg_dtypes,
@@ -51,6 +51,7 @@ from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
 from .graph_conditional import _ConditionalBind, _ConditionalGraphMixin
 from .graph_coverage import check_call_coverage as _check_call_coverage
 from .graph_gnp import _GraphGnpMixin
+from .graph_binding_update import _fill_node_params
 
 class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
     """One instantiated CUDA graph, bound to one plan and one device.
@@ -122,6 +123,13 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         self._array_params: set = array_params
         self._param_names: List[str] = param_names
         self._first_values: Tuple[object, ...] = first_values
+        # The per-call launch section is serialized: the slots, the pointer
+        # array and the params struct are THIS executor's state, and two
+        # threads calling one graph object interleaved the fill and the
+        # SetParams (the G-06 argument mixing). The lock covers the whole
+        # fill-SetParams-launch section -- the host work a call does before
+        # the enqueue returns.
+        self._launch_lock: threading.Lock = threading.Lock()
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, np.dtype]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -165,7 +173,14 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
                 queued: Stream = self.context.get_async_stream(blocking=True)
                 try:
                     _check_call_coverage(self.plan, values, instance)
-                    self.launch(values, queued, instance)
+                    # One graph object, one per-call state: the slots the
+                    # update fills, the pointer array it rebuilds and the
+                    # params struct it names live on THIS executor, so two
+                    # threads launching the same graph hold the launch lock
+                    # across the whole fill-SetParams-launch section -- the
+                    # interleaving that mixed two calls' arguments (G-06).
+                    with self._launch_lock:
+                        self.launch(values, queued, instance)
                 except BaseException as error:
                     future.set_exception(error)
                 finally:
@@ -176,7 +191,8 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
             return future
         _check_call_coverage(self.plan, values, instance)
         try:
-            self.launch(values, stream, instance)
+            with self._launch_lock:
+                self.launch(values, stream, instance)
         except BaseException:
             self.context.release_async_stream(stream)
             raise
@@ -377,90 +393,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
                                                 values, uploaded, instance)
                 continue
             binding: _NodeBinding = self._bindings[index]
-            kernel_params: List[c_void_p] = []
-            for name, slot, source_array in binding.scalar_order:
-                # A body scalar comes from the caller -- or from the plan's
-                # own snapshot, when the call site passed a build-time scalar
-                # (`fill[(4,)](out, 2.0)`); a shape/stride extent the
-                # translator derived comes from its SOURCE ARRAY's shape (a
-                # graph parameter's value, or the plan's own frozen shape
-                # when the array is a body creation).
-                if name in node.arg_consts:
-                    _fill_scalar(slot, node.arg_consts[name])
-                elif name in node.arg_members:
-                    # A receiver member (`self.factor`): the call's own
-                    # instance, read fresh per launch -- the same value the
-                    # struct pack and the oracle read.
-                    _fill_scalar(slot, getattr(instance, node.arg_members[name]))
-                elif isinstance(source_array, tuple) and source_array[0] == "member":
-                    # A shape/stride extent of a receiver-member ARRAY: from
-                    # the call's instance, the same derivation the plain
-                    # path bakes from the caller's array.
-                    _fill_scalar(slot,
-                                 _extent_of(name,
-                                            getattr(instance, source_array[1])))
-                elif source_array is None:
-                    _fill_scalar(slot, values[node.arg_params[name]])
-                elif isinstance(source_array, tuple) and source_array[0] == "created":
-                    created: object = self._created_by_name[source_array[1]]
-                    _fill_scalar(slot,
-                                 _extent_of_shape(name,
-                                                  tuple(created.shape)))  # ty: ignore[unresolved-attribute]
-                else:
-                    array_value: object = values[source_array[1]]
-                    _fill_scalar(slot, _extent_of(name, array_value))
-            for slot_position, (name, slot, _source) in enumerate(binding.scalar_order):
-                kernel_params.append(cast(binding.pointers[slot_position], c_void_p))
-            array_base: int = len(binding.scalar_order)
-            self_param: str = getattr(node.kernel, "_self_param", "") or ""
-            for slot_position, (name, buffer) in enumerate(binding.array_order):
-                created_name: Optional[str] = node.arg_created.get(name)
-                if created_name is not None:
-                    # A body creation: its buffer is the executor's own, no
-                    # upload and no read-back -- the caller never sees it.
-                    kernel_params.append(
-                        cast(binding.pointers[array_base + slot_position],
-                             c_void_p))
-                    continue
-                if binding.receiver_state is not None \
-                        and (name == self_param
-                             or name.startswith(f"_{self_param}_")):
-                    # A receiver pointer (the struct, or a member array): the
-                    # receiver round above refreshed its contents from this
-                    # call's instance -- no upload here, and the caller never
-                    # sees the bytes (members are read-only through a graph).
-                    kernel_params.append(
-                        cast(binding.pointers[array_base + slot_position],
-                             c_void_p))
-                    continue
-                if name in node.arg_members:
-                    # A receiver-member ARRAY argument: its graph-owned
-                    # buffer is bound and refreshed by the receiver round
-                    # above -- no upload, no read-back (read-only through a
-                    # graph; a kernel writing through it refused at build).
-                    kernel_params.append(
-                        cast(binding.pointers[array_base + slot_position],
-                             c_void_p))
-                    continue
-                graph_index: int = node.arg_params[name]
-                value: object = values[graph_index]
-                if graph_index not in uploaded:
-                    self._upload(binding.array_pointers[name],
-                                 value, graph_index)
-                    uploaded[graph_index] = value
-                elif graph_index in self._gnp_bindings:
-                    # The upload ran once (the array's own binding), but
-                    # EVERY node binding this parameter must name that
-                    # buffer -- a second node's slot still holds the
-                    # executor's own address, and its kernel would read the
-                    # graph buffer the upload skipped.
-                    binding.array_pointers[name][0] = \
-                        int(hash(self._gnp_bindings[graph_index][0]))
-                kernel_params.append(cast(binding.pointers[array_base + slot_position],
-                                          c_void_p))
-            binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
-            binding.params.kernelParams = cast(
-                binding.param_array, POINTER(c_void_p))
+            _fill_node_params(self, binding, node, values, instance, uploaded)
             CUDA.cuGraphExecKernelNodeSetParams_v2(self._exec, self._nodes[index],
                                                    pointer(binding.params))
         CUDA.cuGraphLaunch(self._exec, stream.id)

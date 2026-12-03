@@ -24,11 +24,12 @@ from ..driver import CUDA
 from ..driver.cutypes import CUcontext, CUgraph
 from ..driver.cuinfo_sig_graph import CUDA_KERNEL_NODE_PARAMS, CUgraphNodeParams
 from ...graph.plan import GraphConditional
-from ...graph.bindings import (_extent_of, _extent_of_shape, _extent_source,
-                               _fill_scalar, _scalar_slot)
+from ...graph.bindings import (_extent_source,
+                               _scalar_slot)
 from .cond_set import _cond_set_function
 from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
                          _dispatch_of)
+from .graph_binding_update import _fill_node_params
 from .graph_lowlevel import _add_conditional_node, _add_kernel_node
 
 
@@ -252,62 +253,8 @@ class _ConditionalGraphMixin:
             body_binding: _NodeBinding
             for node_position, body_node in enumerate(body):
                 body_binding = bind.bindings[body_index][node_position]
-                kernel_params: List[c_void_p] = []
-                for name, slot, source_array in body_binding.scalar_order:
-                    if name in body_node.arg_consts:
-                        _fill_scalar(slot, body_node.arg_consts[name])
-                    elif name in body_node.arg_members:
-                        _fill_scalar(slot,
-                                     getattr(instance,
-                                             body_node.arg_members[name]))
-                    elif isinstance(source_array, tuple) and source_array[0] == "member":
-                        _fill_scalar(
-                            slot,
-                            _extent_of(name,
-                                       getattr(instance, source_array[1])))
-                    elif source_array is None:
-                        _fill_scalar(slot, values[body_node.arg_params[name]])
-                    elif isinstance(source_array, tuple) and source_array[0] == "created":
-                        created: object = self._created_by_name[source_array[1]]
-                        _fill_scalar(
-                            slot,
-                            _extent_of_shape(name, tuple(created.shape)))  # ty: ignore[unresolved-attribute]
-                    else:
-                        array_value: object = values[source_array[1]]
-                        _fill_scalar(slot, _extent_of(name, array_value))
-                for slot_position, (_name, _slot, _source) in \
-                        enumerate(body_binding.scalar_order):
-                    kernel_params.append(
-                        cast(body_binding.pointers[slot_position], c_void_p))
-                array_base: int = len(body_binding.scalar_order)
-                for slot_position, (name, buffer) in \
-                        enumerate(body_binding.array_order):
-                    created_name: Optional[str] = body_node.arg_created.get(name)
-                    if created_name is not None:
-                        kernel_params.append(
-                            cast(body_binding.pointers[array_base + slot_position],
-                                 c_void_p))
-                        continue
-                    if name in body_node.arg_members:
-                        # A receiver-member ARRAY argument: refreshed by the
-                        # receiver round, read-only through the graph.
-                        kernel_params.append(
-                            cast(body_binding.pointers[array_base + slot_position],
-                                 c_void_p))
-                        continue
-                    graph_index: int = body_node.arg_params[name]
-                    value: object = values[graph_index]
-                    if graph_index not in uploaded:
-                        self._upload(body_binding.array_pointers[name],
-                                     value, graph_index)
-                        uploaded[graph_index] = value
-                    kernel_params.append(
-                        cast(body_binding.pointers[array_base + slot_position],
-                             c_void_p))
-                body_binding.param_array = \
-                    (c_void_p * len(kernel_params))(*kernel_params)
-                body_binding.params.kernelParams = cast(
-                    body_binding.param_array, POINTER(c_void_p))
+                _fill_node_params(self, body_binding, body_node, values,
+                                  instance, uploaded)
                 CUDA.cuGraphExecKernelNodeSetParams_v2(
                     self._exec, bind.body_ids[body_index][node_position],
                     pointer(body_binding.params))

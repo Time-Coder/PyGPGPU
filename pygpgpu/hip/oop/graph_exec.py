@@ -13,6 +13,7 @@
 # never aliased to CUDA's).
 from __future__ import annotations
 
+import threading
 from ctypes import c_void_p, cast, pointer, POINTER
 from typing import Dict, List, Optional, Tuple
 
@@ -139,6 +140,11 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         self._written_by: set = written_params
         self._array_params: set = array_params
         self._first_values: Tuple[object, ...] = first_values
+        # The per-call launch section is serialized (the CUDA executor's own
+        # fact): the slots, the pointer array and the params struct are THIS
+        # executor's state, and two threads calling one graph object
+        # interleaved the fill and the SetParams (the G-06 argument mixing).
+        self._launch_lock: threading.Lock = threading.Lock()
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, object]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -171,7 +177,14 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                 queued: Stream = self.context.get_async_stream(blocking=True)
                 try:
                     _check_call_coverage(self.plan, values, instance)
-                    self.launch(values, queued, instance)
+                    # One graph object, one per-call state: the slots the
+                    # update fills, the pointer array it rebuilds and the
+                    # params struct it names live on THIS executor, so two
+                    # threads launching the same graph hold the launch lock
+                    # across the whole fill-SetParams-launch section -- the
+                    # interleaving that mixed two calls' arguments (G-06).
+                    with self._launch_lock:
+                        self.launch(values, queued, instance)
                 except BaseException as error:
                     future.set_exception(error)
                 finally:
@@ -182,7 +195,8 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
             return future
         _check_call_coverage(self.plan, values, instance)
         try:
-            self.launch(values, stream, instance)
+            with self._launch_lock:
+                self.launch(values, stream, instance)
         except BaseException:
             self.context.release_async_stream(stream)
             raise

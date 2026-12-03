@@ -21,6 +21,7 @@
 # `cl_mem` handle, whose bytes change freely.
 from __future__ import annotations
 
+import threading
 from ctypes import pointer
 from typing import Dict, List, Optional, Tuple
 
@@ -80,6 +81,11 @@ class GraphExecOpenCL:
         self._written_by: set = written_params
         self._bindings: List[_NodeBinding] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
+        # The per-call rounds are serialized: `set_data` re-binds the graph
+        # buffers' host pointers for the upload, and the read-back re-binds
+        # them again for THIS call -- executor state two concurrent calls
+        # would interleave (the G-06 mixing; see the CUDA executor's lock).
+        self._launch_lock: threading.Lock = threading.Lock()
         self._buffer, self._bindings, self._array_buffers, self._entry_points, \
             receiver_states, self._member_arg_buffers = \
             record_plan(plan, context, param_names, first_values, array_params,
@@ -128,7 +134,14 @@ class GraphExecOpenCL:
                 worker_queue: CommandQueue = self.context.get_async_queue(device, blocking=True)
                 try:
                     self._check_call_coverage(values, instance)
-                    events: List[Event] = self.launch(values, worker_queue, instance)
+                    # One graph object, one per-call state: the upload round's
+                    # set_data re-binds the graph buffers' host pointers, and
+                    # the read-back round re-binds them again for THIS call --
+                    # two threads interleaving those rounds mixed their
+                    # arrays (the G-06 mixing; this backend measured correct
+                    # in the reference's runs, and the lock keeps it so).
+                    with self._launch_lock:
+                        events: List[Event] = self.launch(values, worker_queue, instance)
                     if not nonblocking:
                         worker_queue.wait()
                         self._drain(events)
@@ -154,7 +167,8 @@ class GraphExecOpenCL:
             return None
         self._check_call_coverage(values, instance)
         try:
-            events: List[Event] = self.launch(values, queue, instance)
+            with self._launch_lock:
+                events: List[Event] = self.launch(values, queue, instance)
         except BaseException:
             self.context.release_async_queue(queue)
             raise

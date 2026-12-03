@@ -41,7 +41,6 @@ the reproducer on every backend.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-06 | S1 | graph threads | One graph object called from several threads mixes their arguments (cuda/hip) |
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | G-11 | S3 | graph launch | `launch().result()` is `None` on a device and the return value on python |
 | G-13 | S3 | graph creations | `np.zeros(2, 2)` is accepted by the plan and refused by numpy |
@@ -186,33 +185,12 @@ Classmethod graphs do not work ([G-14](#g-14)).
 - One executor is built per backend, device and argument signature (dtypes and
   shapes, plus receiver member shapes; on opencl also scalar values).
 - `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work.
-- Sixteen `launch()` calls in flight from one thread are correct. Calls from
-  several threads on one graph object are not ([G-06](#g-06)); one graph object
-  per thread is correct.
+- Sixteen `launch()` calls in flight from one thread are correct; calls from
+  several threads on one graph object are correct too (the executor's
+  per-call launch section is serialized).
 - One graph object can be called on cuda, hip and opencl in one process.
 
 ## 3. `@graph`: defects
-
-<a id="g-06"></a>
-### G-06 (S1) One graph object called from several threads mixes their arguments
-
-```python
-@graph
-def g(out, v):
-    fill[(4,)](out, v)
-
-# 8 threads, each calling g["cuda"](outs[i], float(i)) 20 times
-```
-
-On cuda 5 of 8 outputs are wrong and on hip 4 to 5; no error is raised. The
-same holds when each thread uses `g[backend].launch(...).result()`. One graph
-object per thread is correct, the same calls made serially are correct, and
-opencl was correct in these runs.
-
-Cause: the executor keeps per-call state on itself with no lock. Each node's
-`_NodeBinding` holds the scalar slots and the parameter array that the update
-fills, and `launch` assigns `self._stream`, so two threads overwrite each
-other's values between the fill and `cuGraphExecKernelNodeSetParams`.
 
 <a id="g-10"></a>
 ### G-10 (S3) Module constants are frozen on the device and re-read by the oracle
