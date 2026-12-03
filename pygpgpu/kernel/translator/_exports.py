@@ -177,6 +177,7 @@ EXPORTED_NAMES = [
     "_record_return_slots",
     "_record_subscript_indices",
     "_referenced_names",
+    "_refuse_cross_element_read",
     "_refuse_per_item_parameter_store",
     "_refuse_per_item_read",
     "_refuse_unsupported_random",

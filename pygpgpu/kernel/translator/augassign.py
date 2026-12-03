@@ -202,6 +202,10 @@ class _AugassignMixin:
         # read-modify-write on one launch-wide location, so it is the device atomic over
         # the member's own address -- the same answer `global X += 1` already gives
         # (K-09). An operator with no atomic counterpart is refused with the reason.
+        # An augmented store whose value reads another element of the SAME array is the
+        # K-04 loop-carried dependency, and refuses the same way the plain store does.
+        if isinstance(node.target, ast.Subscript):
+            self._refuse_cross_element_read(node.target, node)
         member_target:Optional[Tuple[str, object]] = self._member_augassign_target(node)
         if member_target is not None:
             atomic_name:Optional[str] = self.ATOMIC_ASSIGN_OPS.get(op_name)

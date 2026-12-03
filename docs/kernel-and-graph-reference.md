@@ -42,7 +42,6 @@ the reproducer on every backend.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
-| K-04 | S1 | kernel arrays | A loop-carried array dependency races with no diagnostic |
 | K-06 | S1 | kernel host region | A write to an input above the loop is lost on the device |
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
@@ -260,7 +259,7 @@ what was observed.
 | `out[idx[i]] *= 2` | refused |
 | A scalar rebound in the loop (`v = v * 2`) | refused: per-item is silent, the shared slot is the spelling |
 | A running value read inside the loop (`out[i] = acc`) | refused (the reads race) |
-| `out[i + 1] = out[i] + 1`, `x[i] = x[i + 1]` | **races** ([K-04](#k-04)) |
+| `out[i + 1] = out[i] + 1`, `x[i] = x[i + 1]` | refused: a loop-carried array dependency (the reads race) |
 | `global X; X += 1` | supported: atomic, written back |
 | `global X; X = i` | refused as a race |
 | `obj.mass = x[i]` in the loop | refused (the stores race) |
@@ -323,24 +322,6 @@ what was observed.
 | An `inline` block assigning a local after its loop | **lost** ([K-08](#k-08)) |
 
 ## 5. `@kernel`: defects
-
-<a id="k-04"></a>
-### K-04 (S1) A loop-carried array dependency races
-
-```python
-@kernel
-def shift_left(x):
-    for i in range(x.shape[0] - 1):
-        x[i] = x[i + 1]
-
-x = np.arange(100000, dtype=np.float32)
-shift_left["cuda"](x)       # 99998 of 100000 elements differ from python
-```
-
-`x[i + 1] = x[i]` leaves every element 0. `out[i + 1] = out[i] + 1` happened to
-match python in these runs, which is luck, not ordering. Nothing warns; a body
-that writes `a[f(i)]` and reads `a[g(i)]` with `f != g` could at least be
-reported.
 
 <a id="k-06"></a>
 ### K-06 (S1) A write to an input above the loop is lost on the device

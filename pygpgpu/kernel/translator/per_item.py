@@ -1,6 +1,7 @@
-# The per-item race refusals: K-02 and K-03, the shapes whose device answer
-# silently differs from python because the statement's meaning comes from the
-# iterations *before* the current one -- a running scalar read too early.
+# The per-item race refusals: K-02, K-03 and K-04, the shapes whose device
+# answer silently differs from python because the statement's meaning comes
+# from the iterations *before* the current one -- a running scalar, or another
+# element of the same array.
 from __future__ import annotations
 
 import ast
@@ -8,6 +9,9 @@ from typing import List, Set
 
 from .notation import (
     DeviceType,
+)
+from .predicates import (
+    is_ptr,
 )
 from .walk import (
     _assigned_name_of,
@@ -160,3 +164,56 @@ class _PerItemStateMixin:
             f"initialized above the loop and read after it (`total = 0.0` above, "
             f"`total += ...` inside) -- that one becomes a single shared location "
             f"updated atomically", node)
+
+    def _refuse_cross_element_read(self, target:ast.Subscript, node:ast.AST)->None:
+        """Refuse a write to one element of an array that reads another (K-04).
+
+        `x[i] = x[i + 1]` or `out[i + 1] = out[i] + 1` is a loop-carried dependency: each
+        iteration's write feeds a neighbour's read, so python's sequential answer depends
+        on the order. The work items run in parallel and nothing orders them -- the
+        shifted array answered 99998 of 100000 elements differently from python, and
+        `out[i + 1] = out[i] + 1` only matched by scheduling luck. The proof here is
+        deliberately textual: the read's index expression has to *be* the write's (the
+        same AST), which is what keeps `out[i] = out[i] * 2` and the gather spelling
+        `out[idx[i]] = out[idx[i]] * 2` legal -- each work item provably touches its own
+        element -- while any other read of the same array refuses.
+
+        Only a *parameter* array fires (a private array created inside the body is one
+        per work item, and its elements are this item's own; a work-group buffer's
+        elements are the group's own). A device helper's body is not scanned: its
+        translator never sets `is_kernel`, and a helper's serial walk over its own
+        parameter may be exactly the sequential code the caller means.
+        """
+        if not self.is_kernel:
+            return
+        array:str = self._array_name(target.value)
+        if not array:
+            return
+        binding:DeviceType = self._lookup(array)
+        if not (isinstance(binding, tuple) and is_ptr(binding)):
+            return
+        for sub in ast.walk(node):
+            if not (isinstance(sub, ast.Subscript) and sub is not target):
+                continue
+            try:
+                read_array:str = self._array_name(sub.value)
+            except SyntaxError:
+                # Not an array expression at all (`ray.at(t)["x"]`, a member read): the
+                # cross-element question only means anything between two subscripts of
+                # the same array.
+                continue
+            if read_array != array:
+                continue
+            if ast.dump(sub.slice) == ast.dump(target.slice):
+                continue
+            write_text:str = (ast.get_source_segment(self.source_text, target) or "")
+            read_text:str = (ast.get_source_segment(self.source_text, sub) or "")
+            self._error(
+                f"this statement writes one element of '{array}' and reads a different "
+                f"element of the same array ('{write_text}' stores, '{read_text}' "
+                f"loads) inside the magic loop: the work items run in parallel, so the "
+                f"read may see a value another work item has already overwritten, and "
+                f"python's sequential answer is lost. Read the input from a separate "
+                f"array (`y[i] = x[i + 1]`), or split the body into two passes (two "
+                f"magic loops -- the first reads the array, the second writes it), "
+                f"which the launch runs back to back", node)

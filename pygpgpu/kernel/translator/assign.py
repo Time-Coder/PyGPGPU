@@ -384,6 +384,9 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
             if is_image(base_t):
                 self._emit_image_write(base_code, base_t, target, code)
                 return
+            # A write to one element that reads another element of the same array is a
+            # loop-carried dependency the parallel work items cannot honour (K-04).
+            self._refuse_cross_element_read(target, node)
             if isinstance(target.slice, ast.Tuple):
                 # A tuple-indexed store broadcasts across the sub-array python's partial
                 # index selects: `image[0, 0] = value` on a 3-D array writes the whole
