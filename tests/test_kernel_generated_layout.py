@@ -38,6 +38,15 @@ def _cache_dir_of(kernel_object, backend) -> str:
     raise AssertionError(f"no cache_dir on {kernel_object!r}")
 
 
+def _raw_of(kernel_object):
+    """The PyKernel a (possibly bound or bracketed) kernel object wraps."""
+    for candidate in (kernel_object, getattr(kernel_object, "_kernel", None),
+                      getattr(kernel_object, "__func__", None)):
+        if candidate is not None and hasattr(candidate, "raw_func"):
+            return candidate.raw_func
+    raise AssertionError(f"no raw_func on {kernel_object!r}")
+
+
 def _generated_source(kernel_object, *args, backend="cuda") -> str:
     """Run a kernel and return the C source it was compiled from."""
     # A bound kernel method's own PyKernel lives on the instance (camera.render);
@@ -48,7 +57,15 @@ def _generated_source(kernel_object, *args, backend="cuda") -> str:
     extension = {"cuda": "cu", "opencl": "cl", "hip": "hip"}[backend]
     files = sorted(glob.glob(f"{cache_dir}/*.{extension}"))
     assert files, f"no generated source under {cache_dir}"
-    newest = max(files, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
+    # The generated file is named after the kernel's own SOURCE MODULE
+    # (`source_path`); the directory is shared by every module this process
+    # compiled, and a newest-file read raced whatever compiled into it around
+    # this launch.
+    source_stem:str = pathlib.Path(_raw_of(kernel_object).__code__.co_filename).stem
+    owned = [path for path in files
+             if pathlib.Path(path).stem == source_stem]
+    assert owned, f"no generated source named *{source_stem}* under {cache_dir}"
+    newest = max(owned, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
     return pathlib.Path(newest).read_text(encoding="utf-8")
 
 

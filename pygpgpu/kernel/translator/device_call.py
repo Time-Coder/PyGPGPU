@@ -4,17 +4,12 @@ import ast
 import os
 import types
 from typing import (Callable, Dict, List, Optional, Tuple)
-from ..structs import dtype_for as structs_dtype_for
 from .notation import (
-    PTR,
     Translated,
 )
-from .call_defaults import _bind_omitted_defaults
+from .call_defaults import _assemble_call_arguments
 from .receivers import (
     _helper_globals,
-)
-from .vectors import (
-    is_vec,
 )
 from .walk import (
     short_hash,
@@ -53,64 +48,14 @@ class _DeviceCallMixin:
                 f"'{name}' is not a python function this translator can compile into device "
                 f"code (only functions defined in python source are supported)", node)
 
-        # A helper that is a method of the kernel's own class keeps the same receiver:
-        # its self.xxx references become extra _self_xxx parameters appended after the
-        # caller's, and the call site passes them through in that order.
-        #
-        # A *value* method (`ray.at(t)`) is different: the receiver is already the call's
-        # first argument, so it binds as the callee's own first positional parameter
-        # (`def at(self, t)` is `(Ray* self, float t)`) and declares no `_self_` slot.
-        self_types:Dict[str, object] = ({} if receiver_as_argument
-                                     else self.self_attr_types if self_param else {})
-        # How many of the callee's own parameters the call does not spell: a method's
-        # receiver is inserted ahead of the arguments unless the call passes it as one.
-        receiver_offset:int = 1 if (self_param and not receiver_as_argument) else 0
-        # A structure argument always travels as a pointer, so a local value is passed by
-        # its address: the callee reads the members through `->` and a store lands in the
-        # caller's own value, which is what a method's receiver needs.
-        for index, (code, value_t) in enumerate(args):
-            if (isinstance(value_t, str) and structs_dtype_for(value_t) is not None
-                    and not is_vec(value_t)):
-                # A compound literal has no address: `&((T{...}))` is not valid C, so a
-                # value built straight into the call (`self.hit(ray, Interval(0, inf))`)
-                # is stored in a local first. The temporary is emitted before this
-                # statement, which is the same shape a named construction already takes.
-                # OpenCL C spells the literal with designated initialisers --
-                # `((T){...})`, one more wrapping pair than CUDA's `(T{...})` --
-                # so one regex accepts both shapes; without it an OpenCL call
-                # reaches `&((T){...})` and the compiler refuses it ("taking the
-                # address of a temporary").
-                literal_head:re.Pattern[str] = re.compile(
-                    rf"^\(\(?{re.escape(value_t)}\)?{{")
-                if literal_head.match(code):
-                    temporary:str = f"_arg{self._next_temp()}"
-                    self._emit(f"{value_t} {temporary} = {code};")
-                    code = temporary
-                args[index] = (f"&({code})", (PTR, value_t))
-        call_codes:List[str] = [c for c, _ in args]
-        # The receiver is a method's first parameter, exactly as in the signature the
-        # callee builds (see FunctionTranslator.__init__), so it is passed first. The
-        # array attributes come after the caller's arguments, as their own parameters.
-        # A cross-class classmethod call carries no receiver at all: the callee's
-        # `cls.<attr>` reads are compile-time constants (see class_constants), so the
-        # callee's signature has no cls parameter to fill.
-        if self.self_struct_members and not receiver_as_argument:
-            call_codes.insert(0, self.self_param)
-        call_codes.extend(f"_self_{attr}" for attr in self_types)
-        # The caller's own arguments come first, then the receiver struct, then the array
-        # attributes -- the same order the callee binds them in, and the same order the
-        # call codes below follow.
-        param_types:List[object] = ([t for _, t in args]
-                                 + ([self.self_struct_type]
-                                    if self_param and self.self_struct_members
-                                    and not receiver_as_argument and not class_constants
-                                    else [])
-                                 + list(self_types.values()))
+        # The call-site argument assembly -- the receiver/`_self_` forwarding, the
+        # structure-argument addresses, the omitted-default accounting (K-17) --
+        # lives in `call_defaults.py`, whose subject this is.
+        call_codes, param_types, self_types, receiver_offset = \
+            _assemble_call_arguments(self, name, raw_func, args, node,
+                                     self_param, receiver_as_argument,
+                                     class_constants, leading_skips)
 
-        # A parameter the call site omits but the helper declares with a default
-        # binds the default's own type (the K-11 fix, see the helper below).
-        _bind_omitted_defaults(name, raw_func, args, call_codes, param_types,
-                               node, self.type_map)
         # The helper's generated code embeds where its raise sites land in the *caller's*
         # table (`EXCEPTION_BASE`), so two call sites with different bases are two different
         # functions. Only a raising helper has a base at all, and a non-raising one keys
@@ -412,12 +357,21 @@ class _DeviceCallMixin:
         base:str = func.__name__
         # A method is named after the class it is *defined on*, which `__qualname__` records:
         # `Ray.at` is `Ray_at`, never the receiving kernel's own class. A plain function has
-        # no dot in its qualname, and a nested definition (`<locals>` in it) has no class.
+        # no dot in its qualname, and a nested definition (`<locals>` in it) has no class --
+        # but its owner CHAIN still discriminates two same-named methods of two classes,
+        # which the bare name does not: `Base.sample` and `Derived.sample` defined in one
+        # file's function body shared one C name, and a `super().sample(...)` call reached
+        # the override's own body -- infinite recursion, an illegal address at first launch
+        # (the K-17 family's second half). The chain is sanitized into the name instead of
+        # dropped: every character a C identifier cannot carry becomes an underscore, so
+        # `...<locals>.Base.sample` and `...<locals>.Derived.sample` stay two functions.
         qualname:str = getattr(func, "__qualname__", "")
         if "." in qualname:
             owner_name:str = qualname.rsplit(".", 1)[0]
             if "<" not in owner_name:
                 base = f"{owner_name}_{func.__name__}"
+            else:
+                base = re.sub(r"\W", "_", qualname)
         module_file:str = getattr(getattr(func, "__code__", None), "co_filename", "")
         module_mark:str = os.path.basename(module_file) if module_file else ""
         signature:str = module_mark + '|' + type_sig(types)

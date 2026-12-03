@@ -95,17 +95,21 @@ def _source_of(bound, *args, backend:str):
     cache_dir = inner._cache_dir(backend)
     import glob
     import pathlib
-    import re as _re
     import shutil
     shutil.rmtree(cache_dir, ignore_errors=True)
     bound[backend](*args)
     extension = {"cuda": "cu", "opencl": "cl", "hip": "hip", "metal": "metal"}[backend]
     files = sorted(glob.glob(f"{cache_dir}/*.{extension}"))
     assert files, f"no generated source under {cache_dir}"
-    stem = _re.sub(r"\W+", "_", inner.__name__)
-    owned = [path for path in files if stem in pathlib.Path(path).name]
-    picks = owned or files
-    newest = max(picks, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
+    # The generated file is named after the kernel's own SOURCE MODULE
+    # (`source_path`), not after the function: the directory is shared by
+    # every module this process compiled, and a newest-file read raced
+    # whatever compiled into it around this launch.
+    source_stem:str = pathlib.Path(inner.raw_func.__code__.co_filename).stem
+    owned = [path for path in files
+             if pathlib.Path(path).stem == source_stem]
+    assert owned, f"no generated source named *{source_stem}* under {cache_dir}"
+    newest = max(owned, key=lambda path: pathlib.Path(path).stat().st_mtime_ns)
     return pathlib.Path(newest).read_text(encoding="utf-8")
 
 

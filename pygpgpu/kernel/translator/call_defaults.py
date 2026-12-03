@@ -1,4 +1,5 @@
-# The omitted-defaulted-parameter binding of a device call site.
+# The omitted-defaulted-parameter binding of a device call site, and the
+# call-site argument assembly it is part of.
 #
 # A helper's defaulted parameter the call site omits binds the default's own
 # type: the callee's translator pairs its tree's parameters with the call's
@@ -12,14 +13,119 @@ from __future__ import annotations
 
 import ast
 import inspect
-from typing import Callable, Dict, List, Optional
+import re
+from typing import Callable, Dict, List, Optional, Tuple
 
-from .notation import Translated
+from ..structs import dtype_for as structs_dtype_for
+from .notation import PTR, Translated
 from .predicates import infer_ctype
+from .vectors import is_vec
+
+
+def _assemble_call_arguments(caller, name:str, raw_func:Callable,
+                             args:List[Translated], node:ast.Call,
+                             self_param:str, receiver_as_argument:bool,
+                             class_constants:Optional[Dict[str, object]],
+                             leading_skips:int
+                             ) -> "Tuple[List[str], List[object], Dict[str, object], int]":
+    """Assemble one call site's argument codes and the callee's parameter types.
+
+    Returns `(call_codes, param_types, self_types, receiver_offset)`: the C
+    argument codes in the callee's own parameter order, the types the callee's
+    translator pairs its tree's parameters with, the forwarded `_self_`
+    attributes, and the receiver offset the shape codes need.
+
+    A helper that is a method of the kernel's own class keeps the same
+    receiver: its self.xxx references become extra `_self_xxx` parameters
+    appended after the caller's, and the call site passes them through in that
+    order. A *value* method (`ray.at(t)`) is different: the receiver is already
+    the call's first argument, so it binds as the callee's own first positional
+    parameter (`def at(self, t)` is `(Ray* self, float t)`) and declares no
+    `_self_` slot. The caller's discovered attributes forward in EVERY shape
+    (the K-17 family's second half): a receiver handed to a plain helper
+    (`dbl_helper(self, x[i])`) chains its member reads through the helper into
+    the methods it calls on that receiver, and a class attribute (`self.gain`)
+    is not a struct member at all -- without the forwarding, the helper's own
+    translation refused the read with "discovered attributes: none". Extra
+    forwarded attributes only add unused parameters, and the monomorphization
+    key keeps the signatures apart.
+
+    A structure argument always travels as a pointer, so a local value is
+    passed by its address: the callee reads the members through `->` and a
+    store lands in the caller's own value, which is what a method's receiver
+    needs.
+    """
+    caller_types:Dict[str, object] = caller.self_attr_types
+    self_types:Dict[str, object] = dict(caller_types)
+    # How many of the callee's own parameters the call does not spell: a method's
+    # receiver is inserted ahead of the arguments unless the call passes it as one.
+    receiver_offset:int = 1 if (self_param and not receiver_as_argument) else 0
+    for index, (code, value_t) in enumerate(args):
+        if (isinstance(value_t, str) and structs_dtype_for(value_t) is not None
+                and not is_vec(value_t)):
+            # A compound literal has no address: `&((T{...}))` is not valid C, so a
+            # value built straight into the call (`self.hit(ray, Interval(0, inf))`)
+            # is stored in a local first. The temporary is emitted before this
+            # statement, which is the same shape a named construction already takes.
+            # OpenCL C spells the literal with designated initialisers --
+            # `((T){...})`, one more wrapping pair than CUDA's `(T{...})` --
+            # so one regex accepts both shapes; without it an OpenCL call
+            # reaches `&((T){...})` and the compiler refuses it ("taking the
+            # address of a temporary").
+            literal_head:re.Pattern[str] = re.compile(
+                rf"^\(\(?{re.escape(value_t)}\)?{{")
+            if literal_head.match(code):
+                temporary:str = f"_arg{caller._next_temp()}"
+                caller._emit(f"{value_t} {temporary} = {code};")
+                code = temporary
+            args[index] = (f"&({code})", (PTR, value_t))
+    call_codes:List[str] = [c for c, _ in args]
+    # The receiver is a method's first parameter, exactly as in the signature the
+    # callee builds (see FunctionTranslator.__init__), so it is passed first. The
+    # array attributes come after the caller's arguments, as their own parameters.
+    # A cross-class classmethod call carries no receiver at all: the callee's
+    # `cls.<attr>` reads are compile-time constants (see class_constants), so the
+    # callee's signature has no cls parameter to fill. A call that names no
+    # receiver at all (a plain helper, a descriptor accessor) has no slot to
+    # fill either -- the callee's signature starts at its own parameters, and
+    # inserting the caller's receiver code here made every such call one
+    # argument too long (the K-17 family's second half).
+    if self_param and caller.self_struct_members and not receiver_as_argument:
+        call_codes.insert(0, caller.self_param)
+    call_codes.extend(f"_self_{attr}" for attr in self_types)
+    # The caller's own arguments come first, then the receiver struct, then the array
+    # attributes -- the same order the callee binds them in, and the same order the
+    # call codes below follow.
+    param_types:List[object] = ([t for _, t in args]
+                             + ([caller.self_struct_type]
+                                if self_param and caller.self_struct_members
+                                and not receiver_as_argument and not class_constants
+                                else [])
+                             + list(self_types.values()))
+
+    # A parameter the call site omits but the helper declares with a default
+    # binds the default's own type (the K-11 fix, see the helper below). The
+    # count of DECLARED parameters the call feeds is `len(args)` plus the
+    # declared-but-separately-fed ones (K-17): a method helper's receiver
+    # travels through `self_param` -- one declared parameter `args` does not
+    # carry -- and a descriptor accessor's own receiver is skipped outright
+    # (`leading_skips`). The defaults' codes insert after those, which for
+    # the receiver shape is one slot past the positional codes; the callee's
+    # `param_types` pairing has no receiver slot there, so its own insertion
+    # stays at `len(args)`.
+    declared_head:int = leading_skips + receiver_offset
+    supplied:int = len(args) + declared_head
+    _bind_omitted_defaults(name, raw_func, args, call_codes, param_types, node,
+                           caller.type_map, supplied_count=supplied,
+                           code_head=supplied)
+    return call_codes, param_types, self_types, receiver_offset
+
 
 def _bind_omitted_defaults(name:str, raw_func:Callable, args:List[Translated],
                            call_codes:List[str], param_types:List[object],
-                           node:ast.Call, type_map:Optional[Dict[str, str]]) -> List[object]:
+                           node:ast.Call, type_map:Optional[Dict[str, str]],
+                           supplied_count:Optional[int] = None,
+                           code_head:Optional[int] = None) -> List[object]:
     """Extend param_types with the omitted defaulted parameters' own types.
 
     The callee's translator pairs its tree's parameters with `param_types` by
@@ -30,6 +136,20 @@ def _bind_omitted_defaults(name:str, raw_func:Callable, args:List[Translated],
     The defaults' own C literals are appended to `call_codes` in the same
     order (a python float renders with the device's float suffix).
 
+    `supplied_count` is the number of DECLARED parameters the call site feeds:
+    `len(args)` for a plain helper, plus one per declared-but-separately-fed
+    leading parameter for the other shapes (a method helper's receiver travels
+    through `self_param`, not in `args`; a descriptor accessor's own receiver
+    is skipped outright). The K-17 bug was the plain `len(args)` here: a
+    method call's `args` excludes the receiver, so the last SUPPLIED argument
+    was refused as omitted. `code_head` is where the defaults' C literals
+    insert into `call_codes` -- after the receiver's code when one travels,
+    one slot past the positional codes. `param_types` has no receiver slot on
+    that shape (the callee reads its receiver's type from the position the
+    omitted types would otherwise displace), so its own insertion stays at
+    `len(args)`, which the tree-argument pairing and the receiver's position
+    read both expect.
+
     Returns the C literals in case the caller needs them separately; the
     parameters are refused when the helper declares no default to bind.
     """
@@ -37,12 +157,20 @@ def _bind_omitted_defaults(name:str, raw_func:Callable, args:List[Translated],
     all_params:List[inspect.Parameter] = list(signature_parameters.values())
     omitted_types:List[object] = []
     omitted_codes:List[str] = []
-    for position in range(len(args), len(all_params)):
+    supplied:int = len(args) if supplied_count is None else supplied_count
+    for position in range(supplied, len(all_params)):
         parameter:inspect.Parameter = all_params[position]
         if parameter.default is inspect.Parameter.empty:
             raise SyntaxError(
                 f"the call of '{name}' omits '{parameter.name}' and the helper "
                 f"declares no default")
+        if parameter.default is None:
+            # A None default has no device value (`owner=None` of a descriptor
+            # `__get__`): the parameter stays unbound, exactly as it was before
+            # this machinery existed. A body that reads one is refused at the
+            # call site by the descriptor's own parameter guard, so the name is
+            # never reached unbound.
+            continue
         default_t:object = infer_ctype(parameter.default, type_map)
         omitted_types.append(default_t)
         value:object = parameter.default
@@ -54,7 +182,8 @@ def _bind_omitted_defaults(name:str, raw_func:Callable, args:List[Translated],
             omitted_codes.append("1" if value else "0")
         else:
             omitted_codes.append(repr(value))
-    head:int = len(args)
-    param_types[head:head] = omitted_types
-    call_codes[head:head] = omitted_codes
+    types_head:int = len(args)
+    param_types[types_head:types_head] = omitted_types
+    code_head_position:int = len(args) if code_head is None else code_head
+    call_codes[code_head_position:code_head_position] = omitted_codes
     return omitted_types
