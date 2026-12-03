@@ -41,7 +41,6 @@ the reproducer on every backend.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-05 | S1 | graph args | A `gnp` array argument stays all zeros (cuda/hip) |
 | G-06 | S1 | graph threads | One graph object called from several threads mixes their arguments (cuda/hip) |
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | G-11 | S3 | graph launch | `launch().result()` is `None` on a device and the return value on python |
@@ -141,7 +140,7 @@ node's argument mapping does not bind, refused at build with its reason.
 | `self` itself, as an argument | refused | |
 | A python object (struct-like argument) | refused at build | A struct pointer the plan cannot bind |
 | An `Image` | refused at the first call |
-| A `gnp` array | **wrong result** ([G-05](#g-05)) |
+| A `gnp` array | supported (its own device copy) |
 | A non-contiguous view | refused on output arrays |
 
 ### 2.4 Creations
@@ -193,20 +192,6 @@ Classmethod graphs do not work ([G-14](#g-14)).
 - One graph object can be called on cuda, hip and opencl in one process.
 
 ## 3. `@graph`: defects
-
-<a id="g-05"></a>
-### G-05 (S1) A `gnp` array argument stays all zeros
-
-```python
-from pygpgpu import numpy as gnp
-a = gnp.zeros(4, dtype=np.float32)
-g["cuda"](a)
-a.tolist()          # python: [2 2 2 2]   cuda/hip: [0 0 0 0]   opencl: RuntimeError
-```
-
-`fill2["cuda"](a)` on the same `gnp` array gives `[2 2 2 2]`. The executor's
-`_upload` skips a `gnp` array ("the graph reads the array's own buffer"), but
-the recorded node is bound to the executor's buffer, not the array's.
 
 <a id="g-06"></a>
 ### G-06 (S1) One graph object called from several threads mixes their arguments
