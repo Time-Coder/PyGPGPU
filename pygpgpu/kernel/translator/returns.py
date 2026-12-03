@@ -21,6 +21,10 @@ from .predicates import (
 
 
 class _ReturnsMixin:
+    # True while a `return`'s own value is being translated: the value feeds the claim
+    # machinery, whose first-return-wins semantics are pinned separately, so the
+    # per-item running-value refusal must not fire on it (see _refuse_per_item_read).
+    _in_return_value:bool = False
 
     def _return_position(self, node:ast.expr)->ReturnPosition:
         """Classify one returned expression as an array position or a value position."""
@@ -144,6 +148,17 @@ class _ReturnsMixin:
 
     def _visit_kernel_return(self, node:ast.Return)->None:
         """Translate a `return` in a kernel body into a claim plus slot stores."""
+        # The value's own reads feed the claim, whose "first return wins" semantics are
+        # the kernel-return contract -- the per-item running-value refusal reads this
+        # flag and stays out of the way (see _refuse_per_item_read).
+        previous_return:bool = self._in_return_value
+        self._in_return_value = True
+        try:
+            self._visit_kernel_return_inner(node)
+        finally:
+            self._in_return_value = previous_return
+
+    def _visit_kernel_return_inner(self, node:ast.Return)->None:
         # Promotion comes first: it decides the parameter's type, and the layout below reads
         # that type to tell a reused parameter from a value needing a slot of its own.
         if self.is_kernel:

@@ -160,6 +160,10 @@ class _ExpressionsMixin:
 
 
     def _visit_name(self, node:ast.Name)->Translated:
+        # A read whose device answer silently differs from python's (K-03): a running
+        # value read inside the magic loop races or restarts per work item. Checked
+        # before any binding lookup, because the conditions are name-based.
+        self._refuse_per_item_read(node)
         host:Optional[HostValueEntry] = self.host_values.get(node.id)
         if host is not None:
             # The host created this object; on the device it is just the parameter that

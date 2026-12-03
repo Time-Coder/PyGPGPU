@@ -42,10 +42,7 @@ the reproducer on every backend.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
-| K-02 | S1 | kernel scalars | A scalar rebound inside the magic loop is per work item, not cumulative |
-| K-03 | S1 | kernel scalars | A running value read inside the loop races or restarts per item |
 | K-04 | S1 | kernel arrays | A loop-carried array dependency races with no diagnostic |
-| K-05 | S1 | kernel objects | A plain store to an object member inside the loop races |
 | K-06 | S1 | kernel host region | A write to an input above the loop is lost on the device |
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
@@ -328,44 +325,6 @@ what was observed.
 
 ## 5. `@kernel`: defects
 
-<a id="k-02"></a>
-### K-02 (S1) A scalar rebound inside the magic loop is per work item
-
-```python
-@kernel
-def k(v, out):
-    for i in range(out.shape[0]):
-        v = v * 2.0
-        out[i] = v
-
-k["cuda"](2.0, out)         # python: [4 8 16 32]   device: [4 4 4 4]
-```
-
-Each work item starts from the parameter's value. The translator refuses the
-read-after-loop forms of this ([4.2](#42-values-carried-across-work-items)) but
-not a rebound parameter read inside the loop. It should refuse it, or document
-it as per-item.
-
-<a id="k-03"></a>
-### K-03 (S1) A running value read inside the loop races
-
-```python
-@kernel
-def prefix(x, out):
-    acc = 0.0
-    for i in range(x.shape[0]):
-        acc += x[i]
-        out[i] = acc
-
-# x = ones(4):  python [1 2 3 4]   device [1 1 1 1]
-```
-
-When `acc` is read only inside the loop, each item gets its own `acc`. When it
-is also read after the loop, it becomes one shared atomic slot, and the
-in-loop reads race: with 4096 ones, 4093 elements differ from python while the
-final total is right. A counter (`count += 1; out[i] = count`) behaves the
-same.
-
 <a id="k-04"></a>
 ### K-04 (S1) A loop-carried array dependency races
 
@@ -383,21 +342,6 @@ shift_left["cuda"](x)       # 99998 of 100000 elements differ from python
 match python in these runs, which is luck, not ordering. Nothing warns; a body
 that writes `a[f(i)]` and reads `a[g(i)]` with `f != g` could at least be
 reported.
-
-<a id="k-05"></a>
-### K-05 (S1) A plain store to an object member inside the loop races
-
-```python
-@kernel
-def k(p, x):
-    for i in range(x.shape[0]):
-        p.mass = x[i]
-
-# python: x[-1]   device, 10 runs with n=4096: 8 distinct answers
-```
-
-The same store to a `global` is refused as a race; the member store should be
-too.
 
 <a id="k-06"></a>
 ### K-06 (S1) A write to an input above the loop is lost on the device

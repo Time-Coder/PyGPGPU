@@ -73,8 +73,12 @@ class _WritableRegion(ctypes.Structure):
 
 @kernel
 def writes_a_region(region, out: np.ndarray):
+    # K-05 refuses an unguarded member store inside the magic loop (the structure is
+    # one location shared by every work item), so the write is guarded: exactly one
+    # work item stores, and the read-back below still goes through the pointer.
     for i in range(out.shape[0]):
-        region.left = i
+        if i == 0:
+            region.left = i
         out[i] = region.left
 
 

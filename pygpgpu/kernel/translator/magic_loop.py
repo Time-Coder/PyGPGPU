@@ -135,6 +135,11 @@ class _MagicLoopMixin(_NdIndexMixin):
         # redundant: PyKernel rejects a kernel that carries both before it reaches here.
         self.magic_loop_present = True
         self.magic_loop_line = int(getattr(body[magic_index], "lineno", 0) or 0)
+        # What the loop body writes and what the statements above it initialize: the raw
+        # facts the per-item refusals read (see _scan_per_item_state). Computed here so
+        # both the main translator and every phase translator answer for the body slice
+        # each of them actually visits.
+        self._scan_per_item_state(body, magic_index)
         for stmt in _outside_loops(body, params):
             # A creation the device cannot perform is executed by the interpreter instead
             # and becomes a parameter; that is only possible here, above the loop, because

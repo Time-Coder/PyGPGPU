@@ -158,6 +158,18 @@ class _AugassignMixin:
         # error at all. Python accumulates every one of them, so the device code has to use
         # an atomic operation whenever the translator cannot prove the elements are
         # distinct. `out[i] += x[i]` over the loop's own index stays a plain store.
+        # The in-place update's own self-reference is the accumulation, not an observation
+        # (see _PerItemStateMixin): suppress the per-item read refusal for a plain-name
+        # target while this statement's values are translated.
+        previous_suppressed:str = self._per_item_suppressed_read
+        self._per_item_suppressed_read = (
+            node.target.id if isinstance(node.target, ast.Name) else "")
+        try:
+            self._visit_augassign_inner(node)
+        finally:
+            self._per_item_suppressed_read = previous_suppressed
+
+    def _visit_augassign_inner(self, node:ast.AugAssign)->None:
         op_name:str = node.op.__class__.__name__
         # `self.total op= v` where `total` is a class-body descriptor is python's
         # `self.total = self.total op v`: the rewrite sends it through the `__get__` the read
@@ -189,6 +201,12 @@ class _AugassignMixin:
         # An outer scalar named `nonlocal`/`global` is one device location shared by every
         # work item, so an in-place update there is racy in exactly the same way a
         # data-driven array index is -- python accumulates every contribution.
+        # A scalar PARAMETER updated in place here is the augmented spelling of the K-02
+        # rebind: the parameter is one value per launch and the statement runs once per
+        # work item, so the update is per item and silently diverges. The helper filters
+        # the launch-wide spellings (outer variables, carried slots) out.
+        if isinstance(node.target, ast.Name):
+            self._refuse_per_item_parameter_store(node.target.id, node)
         outer:Optional[Dict[str, object]] = (
             self.outer_vars.get(node.target.id)
             if isinstance(node.target, ast.Name) else None)

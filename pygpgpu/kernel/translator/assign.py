@@ -135,6 +135,20 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
                               and member in _structs_module.member_types(
                                   receiver_dtype, self.backend))
             if is_member:
+                # One store location for the whole launch: the receiver structure is
+                # shared by every work item, so a plain member store inside the magic
+                # loop races (K-05) -- python's answer is the last iteration's, the
+                # device's is whichever work item finished last. A guarded store (`if
+                # i == 0:`) keeps the launch-wide spelling the outer-scalar path allows.
+                if self.in_work_item_body and not self._store_is_guarded(node):
+                    self._error(
+                        f"cannot assign to self.{target.attr} inside the magic loop: the "
+                        f"receiver structure is one location shared by every work item, "
+                        f"so the stores race -- python's value is the last iteration's, "
+                        f"and the device's is whichever work item finished last. Write "
+                        f"per-item results into an array element (`out[i] = ...`), or "
+                        f"guard the store with a launch-wide condition (`if i == 0:`)",
+                        node)
                 value_code, value_t = self._visit_expression(node.value)
                 if np.dtype(receiver_dtype.fields[member][0]).name == "bool":
                     # A bool member is a byte on the device: a float assigned straight into
@@ -218,7 +232,17 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
                 decl:str = (f"{self._device_type(t)} " if is_new else "")
                 self._emit(f"{decl}{name} = {tmp};")
             return
-        code, t = self._visit_expression(node.value)
+        # An in-place update's self-reference reads the entry value, which is the
+        # accumulation itself -- suppress the per-item read refusal for the target's
+        # name while this value is translated (see _PerItemStateMixin).
+        suppressed:str = (node.targets[0].id if len(node.targets) == 1
+                          and isinstance(node.targets[0], ast.Name) else "")
+        previous_suppressed:str = self._per_item_suppressed_read
+        self._per_item_suppressed_read = suppressed
+        try:
+            code, t = self._visit_expression(node.value)
+        finally:
+            self._per_item_suppressed_read = previous_suppressed
         from .. import structs as _structs_module
 
         if is_ptr(t) and not (isinstance(t, tuple) and _structs_module.dtype_for(t[1]) is not None):
@@ -245,6 +269,9 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
             if outer is not None:
                 self._emit(f"{device_name(target.id)}[0] = {code};")
                 return
+            # A scalar parameter rebound inside the magic loop is one copy per work item,
+            # which is never what python means (K-02) -- refused before any emission.
+            self._refuse_per_item_parameter_store(target.id, node)
             # `rows = out.shape[0]`: the name stands for the array's extent, which is
             # what an `np.ndindex(rows, ...)` bound resolves through (see
             # _extent_source). Recorded before the visit of the loop, whose head reads
@@ -401,6 +428,24 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
             # the caller's argument (it sees a member expression, not a subscript), so this
             # path is only reached for synthesized object arguments, whose host side copies
             # the final member values home after the launch.
+            # A structure pointer is one location shared by every work item, so a plain
+            # member store inside the magic loop races (K-05) -- the same refusal the
+            # receiver's own member store gives, for the same reason. A guard the store
+            # sits under keeps it (exactly one work item enters, or every one enters the
+            # same way), and an element store (`p.hits[i] = ...`) is per item and stays
+            # legal.
+            if (self.in_work_item_body and isinstance(target.value, ast.Name)
+                    and not self._store_is_guarded(node)):
+                member_base:DeviceType = self._lookup(target.value.id)
+                if (isinstance(member_base, tuple) and is_ptr(member_base)
+                        and _structs_module.dtype_for(member_base[1]) is not None):
+                    self._error(
+                        f"cannot assign to '{ast.unparse(target)}' inside the magic loop: "
+                        f"the structure is one location shared by every work item, so the "
+                        f"stores race -- python's value is the last iteration's, and the "
+                        f"device's is whichever work item finished last. Write per-item "
+                        f"results into an array element (`out[i] = ...`), or guard the "
+                        f"store with a launch-wide condition (`if i == 0:`)", node)
             target_code, target_t = self._visit_target(target)
             # A member store on a structure parameter makes it writable, exactly as the
             # string-subscript store does; without this the parameter was declared `const`
