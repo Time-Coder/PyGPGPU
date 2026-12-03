@@ -316,7 +316,7 @@ follow the move.
 
 ## Known defects: `docs/kernel-and-graph-reference.md`
 
-`docs/kernel-and-graph-reference.md` is the measured reference for what a `@kernel` and a `@graph` body may contain, and it carries an ID per known defect (`G-01`..`G-16` for `@graph`, `K-01`..`K-16` for `@kernel`), each with a reproducer, python's answer, the device's answer and the suspected cause. Several are silent wrong results (S1): over 2**31 elements HIP writes nothing and returns (K-01). Statements in the sections below that describe these paths as correct describe the intent, not the measured behaviour, until the matching defect is fixed. When you fix one, add its reproducer as a test on every backend and remove the row from the document.
+`docs/kernel-and-graph-reference.md` is the measured reference for what a `@kernel` and a `@graph` body may contain, and it carries an ID per defect (`G-` for `@graph`, `K-` for `@kernel`), each with a reproducer, python's answer, the device's answer and the suspected cause. Every defect it recorded has been fixed and pinned by a test on every backend (`tests/test_graph_defects/`, `tests/test_kernel_race_refusals/`, and the siblings the document's opening names), and the row was removed from the document when its fix landed. One entry remains ON PURPOSE: K-13, a documented limit -- the device has no exception channel, so rows where python raises and the device answers a value are the model, not defects to fix. A defect found from now on goes into the document in the same format, and leaves it the same way: fix it, pin the reproducer with a test on every backend, remove the row.
 
 ## @graph: a body of kernel launches, built into a fixed DAG (core landed)
 
