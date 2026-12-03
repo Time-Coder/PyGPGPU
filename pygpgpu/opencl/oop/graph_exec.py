@@ -29,6 +29,7 @@ import numpy as np
 from ...futures import Future
 from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import _deferred_workers, graph_index_of
+from ...graph.coverage import _node_coverage
 from ..driver import CL
 from ..driver.cltypes import cl_event
 from ..driver.clinfo_sig_command_buffer import ptr_cl_command_queue
@@ -85,6 +86,21 @@ class GraphExecOpenCL:
                         instance)
         self._receiver_states: Dict[int, ReceiverState] = receiver_states
 
+    def _check_call_coverage(self, values: Tuple[object, ...],
+                             instance: object) -> None:
+        """The per-call coverage re-run: a counted domain reads the call's own n.
+
+        The frozen-arguments executor bakes the scalar VALUES, so a changed n
+        re-instantiates and the instantiation's own check fires first -- this
+        is the same belt the cuda and hip executors run per call.
+        """
+        for node in self.plan.nodes:
+            dims: object = node._coverage_dims
+            if dims is None:
+                continue
+            _node_coverage(node, dims, node._coverage_param_names,
+                           node._coverage_member_names, values, instance)
+
     def invoke(self, values: Tuple[object, ...], nonblocking: bool,
                instance: object = None) -> object:
         """One graph call: upload, one enqueue, read back, answer a Future.
@@ -111,6 +127,7 @@ class GraphExecOpenCL:
             def run_when_free() -> None:
                 worker_queue: CommandQueue = self.context.get_async_queue(device, blocking=True)
                 try:
+                    self._check_call_coverage(values, instance)
                     events: List[Event] = self.launch(values, worker_queue, instance)
                     if not nonblocking:
                         worker_queue.wait()
@@ -135,6 +152,7 @@ class GraphExecOpenCL:
                 return future
             future.result()
             return None
+        self._check_call_coverage(values, instance)
         try:
             events: List[Event] = self.launch(values, queue, instance)
         except BaseException:

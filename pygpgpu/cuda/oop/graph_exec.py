@@ -49,6 +49,7 @@ from .stream import Stream
 from ... import numpy as gnp
 from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
 from .graph_conditional import _ConditionalBind, _ConditionalGraphMixin
+from .graph_coverage import check_call_coverage as _check_call_coverage
 
 
 class GraphExecCUDA(_ConditionalGraphMixin):
@@ -152,6 +153,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 self.context.make_current()
                 queued: Stream = self.context.get_async_stream(blocking=True)
                 try:
+                    _check_call_coverage(self.plan, values, instance)
                     self.launch(values, queued, instance)
                 except BaseException as error:
                     future.set_exception(error)
@@ -161,6 +163,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
 
             _deferred_workers().submit(run_when_free)
             return future
+        _check_call_coverage(self.plan, values, instance)
         try:
             self.launch(values, stream, instance)
         except BaseException:
@@ -277,7 +280,7 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                                               member_arrays, [device_key],
                                               expected_dtypes)
         if entry is not None:
-            return entry
+            return entry[0]
         raise RuntimeError(
             f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
             f"kernel for this device: a @graph's device path compiles the "

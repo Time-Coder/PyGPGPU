@@ -57,6 +57,20 @@ class GraphNode:
         # member only (an ndarray member refuses at executor build: an
         # array argument is a data flow the graph's edges must declare).
         self.arg_members: Dict[str, str] = {}
+        # The warm-up's own argument values, by kernel parameter name: a
+        # body creation's domain extent reads the fresh array the warm-up
+        # built (its shape IS the plan's frozen shape). Set by the device
+        # path's warm-up; empty until then.
+        self._warm_values: Dict[str, object] = {}
+        # The compiled entry's coverage facts: the launch dimensions, the
+        # parameter-name table and the receiver-member extent names. The
+        # per-call invoke re-runs the coverage check with them -- a counted
+        # domain reads the call's own n, and only the VALUE decides the
+        # comparison. None until the warm-up resolved them (then the check
+        # is the gid-style no-op).
+        self._coverage_dims: Optional[object] = None
+        self._coverage_param_names: Dict[int, str] = {}
+        self._coverage_member_names: List[str] = []
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "

@@ -17,7 +17,8 @@ import numpy as np
 from ..image import Image
 from ..kernel import PyKernel
 from .audit import param_io, written_params_of
-from .bindings import _member_arrays_of, _node_arg_dtypes
+from .bindings import _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
+from .coverage import _node_coverage
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
@@ -201,6 +202,40 @@ class _DevicePathMixin:
             device_sel: str = device_keys[0]
             kernel._prepare_launch(warm_plan, warm_instance, tuple(values),
                                    backend, device_sel, None, None, "call")
+            # The warm values travel with the node: a body creation's extent
+            # reads the fresh array the warm-up built (its shape IS the
+            # plan's frozen shape), which the domain derivation resolves by
+            # device parameter name.
+            node._warm_values = {
+                name: value for name, value
+                in zip(_positional_params(kernel.raw_func), values)
+                if name != kernel._self_param}
+            # The coverage facts the entry records (its launch dimensions and
+            # the parameter-name table): the per-call invoke re-runs the
+            # check with them, because a counted domain reads the call's own
+            # n and only the VALUE decides the comparison.
+            entry: object = _matching_cache_entry(
+                kernel, node, array_params, member_arrays, device_keys,
+                expected_dtypes)
+            if entry is not None:
+                node._coverage_dims = entry[2]
+                node._coverage_param_names = entry[8].get("param_names") or {}
+                node._coverage_member_names = list(
+                    entry[8].get("work_size_members") or [])
+        # The coverage check runs for EVERY node, skip or warm: a bracket
+        # smaller than the loop's domain leaves part of the domain unwritten,
+        # which the plain launch refuses with its own check -- the same rule,
+        # resolved from the compiled entry's launch dimensions and the first
+        # call's values. `_coverage_dims` stays None for a node whose kernel
+        # has no launch dimensions (a gid-style body states its domain with
+        # the bracket alone).
+        for node in self._all_kernel_nodes(plan):
+            if node._coverage_dims is None:
+                continue
+            _node_coverage(node, node._coverage_dims,
+                           node._coverage_param_names,
+                           node._coverage_member_names,
+                           bound, instance)
 
     def _array_param_set(self) -> set:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""

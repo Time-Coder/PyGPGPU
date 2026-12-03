@@ -194,23 +194,6 @@ Classmethod graphs do not work ([G-14](#g-14)).
 
 ## 3. `@graph`: defects
 
-<a id="g-04"></a>
-### G-04 (S1) A bracket smaller than the loop domain leaves elements unwritten
-
-```python
-@graph
-def g(out):
-    fill2[(4,)](out)
-
-out = np.zeros(8, np.float32)
-g["cuda"](out)      # python: all 2   device: [2 2 2 2 0 0 0 0]
-```
-
-A plain call with the same bracket, `fill2["cuda"][(4,)](out)`, raises
-`ValueError: the work size bracket (4,) launches 4 work items, but its magic
-loop traverses (8,)`. The graph path has no such check. The opposite case, a
-member array shorter than the bracket, reads out of bounds the same way.
-
 <a id="g-05"></a>
 ### G-05 (S1) A `gnp` array argument stays all zeros
 

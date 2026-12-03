@@ -210,19 +210,22 @@ def _node_arg_dtypes(node: object, values: Tuple[object, ...],
 
 def _matching_cache_entry(kernel: "PyKernel", node: object, array_params: set,
                           member_arrays: set, device_keys: "List[str]",
-                          expected_dtypes: Dict[str, np.dtype]) -> Optional[object]:
-    """The kernel's cache entry one node launches, or None.
+                          expected_dtypes: Dict[str, np.dtype]) -> Optional[Tuple]:
+    """The kernel's cache ENTRY one node launches, or None.
 
     The ONE match every reader of the cache shares -- the warm-up's
-    already-compiled probe (`_has_compiled_kernel`) and each executor's
-    `_device_kernel` -- so the two can never disagree: an entry is this
-    node's when its key names one of the devices the graph runs on AND its
-    parameter layout fits the node's mapping AND every pointer parameter
-    whose source array is in hand declares that array's element dtype.
-    The dtype half is what keeps a second dtype from reusing the first
-    dtype's specialization ([G-02] of the defect reference): one kernel's
-    dtype specializations spell the SAME pointer names, so the layout alone
-    matched the first entry and the launch reinterpreted the bytes.
+    already-compiled probe (`_has_compiled_kernel`), each executor's
+    `_device_kernel`, and the coverage check the warm-up applies -- so the
+    readers can never disagree: an entry is this node's when its key names
+    one of the devices the graph runs on AND its parameter layout fits the
+    node's mapping AND every pointer parameter whose source array is in
+    hand declares that array's element dtype. The dtype half is what keeps
+    a second dtype from reusing the first dtype's specialization ([G-02] of
+    the defect reference): one kernel's dtype specializations spell the
+    SAME pointer names, so the layout alone matched the first entry and the
+    launch reinterpreted the bytes. The full entry travels (the compiled
+    oop Kernel is [0]), because the coverage check reads the launch
+    dimensions it records beside the kernel.
     """
     for cache_key, entry in kernel._cache.items():
         parts: List[str] = cache_key.split("|", 2)
@@ -230,7 +233,7 @@ def _matching_cache_entry(kernel: "PyKernel", node: object, array_params: set,
             continue
         if _fits_layout(entry[0], node, array_params, member_arrays,
                         expected_dtypes):
-            return entry[0]
+            return entry
     return None
 
 
