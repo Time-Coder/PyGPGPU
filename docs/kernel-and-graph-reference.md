@@ -46,7 +46,6 @@ the reproducer on every backend.
 | K-06 | S1 | kernel host region | A write to an input above the loop is lost on the device |
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
-| K-09 | S3 | kernel objects | `obj.count += 1` in the loop fails with a raw compiler error |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-15 | S3 | kernel host region | The magic loop variable is undefined after the loop on the device |
@@ -388,21 +387,6 @@ The block runs as a separate function, so the assignment binds its own local.
 It is consistent across backends, but it silently differs from the python the
 block is written as. It should be refused (the block already refuses
 `nonlocal`) or written back.
-
-<a id="k-09"></a>
-### K-09 (S3) `obj.count += 1` in the loop fails with a raw compiler error
-
-```python
-@kernel
-def k(p, x):
-    for i in range(x.shape[0]):
-        p.count += 1
-# python: 32   cuda: CompileError ... error: expression must be a modifiable lvalue
-```
-
-The member is passed as a read-only struct and the augmented store is emitted
-as a plain C store. Either make it atomic (as `global X += 1` is) or refuse it
-with a message.
 
 <a id="k-13"></a>
 ### K-13 (S3) Python raises, the device returns a value

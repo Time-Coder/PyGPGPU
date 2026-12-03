@@ -198,6 +198,23 @@ class _AugassignMixin:
                                 lineno=node.lineno, col_offset=node.col_offset),
                 lineno=node.lineno, col_offset=node.col_offset))
             return
+        # A member of a structure pointer (`p.count += 1`, `self.count += 1`) is a
+        # read-modify-write on one launch-wide location, so it is the device atomic over
+        # the member's own address -- the same answer `global X += 1` already gives
+        # (K-09). An operator with no atomic counterpart is refused with the reason.
+        member_target:Optional[Tuple[str, object]] = self._member_augassign_target(node)
+        if member_target is not None:
+            atomic_name:Optional[str] = self.ATOMIC_ASSIGN_OPS.get(op_name)
+            if atomic_name is None:
+                self._error(
+                    f"'{self._augassign_symbol(op_name)}=' on this structure member may "
+                    f"be written by several work items at once, and there is no device "
+                    f"atomic operation for it. Update the member once per launch (guard "
+                    f"the store with `if i == 0:`), or accumulate per work item and "
+                    f"store the result after the loop", node)
+            self._visit_member_atomic_augassign(node, op_name, atomic_name,
+                                                member_target[0], member_target[1])
+            return
         # An outer scalar named `nonlocal`/`global` is one device location shared by every
         # work item, so an in-place update there is racy in exactly the same way a
         # data-driven array index is -- python accumulates every contribution.
