@@ -71,6 +71,10 @@ class _PhasesMixin:
                     "races: whichever work item finishes last decides the value. Use `+=` "
                     "(which becomes a device atomic), or keep the per-work-item value in a "
                     "different variable and reduce it afterwards", offender)
+            # A host region (the tail, or the statements between two magic loops) reading
+            # a magic loop's own variable has no value to read on the device -- python
+            # still holds the loop's last value there, so the two disagree (K-15).
+            self._refuse_host_region_loop_reads(body)
             # A class instance has no device iteration (`__iter__`), so a loop over one is
             # refused wherever it sits -- including above the dispatch loop, which is not
             # translated as work-item code and would otherwise vanish (see the scan).

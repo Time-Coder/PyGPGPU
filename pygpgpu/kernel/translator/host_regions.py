@@ -10,6 +10,7 @@ from .predicates import (
     is_ptr,
 )
 from .dispatch_domain import (
+    _is_magic_loop_stmt,
     _magic_loop_index,
 )
 from .walk import (
@@ -19,6 +20,34 @@ from .walk import (
     _assigned_name_of,
     _creation_target_of,
 )
+
+
+def _loop_target_names(target:ast.expr)->List[str]:
+    """The names a loop's target binds, in unpack order."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Tuple):
+        names:List[str] = []
+        for element in target.elts:
+            names.extend(_loop_target_names(element))
+        return names
+    return []
+
+
+def _region_bindings(stmt:ast.stmt)->List[str]:
+    """The names one host-region statement binds, for the read-before-bind order."""
+    names:List[str] = []
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                names.extend(_loop_target_names(target))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.append(node.target.id)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            names.extend(_loop_target_names(node.target))
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            names.append(node.name)
+    return names
 
 
 class _HostRegionsMixin:
@@ -210,6 +239,58 @@ class _HostRegionsMixin:
         # differently -- a creation is passed as an object, this one as a scalar.
         self.host_scalars[name] = device_type
         self.params.append((name, device_type))
+
+
+    def _refuse_host_region_loop_reads(self, body:List[ast.stmt])->None:
+        """Refuse a host region that reads a magic loop's own variable (K-15).
+
+        `for i in range(...): ...` then `out[0] = i` -- python still holds the loop's
+        last value after the loop (a `for` target is a function local, rebound from the
+        iterator on every pass), so the oracle answers `out.shape[0] - 1`. The device's
+        statements after the loop are host code, run by the interpreter in a namespace
+        the loop never touched: the name is simply unbound there, and the launch died
+        with a bare `NameError` instead of a message. The same holds for the statements
+        between two magic loops -- the host runs them between two launches, and the
+        previous pass's loop variable does not exist in that namespace either.
+
+        A region that binds the name itself before the read keeps working: python and
+        the device then agree on the region's own value. Everything else refuses at
+        translation, with the spellings that carry the value out named.
+        """
+        params:Set[str] = self._loop_parameter_names()
+        loops:List[int] = [index for index, stmt in enumerate(body)
+                           if isinstance(stmt, ast.For)
+                           and _is_magic_loop_stmt(stmt, params)]
+        for position, loop_index in enumerate(loops):
+            end:int = (loops[position + 1] if position + 1 < len(loops) else len(body))
+            region:List[ast.stmt] = body[loop_index + 1:end]
+            targets:Set[str] = set(_loop_target_names(body[loop_index].target))
+            if not region or not targets:
+                continue
+            bound:Set[str] = set()
+            for stmt in region:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) \
+                            and node.id in targets and node.id not in bound:
+                        self._error(
+                            f"'{node.id}' is the magic loop's own variable, and this "
+                            f"statement runs on the HOST, where the loop never ran -- "
+                            f"the device has no value for it here (python still holds "
+                            f"the loop's last value, so the two would disagree). Write "
+                            f"the value out inside the loop body (an array element, or "
+                            f"a variable accumulated with `+=` and read after the loop), "
+                            f"or recompute it on the host from the extent "
+                            f"(`last = <array>.shape[0] - 1` above the loop)", node)
+                    if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) \
+                            and node.target.id in targets and node.target.id not in bound:
+                        # `i += 1` reads the loop's variable before it binds: the same
+                        # unbound read, one statement later.
+                        self._error(
+                            f"'{node.target.id}' is the magic loop's own variable, and "
+                            f"this statement runs on the HOST, where the loop never ran "
+                            f"-- there is no value to update here", node.target)
+                for name in _region_bindings(stmt):
+                    bound.add(name)
 
 
 

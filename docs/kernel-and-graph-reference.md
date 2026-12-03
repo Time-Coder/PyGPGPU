@@ -47,7 +47,6 @@ the reproducer on every backend.
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
-| K-15 | S3 | kernel host region | The magic loop variable is undefined after the loop on the device |
 | K-16 | S4 | kernel host region | A creation sized with `int(...)` raises `IndexError` instead of the documented message |
 | G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
@@ -394,21 +393,6 @@ body that needs python's raise must check on the host.
 documented limits: the device spells each refusal where the translator can
 carry it, and the python backend keeps running the body as written -- the
 oracle is python's, not the device's.
-
-<a id="k-15"></a>
-### K-15 (S3) The magic loop variable is undefined after the loop on the device
-
-```python
-@kernel
-def k(out):
-    for i in range(out.shape[0]):
-        out[i] = 1.0
-    out[0] = i
-# python: [3 1 1 1]   cuda: NameError: name 'i' is not defined
-```
-
-The tail runs on the host, where the loop never ran. A refusal at translation
-would be clearer than a `NameError` at run time.
 
 <a id="k-16"></a>
 ### K-16 (S4) A creation sized with `int(...)` raises `IndexError`
