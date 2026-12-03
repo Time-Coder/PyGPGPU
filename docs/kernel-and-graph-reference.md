@@ -50,8 +50,6 @@ the reproducer on every backend.
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
 | K-09 | S3 | kernel objects | `obj.count += 1` in the loop fails with a raw compiler error |
-| K-10 | S3 | kernel signature | Keyword-only and `*args` parameters crash with an internal `TypeError` |
-| K-11 | S3 | kernel helpers | A helper's default or keyword-only argument fails |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-15 | S3 | kernel host region | The magic loop variable is undefined after the loop on the device |
@@ -305,7 +303,8 @@ what was observed.
 | `x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array | refused on devices, accepted by python ([K-14](#k-14)) |
 | String literals, list comprehensions, walrus, `try`, `lambda`, nested `def` | refused |
 | Helpers (plain functions), recursion including `fib` | supported |
-| Helper with a default or keyword-only argument | **refused** ([K-11](#k-11)) |
+| Helper with a defaulted parameter the call omits | supported (the default binds) |
+| Helper with a keyword-only parameter | refused (the kind named) |
 | Class values with `__add__` | refused ("a structure cannot be used with '+'") |
 | Method kernels, `self.helper(...)` | supported |
 
@@ -460,21 +459,6 @@ def k(p, x):
 The member is passed as a read-only struct and the augmented store is emitted
 as a plain C store. Either make it atomic (as `global X += 1` is) or refuse it
 with a message.
-
-<a id="k-10"></a>
-### K-10 (S3) Keyword-only and `*args` parameters crash with an internal error
-
-`def k(out, *, v)` and `def k(*arrays)` raise `TypeError: 'arguments' object is
-not iterable` on devices. For the keyword-only case the python backend also
-fails, differently (`takes 1 positional argument but 2 were given`). Both
-should be a `SyntaxError` naming the unsupported parameter kind.
-
-<a id="k-11"></a>
-### K-11 (S3) A helper's default or keyword-only argument fails
-
-`def helper(v, s=3.0)` called as `helper(x[i])` raises `SyntaxError: unknown
-name 's'`; `def helper(v, *, s)` raises the internal `TypeError` of
-[K-10](#k-10). Python runs both.
 
 <a id="k-13"></a>
 ### K-13 (S3) Python raises, the device returns a value
