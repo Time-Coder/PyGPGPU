@@ -60,7 +60,7 @@ class ArgumentBinder:
 
     def bind_site(self, call: ast.Call, kernel: PyKernel,
                   func_name: str
-                  ) -> "Tuple[Dict[str, int], Dict[str, object], Dict[str, str], Dict[str, str]]":
+                  ) -> "Tuple[Dict[str, int], Dict[str, object], Dict[str, str], Dict[str, str], Dict[str, object]]":
         """Which source feeds each kernel parameter.
 
         The mapping answers by position for the parameters the call passes
@@ -82,6 +82,12 @@ class ArgumentBinder:
                              if name != kernel._self_param]
         mapping: Dict[str, int] = {}
         consts: Dict[str, object] = {}
+        # The argument's own expression, for every constant that is not a
+        # bare literal (G-10): the executor re-folds it against the defining
+        # module's CURRENT globals per call, so a changed constant answers
+        # the changed value exactly as the python oracle does. A literal
+        # stays frozen -- a literal cannot change, and python agrees.
+        exprs: Dict[str, object] = {}
         created: Dict[str, str] = {}
         members: Dict[str, str] = {}
         position: int = 0
@@ -92,7 +98,7 @@ class ArgumentBinder:
                              "directly (no *args)")
             position = self._bind_one(argument, position, mapping, consts,
                                       created, members, kernel_params,
-                                      func_name, call)
+                                      func_name, call, exprs)
         for keyword in call.keywords:
             keyword_name: Optional[str] = keyword.arg
             if keyword_name is None:
@@ -120,6 +126,8 @@ class ArgumentBinder:
             if keyword_const is not _UNRESOLVED:
                 self._refuse_an_array(keyword_value, keyword_name, keyword_const)
                 consts[keyword_name] = keyword_const
+                if not isinstance(keyword_value, ast.Constant):
+                    exprs[keyword_name] = keyword_value
                 continue
             if not isinstance(keyword_value, ast.Name):
                 self._refuse(call,
@@ -169,7 +177,7 @@ class ArgumentBinder:
                              f"ordering of a default it does not pass; pass it "
                              f"explicitly")
             consts[kernel_param] = default
-        return mapping, consts, created, members
+        return mapping, consts, created, members, exprs
 
     def _member_of(self, argument: ast.expr) -> Optional[str]:
         """The receiver member a `self.<attr>` argument names, or None.
@@ -189,7 +197,8 @@ class ArgumentBinder:
     def _bind_one(self, argument: ast.expr, position: int, mapping: Dict[str, int],
                   consts: Dict[str, object], created: Dict[str, str],
                   members: Dict[str, str], kernel_params: List[str],
-                  func_name: str, call: ast.Call) -> int:
+                  func_name: str, call: ast.Call,
+                  exprs: Dict[str, object]) -> int:
         if position >= len(kernel_params):
             self._refuse(call,
                          f"the call of '{func_name}' passes more arguments than the "
@@ -217,6 +226,8 @@ class ArgumentBinder:
         if literal is not _UNRESOLVED:
             self._refuse_an_array(argument, kernel_param, literal)
             consts[kernel_param] = literal
+            if not isinstance(argument, ast.Constant):
+                exprs[kernel_param] = argument
             return position + 1
         if not isinstance(argument, ast.Name):
             self._refuse(call,

@@ -41,7 +41,6 @@ the reproducer on every backend.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
 
@@ -108,7 +107,7 @@ node's argument mapping does not bind, refused at build with its reason.
 | Argument | Status | Behaviour |
 |---|---|---|
 | A graph parameter, by bare name | supported | Arrays upload and read back; scalars update per call |
-| A literal or module constant (`2.0`, `SCALE`, `W / 4`) | supported | Snapshotted into the plan; see [G-10](#g-10) |
+| A literal or module constant (`2.0`, `SCALE`, `W / 4`) | supported | A literal snapshots; a constant re-reads per call |
 | A body creation (`tmp`) | supported | The plan's own buffer |
 | `self.factor` (scalar member) | supported | Read from the instance per launch (baked on opencl) |
 | `self.table` (array member) | supported | Graph-owned buffer refreshed per launch, read-only |
@@ -162,8 +161,8 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
 ### 2.7 Calls, caching and concurrency
 
 - The plan is built once per graph object, at the first call, from that call's
-  argument types and receiver. Module constants are read at that moment
-  ([G-10](#g-10)).
+  argument types and receiver. A module-constant argument is re-read per call
+  (a literal stays frozen).
 - One executor is built per backend, device and argument signature (dtypes and
   shapes, plus receiver member shapes; on opencl also scalar values).
 - `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work.
@@ -173,25 +172,6 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
 - One graph object can be called on cuda, hip and opencl in one process.
 
 ## 3. `@graph`: defects
-
-<a id="g-10"></a>
-### G-10 (S3) Module constants are frozen on the device and re-read by the oracle
-
-```python
-SCALE = 2.0
-
-@graph
-def g(out):
-    fill[(4,)](out, SCALE)
-
-g["cuda"](out)      # 2.0
-SCALE = 5.0
-g["cuda"](out)      # device: still 2.0    python backend: 5.0
-```
-
-The same split applies to a folded `if DEBUG:`: the device keeps the branch
-chosen at the first call, the python backend follows the new value. Freezing is
-the documented plan contract, but the two backends answer differently.
 
 ## 4. `@kernel`: what a body may contain
 
@@ -356,8 +336,8 @@ every argument) keeps working, which is why the plain-helper tests still pass.
    graph body cannot write back to objects.
 3. **`global`/`nonlocal` in a node kernel.** Refused at build (the
    declaration, a closure cell, and a module global read all refuse). A
-   graph body refuses `global`/`nonlocal` too. Module constants in the graph
-   body itself are frozen at the first call ([G-10](#g-10)).
+   graph body refuses `global`/`nonlocal` too. A module-constant call-site
+   argument is re-read per call; a literal stays frozen.
 4. **Python helpers in a graph body.** Refused, even if the helper only
    launches kernels.
 5. **A graph calling a graph.** Refused.

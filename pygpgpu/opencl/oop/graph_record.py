@@ -27,6 +27,7 @@ import numpy as np
 from ...graph.plan import GraphPlan
 from ...cuda.oop.graph_base import ReceiverState, _pad_struct
 from ...graph.bindings import (_array_extents_from_values,
+                               const_slot_value,
                                creation_initial_value,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout,
@@ -256,7 +257,7 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
             binding: _NodeBinding = _NodeBinding()
             handle: cl_kernel = _fresh_kernel(node.device_kernel)
             _bind_node(node, binding, handle, array_buffer, first_values,
-                       created_by_name, instance, context)
+                       created_by_name, instance, context, plan)
             parent_syncs: List[int] = [sync_points[parent]
                                        for parent in sorted(node.parents)]
             wait_array = (cl_sync_point_khr * len(parent_syncs))(*parent_syncs) \
@@ -331,7 +332,8 @@ def _fresh_kernel(device_kernel: object) -> cl_kernel:
 def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                array_buffer, first_values: Tuple[object, ...],
                created_by_name: Dict[str, object],
-               instance: object = None, context: object = None) -> None:
+               instance: object = None, context: object = None,
+               plan: object = None) -> None:
     """Bind every node argument onto the handle the record names.
 
     Arrays go through the graph's own `cl_mem` handles; scalars through
@@ -409,10 +411,14 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
             slot: object = _scalar_slot(arg_info.base_type_str)
             if name in node.arg_consts:
                 # A build-time scalar the call site passed directly
-                # (`fill[(4,)](out, 2.0)`): the plan's own snapshot, already
-                # frozen with the recording -- exactly what this backend's
-                # frozen-argument executor bakes for every scalar.
-                _fill_scalar(slot, node.arg_consts[name])
+                # (`fill[(4,)](out, 2.0)`): baked with the recording. The
+                # value is the CURRENT one (G-10): the recording happens at
+                # instantiation, and a changed module constant answers the
+                # changed value -- a new executor, keyed on the frozen
+                # signature this value feeds, one more recording.
+                _fill_scalar(slot, const_slot_value(node, name,
+                                                    node.arg_consts[name],
+                                                    plan))
             elif name in node.arg_members:
                 # A receiver member (`self.factor` scalar, or an ndarray
                 # member's SHAPE EXTENT): the scalar VALUE bakes into the

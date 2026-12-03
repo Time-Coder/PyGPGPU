@@ -17,7 +17,7 @@ import numpy as np
 from ..image import Image
 from ..kernel import PyKernel
 from .audit import param_io, written_params_of
-from .bindings import _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
+from .bindings import const_slot_value, _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
 from .coverage import _node_coverage
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
@@ -71,7 +71,8 @@ class _DevicePathMixin:
             # call site passed, whose values bake the same way.
             key: str = (f"{backend}|{device}|{_signature_of_frozen(bound)}"
                         f"{receiver_signature}"
-                        f"{self._frozen_member_signature(plan, instance)}")
+                        f"{self._frozen_member_signature(plan, instance)}"
+                        f"{self._frozen_const_signature(plan)}")
         else:
             key: str = f"{backend}|{device}|{_signature_of(bound)}{receiver_signature}"
         executor: object = self._executors.get(key)
@@ -329,6 +330,25 @@ class _DevicePathMixin:
                         f"graph's own, and a write would never reach the "
                         f"caller's array. Carry the product in a graph "
                         f"parameter")
+
+    @staticmethod
+    def _frozen_const_signature(plan: GraphPlan) -> str:
+        """The constant VALUES a frozen-arguments executor bakes (G-10).
+
+        OpenCL without mutable dispatch bakes every scalar into the
+        recording, a module-constant argument among them -- so a changed
+        constant is a different instantiation: the key carries the value
+        the re-read answers THIS call, the same rule
+        `_signature_of_frozen` applies to a call-site scalar, and the
+        same answer costs one more recording.
+        """
+        parts: List[str] = []
+        for node in _DevicePathMixin._all_kernel_nodes(plan):
+            for name, _expr in sorted(node.const_exprs.items()):
+                value: object = const_slot_value(
+                    node, name, node.arg_consts.get(name), plan)
+                parts.append(f"{name}={value!r}")
+        return "".join(parts)
 
     @staticmethod
     def _frozen_member_signature(plan: GraphPlan, instance: object) -> str:

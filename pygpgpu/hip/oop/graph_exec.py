@@ -24,6 +24,7 @@ from ...graph.plan import GraphConditional, GraphPlan
 import numpy as np
 
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
+                               const_slot_value,
                                creation_initial_value,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _host_pointer,
@@ -371,7 +372,9 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                 # graph parameter's value, or the plan's own frozen shape
                 # when the array is a body creation).
                 if name in node.arg_consts:
-                    _fill_scalar(slot, node.arg_consts[name])
+                    _fill_scalar(slot, const_slot_value(node, name,
+                                                        node.arg_consts[name],
+                                                        self.plan))
                 elif name in node.arg_members:
                     # A receiver member (`self.factor`): the call's own
                     # instance, read fresh per launch -- the same value the

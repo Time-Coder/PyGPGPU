@@ -20,6 +20,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .. import numpy as gnp
+
+from .literals import _UNRESOLVED
 from ..kernel import PyKernel
 from .plan import GraphConditional, GraphPlan
 
@@ -125,6 +127,30 @@ def _contiguous_strides(shape: Tuple[int, ...]) -> Tuple[int, ...]:
         strides.append(running)
         running *= extent
     return tuple(strides)
+
+
+def const_slot_value(node: object, name: str, frozen: object,
+                     plan: Optional[object]) -> object:
+    """The value one build-time scalar argument carries THIS call (G-10).
+
+    A literal argument stays frozen -- python would answer the same literal
+    every call, because a literal cannot change. A module constant (or
+    arithmetic over one) re-folds its own expression against the defining
+    module's CURRENT globals, through the plan's build-time folder: the same
+    lookup the python oracle performs by simply running the body, which is
+    what makes the device agree with it on a changed constant. The frozen
+    snapshot answers when the re-fold cannot (the name the expression carried
+    was deleted, or the folder is absent on a plan built before the fact).
+    """
+    exprs: Dict[str, object] = getattr(node, "const_exprs", None) or {}
+    expr: object = exprs.get(name)
+    if expr is None or plan is None:
+        return frozen
+    folder: object = getattr(plan, "const_folder", None)
+    if folder is None:
+        return frozen
+    value: object = folder.literal_object(expr)  # ty: ignore[unresolved-attribute]
+    return frozen if value is _UNRESOLVED else value
 
 
 def creation_initial_value(created: object, plan: Optional[object]) -> np.ndarray:

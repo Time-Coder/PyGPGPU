@@ -13,7 +13,7 @@ from __future__ import annotations
 from ctypes import c_void_p, cast, POINTER
 from typing import Dict, List
 
-from ...graph.bindings import _extent_of, _extent_of_shape, _fill_scalar
+from ...graph.bindings import _extent_of, _extent_of_shape, _fill_scalar, const_slot_value
 from ...graph.plan import GraphNode
 from .graph_base import _NodeBinding
 from .graph_gnp import _GraphGnpMixin
@@ -44,7 +44,8 @@ def _fill_node_params(executor: "_GraphGnpMixin", binding: _NodeBinding,
         # value, or the plan's own frozen shape when the array is a body
         # creation).
         if name in node.arg_consts:
-            _fill_scalar(slot, node.arg_consts[name])
+            _fill_scalar(slot, const_slot_value(node, name, node.arg_consts[name],
+                                                executor.plan))
         elif name in node.arg_members:
             # A receiver member (`self.factor`): the call's own instance,
             # read fresh per launch -- the same value the struct pack and

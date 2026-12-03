@@ -45,6 +45,15 @@ class GraphNode:
         # refused at build (its ordering cannot be declared; it is a hidden
         # data flow).
         self.arg_consts: Dict[str, object] = {}
+        # The PROVENANCE of those build-time scalars (G-10): kernel parameter
+        # -> the argument's own expression, for every one that is NOT a bare
+        # literal. A literal stays frozen (python would too -- a literal cannot
+        # change); a module constant or arithmetic over one is RE-READ per call
+        # (`plan.const_folder` re-folds the expression against the defining
+        # module's current globals), which is what makes the device agree with
+        # the python oracle on a changed constant. Empty for every literal-only
+        # call site, which is the common shape.
+        self.const_exprs: Dict[str, object] = {}
         # A kernel parameter whose call-site argument is a BODY CREATION
         # (`tmp = np.zeros(4, ...)`, by name): the executor binds its own
         # graph-lifetime buffer, the oracle a fresh numpy array per call.
@@ -173,6 +182,13 @@ class GraphPlan:
         # decides the shape of the call's answer exactly as it decides a
         # python function's.
         self.return_is_tuple: bool = False
+        # The build-time folder the plan's constants were folded with (G-10):
+        # the per-call re-read re-folds a constant argument's own expression
+        # against the defining module's CURRENT globals, so a changed module
+        # constant answers the changed value on the device exactly as the
+        # python oracle does. A literal argument stays frozen -- this folder
+        # is never asked for one.
+        self.const_folder: object = None
         # The buffers the body creates (`tmp = np.zeros(4, ...)`), in
         # creation order. A node argument may name one instead of a graph
         # parameter: the executor binds its own graph-lifetime buffer, the

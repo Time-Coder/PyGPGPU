@@ -157,6 +157,11 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
                          f"launches at least one kernel")
         plan: GraphPlan = GraphPlan(list(outer), self._returned_params)  # ty: ignore[invalid-argument-type]
         plan.return_is_tuple = self._return_is_tuple
+        # G-10: the constants' per-call re-read folds their own expressions
+        # against the defining module's CURRENT globals, through the same
+        # folder the build folded them with (the body's scope facts -- a
+        # parameter name stays the parameter -- are the plan's facts too).
+        plan.const_folder = self._literals
         created_list: List[CreatedBuffer] = []
         for created in self._creations.created.values():
             if isinstance(created, CreatedBuffer):
@@ -274,7 +279,7 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
         arg_created: Dict[str, str]
-        arg_params, arg_consts, arg_created, arg_members = \
+        arg_params, arg_consts, arg_created, arg_members, const_exprs = \
             self._binder.bind_site(call, kernel, func_name)
         parents: Set[int] = set(self._persistent)
         for scope in self._scopes:
@@ -284,6 +289,7 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         node: GraphNode = GraphNode(name, kernel, work_sizes, arg_params, parents,
                                     token)
         node.arg_consts = arg_consts
+        node.const_exprs = const_exprs
         node.arg_created = arg_created
         node.arg_members = arg_members
         self._nodes.append(node)
