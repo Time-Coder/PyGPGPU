@@ -59,6 +59,8 @@ class LaunchPlan:
         "outer_object", "outer_state", "outer_vars", "outer_writable",
         "own_count", "own_entries", "own_header", "own_path",
         "owner", "packed_value", "param_index", "parameter_name",
+        "phase_geometry", "phase_names", "zero_work",
+        "flat_items", "supplied_items",
         "parameter_names", "parameter_slots", "path", "phase",
         "phase_carried", "phase_claims", "phase_created", "phase_created_names",
         "phase_geometry", "phase_has_atomic64", "phase_has_barrier", "phase_has_print", "phase_index",

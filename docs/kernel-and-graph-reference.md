@@ -42,7 +42,6 @@ the reproducer on every backend.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
-| K-01 | S1 | kernel size | Over 2**31 elements: HIP returns with nothing written; CUDA poisons the process |
 | K-02 | S1 | kernel scalars | A scalar rebound inside the magic loop is per work item, not cumulative |
 | K-03 | S1 | kernel scalars | A running value read inside the loop races or restarts per item |
 | K-04 | S1 | kernel arrays | A loop-carried array dependency races with no diagnostic |
@@ -53,7 +52,6 @@ the reproducer on every backend.
 | K-09 | S3 | kernel objects | `obj.count += 1` in the loop fails with a raw compiler error |
 | K-10 | S3 | kernel signature | Keyword-only and `*args` parameters crash with an internal `TypeError` |
 | K-11 | S3 | kernel helpers | A helper's default or keyword-only argument fails |
-| K-12 | S3 | kernel size | A zero-length array raises a driver error |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-15 | S3 | kernel host region | The magic loop variable is undefined after the loop on the device |
@@ -181,9 +179,7 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
   ([G-10](#g-10)).
 - One executor is built per backend, device and argument signature (dtypes and
   shapes, plus receiver member shapes; on opencl also scalar values).
-- `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work
-  (a method graph's bare `GraphKernel` bracket resolves the receiver the
-  way the bound call does).
+- `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work.
 - Sixteen `launch()` calls in flight from one thread are correct; calls from
   several threads on one graph object are correct too (the executor's
   per-call launch section is serialized).
@@ -233,6 +229,340 @@ passes, which is why single runs looked correct. Found while fixing G-13
 (a positional-dtype creation's buffer contents were garbage between tests).
 The fix belongs on the executors: zero the buffer (or fill it from
 `creation_fill`) once at instantiation.
+
+## 4. `@kernel`: what a body may contain
+
+A `@kernel` body has three regions. Statements above the first magic loop and
+after the last one run once on the host; the magic loop body runs once per work
+item, in parallel. AGENTS.md records the full contract; this section lists
+what was observed.
+
+### 4.1 The magic loop and the work size
+
+| Spelling | Status |
+|---|---|
+| `for i in range(x.shape[0])`, `range(1, n)`, `range(0, n, 2)`, `range(n - 1, -1, -1)` | supported |
+| `for i in range(n)` over an int parameter | supported (counted domain); a float `n` is refused |
+| `for i, j in np.ndindex(x.shape)`, 4-D included | supported |
+| `for v in x` (element loop), `enumerate(x)` | supported |
+| `zip(a, b)` | refused |
+| `range(obj.arr.shape[0])` over a member | refused ("must be `<array>.shape[0]`") |
+| `get_global_id(...)` | needs `@kernel(domain=...)` or a bracket |
+| Bracket smaller than the domain | refused |
+| Bracket larger than the domain | supported; the bounds guard skips the excess |
+| Several magic loops | supported, one launch per pass |
+| `break` in the magic loop | refused; `continue` works |
+| Awkward sizes (1, 31, 33, 1025, 65537), N-D, F-order and transposed outputs | correct |
+| A zero-length array | supported: the launch is skipped, the host tail still runs |
+| More than 2**31 elements | refused at the launch (the 32-bit index the code carries) |
+
+### 4.2 Values carried across work items
+
+| Spelling | Status |
+|---|---|
+| `total += x[i]`, read after the loop | supported: a shared slot updated atomically |
+| `total = total + x[i]`, `prod *= x[i]`, a max via `if` | refused with "one location shared by every work item" |
+| `out[idx[i]] += 1` (int or float) | supported: atomic |
+| `out[idx[i]] *= 2` | refused |
+| A scalar rebound in the loop (`v = v * 2`) | refused: per-item is silent, the shared slot is the spelling |
+| A running value read inside the loop (`out[i] = acc`) | refused (the reads race) |
+| `out[i + 1] = out[i] + 1`, `x[i] = x[i + 1]` | **races** ([K-04](#k-04)) |
+| `global X; X += 1` | supported: atomic, written back |
+| `global X; X = i` | refused as a race |
+| `obj.mass = x[i]` in the loop | refused (the stores race) |
+| `obj.count += 1` in the loop | supported (atomic over the member) |
+
+### 4.3 Arguments
+
+| Argument | Status |
+|---|---|
+| numpy arrays of int8..int64, uint8..uint64, float32/64, bool, complex64/128 | supported |
+| float16 | refused on cuda/hip |
+| Non-contiguous input and output views, the same array twice | supported |
+| python lists of numbers | supported (become arrays) |
+| python int / float / bool / complex scalars | supported; out-of-range ints refused, floats overflow to inf as python's float32 does |
+| A one-element array where a scalar is used | refused |
+| Objects with attributes, `__slots__` objects | supported; attribute writes are written back |
+| A `dict` | refused on devices, accepted by python ([K-14](#k-14)) |
+| `None` default | refused |
+| Keyword-only parameters, `*args` | refused (the parameter kind named) |
+| `gnp` arrays | supported |
+| A `lambda` passed to `kernel(...)` | refused |
+
+### 4.4 Statements and expressions
+
+| Spelling | Status |
+|---|---|
+| `if`/`else`, ternaries, `while`, nested serial loops, tuple unpacking | supported |
+| `and`/`or` returning an operand, chained comparisons | supported |
+| `//` and `%` with python's floor semantics (int and float) | supported |
+| `round()` half to even, `int()` truncation, int overflow wrap | match python |
+| `abs`, `min`, `max`, NaN comparisons | match python |
+| `assert` | supported: a failing item raises `AssertionError` on the host |
+| `print()` | supported on cuda/opencl, refused on hip |
+| Value `return` in the loop, after the loop (launch-wide value), tuples | supported |
+| `x[-1]` | supported |
+| `x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array | refused on devices, accepted by python ([K-14](#k-14)) |
+| String literals, list comprehensions, walrus, `try`, `lambda`, nested `def` | refused |
+| Helpers (plain functions), recursion including `fib` | supported |
+| Helper with a default or keyword-only argument | **refused** ([K-11](#k-11)) |
+| Class values with `__add__` | refused ("a structure cannot be used with '+'") |
+| Method kernels, `self.helper(...)` | supported |
+
+### 4.5 Host regions, scope and launches
+
+| Behaviour | Status |
+|---|---|
+| A two-pass body, host code between passes reading device results, a tail | correct |
+| A module global or closure variable changed between calls | re-read each call |
+| An outer array's elements written without `global` | written back |
+| Rebinding an outer array | refused |
+| An input written above the loop | supported (written before the upload) |
+| A variable first assigned in an `if` above the loop | refused |
+| The magic loop variable read after the loop | refused (the tail is host code) |
+| `launch()`, `await`, two launches writing one array, multi-pass `launch()` | correct |
+| One kernel called from 8 threads | correct |
+| One kernel called with six dtypes in turn | correct |
+| AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
+| `inline` blocks: capture, re-capture per execution, `return` via `inline as` | correct |
+| An `inline` block assigning a local after its loop | **lost** ([K-08](#k-08)) |
+
+## 5. `@kernel`: defects
+
+<a id="k-02"></a>
+### K-02 (S1) A scalar rebound inside the magic loop is per work item
+
+```python
+@kernel
+def k(v, out):
+    for i in range(out.shape[0]):
+        v = v * 2.0
+        out[i] = v
+
+k["cuda"](2.0, out)         # python: [4 8 16 32]   device: [4 4 4 4]
+```
+
+Each work item starts from the parameter's value. The translator refuses the
+read-after-loop forms of this ([4.2](#42-values-carried-across-work-items)) but
+not a rebound parameter read inside the loop. It should refuse it, or document
+it as per-item.
+
+<a id="k-03"></a>
+### K-03 (S1) A running value read inside the loop races
+
+```python
+@kernel
+def prefix(x, out):
+    acc = 0.0
+    for i in range(x.shape[0]):
+        acc += x[i]
+        out[i] = acc
+
+# x = ones(4):  python [1 2 3 4]   device [1 1 1 1]
+```
+
+When `acc` is read only inside the loop, each item gets its own `acc`. When it
+is also read after the loop, it becomes one shared atomic slot, and the
+in-loop reads race: with 4096 ones, 4093 elements differ from python while the
+final total is right. A counter (`count += 1; out[i] = count`) behaves the
+same.
+
+<a id="k-04"></a>
+### K-04 (S1) A loop-carried array dependency races
+
+```python
+@kernel
+def shift_left(x):
+    for i in range(x.shape[0] - 1):
+        x[i] = x[i + 1]
+
+x = np.arange(100000, dtype=np.float32)
+shift_left["cuda"](x)       # 99998 of 100000 elements differ from python
+```
+
+`x[i + 1] = x[i]` leaves every element 0. `out[i + 1] = out[i] + 1` happened to
+match python in these runs, which is luck, not ordering. Nothing warns; a body
+that writes `a[f(i)]` and reads `a[g(i)]` with `f != g` could at least be
+reported.
+
+<a id="k-05"></a>
+### K-05 (S1) A plain store to an object member inside the loop races
+
+```python
+@kernel
+def k(p, x):
+    for i in range(x.shape[0]):
+        p.mass = x[i]
+
+# python: x[-1]   device, 10 runs with n=4096: 8 distinct answers
+```
+
+The same store to a `global` is refused as a race; the member store should be
+too.
+
+<a id="k-06"></a>
+### K-06 (S1) A write to an input above the loop is lost on the device
+
+```python
+@kernel
+def k(x, out):
+    x[0] = 10.0
+    for i in range(out.shape[0]):
+        out[i] = x[i]
+
+# x = ones(4):  python out [10 1 1 1]   device out [1 1 1 1]
+```
+
+The host region runs on the caller's array, but the upload happens before it.
+
+<a id="k-07"></a>
+### K-07 (S1) `kernel_import`: a wrong-dtype pointer argument converts silently
+
+```python
+vecops.negate["opencl"](np.array([1e40, 16777217.0, 0.1, -2.5], np.float64), 4)
+# result: [-inf, -16777216.0, -0.10000000149, 2.5]   (exact: [-1e40, -16777217, -0.1, 2.5])
+```
+
+The parameter is declared `float*`. A float64 array is converted to float32,
+negated, and converted back, losing range and precision; an int64 array goes
+through float the same way. AGENTS.md states that a `.metal` module refuses a
+wrong dtype at the call; the OpenCL path does not. The kernel also accepts
+`n = 100` over 4 elements (a handwritten kernel's own bound, by design).
+
+<a id="k-08"></a>
+### K-08 (S1) An `inline` block's local assignment never reaches the caller
+
+```python
+total = 0.0
+with inline, kernel(default_device="cuda"):
+    for i in range(out.shape[0]):
+        out[i] = 1.0
+    total = 5.0
+total       # 0.0 on cuda and on python; plain python gives 5.0
+```
+
+The block runs as a separate function, so the assignment binds its own local.
+It is consistent across backends, but it silently differs from the python the
+block is written as. It should be refused (the block already refuses
+`nonlocal`) or written back.
+
+<a id="k-09"></a>
+### K-09 (S3) `obj.count += 1` in the loop fails with a raw compiler error
+
+```python
+@kernel
+def k(p, x):
+    for i in range(x.shape[0]):
+        p.count += 1
+# python: 32   cuda: CompileError ... error: expression must be a modifiable lvalue
+```
+
+The member is passed as a read-only struct and the augmented store is emitted
+as a plain C store. Either make it atomic (as `global X += 1` is) or refuse it
+with a message.
+
+<a id="k-10"></a>
+### K-10 (S3) Keyword-only and `*args` parameters crash with an internal error
+
+`def k(out, *, v)` and `def k(*arrays)` raise `TypeError: 'arguments' object is
+not iterable` on devices. For the keyword-only case the python backend also
+fails, differently (`takes 1 positional argument but 2 were given`). Both
+should be a `SyntaxError` naming the unsupported parameter kind.
+
+<a id="k-11"></a>
+### K-11 (S3) A helper's default or keyword-only argument fails
+
+`def helper(v, s=3.0)` called as `helper(x[i])` raises `SyntaxError: unknown
+name 's'`; `def helper(v, *, s)` raises the internal `TypeError` of
+[K-10](#k-10). Python runs both.
+
+<a id="k-13"></a>
+### K-13 (S3) Python raises, the device returns a value
+
+| Spelling | python backend | device |
+|---|---|---|
+| `a[i] ** -1` on int32 | `ValueError` | `[0.5, 0.25]` |
+| `math.sqrt(-1.0)` | `ValueError` | `nan` |
+| `x[i + 10]` out of range | `IndexError` | reads memory past the array |
+| `a[i] // 0` on int | `0` (numpy) | `0` |
+
+The last row agrees but only because numpy also answers 0; plain python would
+raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
+DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
+are the model, not defects to fix -- python's answer is the oracle's, and a
+body that needs python's raise must check on the host.
+
+<a id="k-14"></a>
+### K-14 (S3) Python accepts, the device refuses
+
+`x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array, `zip(a, b)`, a
+`dict` argument, a 2-D argument for a body that indexes one axis, and an
+`assert` that is false (the device raises, as python does). These are
+documented limits: the device spells each refusal where the translator can
+carry it, and the python backend keeps running the body as written -- the
+oracle is python's, not the device's.
+
+<a id="k-15"></a>
+### K-15 (S3) The magic loop variable is undefined after the loop on the device
+
+```python
+@kernel
+def k(out):
+    for i in range(out.shape[0]):
+        out[i] = 1.0
+    out[0] = i
+# python: [3 1 1 1]   cuda: NameError: name 'i' is not defined
+```
+
+The tail runs on the host, where the loop never ran. A refusal at translation
+would be clearer than a `NameError` at run time.
+
+<a id="k-16"></a>
+### K-16 (S4) A creation sized with `int(...)` raises `IndexError`
+
+```python
+@kernel
+def k(x, out):
+    n = int(x.shape[0])
+    tmp = np.zeros(n, np.float32)
+    for i in range(out.shape[0]):
+        out[i] = tmp[i]
+# IndexError: list index out of range
+```
+
+AGENTS.md documents this as refused with "'tmp' cannot be created here: ...
+could not be evaluated on the host". The message is missing; the refusal
+itself is correct.
+
+## 6. Answers to the ten questions
+
+1. **Host pre/post code in a node kernel.** Not supported. A statement above
+   the loop, and a tail after it, refuse at build ("carries code above/after
+   its dispatch loop"): a graph node is one launch, and a graph body has no
+   host region of its own -- put pre/post-processing in a python function
+   that calls the graph.
+2. **A node kernel writing object members.** A python object cannot be a node
+   argument: the build refuses it, and the caller's object is untouched. A
+   graph body cannot write back to objects.
+3. **`global`/`nonlocal` in a node kernel.** Refused at build (the
+   declaration, a closure cell, and a module global read all refuse). A
+   graph body refuses `global`/`nonlocal` too. Module constants in the graph
+   body itself are frozen at the first call ([G-10](#g-10)).
+4. **Python helpers in a graph body.** Refused, even if the helper only
+   launches kernels.
+5. **A graph calling a graph.** Refused.
+6. **Creations other than arrays.** Only `np.zeros/ones/empty/full` with
+   integer sizes and a keyword dtype; no scalars, no tuple shapes
+   ([2.4](#24-creations)).
+7. **Several return values.** Yes, graph parameters only (`return a, b`). Not
+   computed values or creations ([2.5](#25-returns)).
+8. **`kernel_import` kernels.** Refused, by attribute or by bare name.
+9. **Ternaries.** Refused everywhere, even over a module constant. Use an `if`
+   statement: folded at build for a constant, a conditional node on cuda for a
+   parameter.
+10. **`self`/`cls`.** In an instance-method graph, `self.<kernel>` nodes read
+    members; writes are refused at build, and the body cannot assign
+    `self.x`. Classmethod graphs work in either decoration order.
 
 ## 7. Verified as working
 

@@ -16,6 +16,11 @@ from ..translator import (
 )
 from ._phase_readback import deferred_arrays, deferred_view, flush_deferred
 
+# The generated code indexes with a 32-bit `int`: a domain beyond this count
+# overflows the flat work-item position and the bounds-guard extent (see the
+# K-01 refusal in `_run_launch`).
+_INT32_MAX:int = 2 ** 31 - 1
+
 
 class _RunLaunchMixin:
 
@@ -252,6 +257,62 @@ class _RunLaunchMixin:
                 self._resize_metal_shared(plan, plan.launch_args)
         else:
             plan.phase_geometry = None
+        # A zero-length domain launches nothing: every work-item slot the grid
+        # names would be skipped by the bounds guard anyway, and the drivers
+        # refuse a zero-sized grid outright (`CUDA_ERROR_INVALID_VALUE`,
+        # `hipError 1`, `CL_INVALID_BUFFER_SIZE` -- the K-12 driver errors).
+        # The call still runs its host tail and write-backs below, which is
+        # the whole answer python would give: nothing was there to iterate.
+        plan.zero_work:bool = (any(int(plan.extent) == 0 for plan.extent in plan.loop_extents)
+                               if plan.loop_extents
+                               else (global_size is not None
+                                     and any(int(plan.size) == 0 for plan.size in global_size)))
+        if plan.zero_work and launch == "launch":
+            from ...futures import Future as _Completed  # noqa: PLC0415 (import cycle)
+
+            plan.future:object = _Completed()
+            plan.future.set_result(None)
+            plan.tail_statements = list(
+                plan.launch_meta.get("body_tail") or plan.launch_meta.get("phase_tail") or [])
+            has_object_writes:bool = bool(plan.object_binding.written)
+            has_print_records:bool = bool(getattr(plan, "_metal_print_records", None))
+            if not plan.tail_statements and not plan.outer_state["writable"] \
+                    and not plan.return_state and not has_object_writes \
+                    and not has_print_records \
+                    and getattr(plan, "receiver_write_back", None) is None:
+                return plan.future
+            return self._with_tail(
+                plan.future, plan.tail_statements, args, instance,
+                plan.carried_slots, plan.gap_slots, plan.created_objects, plan.outer_state,
+                plan.outer_writable, plan.return_state, plan.returns, plan.full, plan.created,
+                        object_binding=plan.object_binding,
+                        print_drain=(lambda: self._drain_metal_print(plan, 0))
+                        if has_print_records and plan.backend == "metal" else None)
+        # The generated code indexes with a 32-bit `int` (the flat work-item
+        # position, the bounds-guard extent and the per-axis decomposition all
+        # spell `int`), so a domain beyond INT32_MAX overflows them: HIP
+        # returned having written nothing and CUDA poisoned the whole process
+        # with CUDA_ERROR_ILLEGAL_ADDRESS (the K-01 pair -- every later launch
+        # failed until the process ended). The launch refuses up front, with
+        # the count named; splitting the launch is the caller's move (launch
+        # in chunks under the limit).
+        plan.flat_items:int = 1
+        for plan.extent in plan.loop_extents:
+            plan.flat_items *= int(plan.extent)
+        if global_size is not None:
+            plan.supplied_items:int = 1
+            for plan.size in global_size:
+                plan.supplied_items *= int(plan.size)
+            if plan.supplied_items > plan.flat_items:
+                plan.flat_items:int = plan.supplied_items
+        if plan.flat_items > _INT32_MAX:
+            raise ValueError(
+                f"{self.__name__}(): the launch names {plan.flat_items} work items, "
+                f"beyond the 32-bit index the generated code carries (the flat "
+                f"position and the bounds guard spell `int`): past the limit the "
+                f"indices overflow -- HIP writes nothing and CUDA poisons the "
+                f"process for every later launch. Split the launch into chunks "
+                f"under {2 ** 31 - 1} work items each")
         # Every phase of the body gets the same geometry: they are passes over one domain.
         # Each is launched in turn on the stream this call owns, so the arrays that travel
         # between them stay on the device instead of going back to the host and returning.
@@ -299,6 +360,10 @@ class _RunLaunchMixin:
                 plan.outer_writable, plan.return_state, plan.returns, plan.full, plan.created,
                 object_binding=plan.object_binding, print_drain=plan.print_drain)
         for plan.position, plan.phase_kernel in enumerate(plan.active_kernels):
+            if plan.zero_work:
+                # A zero-length domain launches nothing (K-12): the host tail
+                # below runs, and nothing on the device was there to run.
+                break
             if plan.position:
                 # The previous pass wrote the shared slots on the device; the read-back is
                 # a stream callback that may not have run yet. The gap statements read those
