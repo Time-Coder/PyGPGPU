@@ -43,10 +43,7 @@ the reproducer on every backend.
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | G-11 | S3 | graph launch | `launch().result()` is `None` on a device and the return value on python |
-| G-13 | S3 | graph creations | `np.zeros(2, 2)` is accepted by the plan and refused by numpy |
 | G-14 | S3 | graph receiver | Classmethod graphs do not work in any decorator order |
-| G-15 | S4 | graph refusals | Refusal positions point at the wrong line |
-| G-16 | S4 | graph refusals | Several refusals name the wrong cause |
 | K-01 | S1 | kernel size | Over 2**31 elements: HIP returns with nothing written; CUDA poisons the process |
 | K-02 | S1 | kernel scalars | A scalar rebound inside the magic loop is per work item, not cumulative |
 | K-03 | S1 | kernel scalars | A running value read inside the loop races or restarts per item |
@@ -63,6 +60,7 @@ the reproducer on every backend.
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-15 | S3 | kernel host region | The magic loop variable is undefined after the loop on the device |
 | K-16 | S4 | kernel host region | A creation sized with `int(...)` raises `IndexError` instead of the documented message |
+| G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
 ## 2. `@graph`: what a body may contain
 
@@ -86,14 +84,14 @@ walk does not recognize is refused at the first call, before any launch.
 | `return a` / `return a, b` | supported | Hands back graph parameters, see 2.5 |
 | `pass`, comments | supported | Ignored |
 | `k(a)` with no bracket | refused | The geometry is frozen; the build refuses the bracketless spelling |
-| `x = 1`, `x = a + b` | refused | Only `name = kernel.launch(...)` may be assigned |
-| `self.x = 1` | refused | Message names launch tokens ([G-16](#g-16)) |
+| `x = 1`, `x = a + b` | refused | Message names the host work the plan cannot carry |
+| `self.x = 1` | refused | Message names the receiver member store |
 | `global X` / `nonlocal X` | refused | |
 | `while ...:` | refused | The topology is fixed |
 | `for x in seq:` / non-literal `range(n)` | refused | |
-| `print(...)` | refused | Message says `'print' is not defined` ([G-16](#g-16)) |
+| `print(...)` | refused | Message names the builtin and why (`print` runs on the host) |
 | `assert ...` | refused | |
-| A docstring | refused | It is an expression statement ([G-16](#g-16)) |
+| A docstring | supported | Inert python: it binds nothing and runs no work |
 | `if flag:` nested in a runtime `if`, or runtime `elif` | refused | One branch level only |
 | `if not flag:`, `if n > 0:` over a parameter | refused | The condition must be a bare parameter |
 | `return` inside a runtime `if` | refused | |
@@ -151,9 +149,9 @@ name, with integer sizes known at build and `dtype=` given as a keyword
 | Spelling | Status |
 |---|---|
 | `np.zeros(4, dtype=np.float32)` | supported |
-| `np.zeros(2, 3, dtype=...)` (extra positional ints) | **accepted as shape (2, 3)**, but numpy reads the second argument as a dtype ([G-13](#g-13)) |
+| `np.zeros(4, np.float32)`, a positional dtype | supported (numpy's own reading) |
+| `np.zeros(2, 2)`, a positional int where the dtype slot sits | refused (numpy reads the second positional as the dtype) |
 | `np.zeros((2, 3), ...)`, a tuple shape | refused |
-| `np.zeros(4, np.float32)`, positional dtype | refused, as "shape must be build-time ints" |
 | `np.zeros(n, ...)` over a parameter | refused |
 | `np.zeros_like`, `np.arange`, `np.array`, `np.float32(2.0)` | refused |
 | Creating one name twice, or shadowing a parameter or token | refused |
@@ -218,13 +216,29 @@ For `return out`, `g["cuda"].launch(out).result()` is `None`, while
 `g["python"].launch(out).result()` is the array. The blocking call answers the
 array on both.
 
-<a id="g-13"></a>
-### G-13 (S3) `np.zeros(2, 2)` is accepted by the plan and refused by numpy
+<a id="g-17"></a>
+### G-17 (S1) A creation's device buffer is never initialized
 
-The plan records a `(2, 2)` float64 buffer, while the python backend raises
-`TypeError: Cannot interpret '2' as a data type`, because numpy reads the
-second positional argument as the dtype. `np.zeros(4, np.float32)` (the
-positional dtype numpy accepts) is refused as "shape must be build-time ints".
+```python
+@graph
+def g(out):
+    tmp = np.zeros(4, dtype=np.float32)
+    copy[(4,)](tmp, out)
+
+out = np.full(4, 7.0, np.float32)
+g["cuda"](out)      # python: [0 0 0 0]   device: garbage (uninitialized pages)
+```
+
+The plan freezes the creation's shape and dtype, and the oracle creates a
+fresh `np.zeros` per call (`empty` reads as zeros) -- but the executor
+allocates the graph-lifetime buffer with the driver's raw allocator and
+never writes a byte: `np.zeros`' answer on a device is whatever memory was
+there. The plan's `creation_fill` (the `np.full` values) is read by the
+oracle only. A fresh allocation that happens to land on zeroed pages
+passes, which is why single runs looked correct. Found while fixing G-13
+(a positional-dtype creation's buffer contents were garbage between tests).
+The fix belongs on the executors: zero the buffer (or fill it from
+`creation_fill`) once at instantiation.
 
 <a id="g-14"></a>
 ### G-14 (S3) Classmethod graphs do not work
@@ -239,26 +253,6 @@ The classmethod kernel itself works as a plain call (`H.k["cuda"](out)`).
 Inside the graph body, `cls.k` resolves through the class `__dict__`, where the
 kernel is a `PyKernel` wrapped as `_BoundKernelMethod`, which the vet does not
 accept.
-
-<a id="g-15"></a>
-### G-15 (S4) Refusal positions point at the wrong line
-
-Most graph refusals report `(file, line 2)` or another small number
-regardless of where the offending statement is. The line is relative to the
-graph function's own source, not to the file.
-
-<a id="g-16"></a>
-### G-16 (S4) Refusals that name the wrong cause
-
-| Spelling | Message given | Actual cause |
-|---|---|---|
-| `x = 1` | "only `name = kernel.launch(...)` may be assigned ... a bare call is a statement" | a host assignment |
-| `self.x = 1` | "a launch token binds to one plain name" | a receiver member store |
-| `print("hi")` | "'print' is not defined" | `print` is not a kernel |
-| A docstring | "expression statements are kernel launches" | a docstring |
-| `*outs` parameter | "passes 'out' an expression the build cannot evaluate" | `*args` |
-| `np.zeros(4, np.float32)` | "shape must be build-time ints" | positional dtype |
-| A kernel_import callee | "a graph body calls kernels by name" | not a `@kernel` |
 
 ## 4. `@kernel`: what a body may contain
 

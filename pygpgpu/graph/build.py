@@ -28,11 +28,14 @@ from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from ..kernel import PyKernel
-from ..kernel.translator.source_text import parse_kernel_body
+from ..kernel.translator.source_text import (_source_first_line,
+                                             parse_kernel_body)
+from .vet import _lookup_name
 from .arguments import ArgumentBinder
 from .branch_walk import _BranchWalkMixin
 from .creation import CreationRecorder, is_creation_call
 from .literals import LiteralFolder
+from .statement_walks import _StatementWalkMixin
 from .plan import CreatedBuffer, GraphNode, GraphPlan, _Recording
 from .vet import KernelVetMixin, _function_body
 
@@ -57,7 +60,8 @@ def _unwrap_slice(node: ast.expr) -> ast.expr:
     return node
 
 
-class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
+class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
+                KernelVetMixin):
     """Walks one `@graph` function's body, refusing or recording, statement by statement.
 
     The graph object owns one builder result per function (the plan is static);
@@ -175,9 +179,16 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
     def _walk_statement(self, statement: ast.stmt) -> None:
         if isinstance(statement, ast.Expr):
             if not isinstance(statement.value, ast.Call):
+                # A docstring (a bare constant string) is inert python --
+                # it binds nothing and runs no work, so it is allowed, the
+                # same rule the kernel vet applies; the blanket refusal it
+                # used to hit named no cause (the G-16 row).
+                if isinstance(statement.value, ast.Constant) and \
+                        isinstance(statement.value.value, str):
+                    return
                 self._refuse(statement,
-                             "a graph body's expression statements are kernel launches "
-                             "and token waits")
+                             "a graph body's expression statements are kernel "
+                             "launches and token waits")
             if self._is_wait_form(statement.value):
                 self._declare_persistent_wait(statement.value)
             else:
@@ -209,113 +220,6 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
                          "a graph body's statements are kernel launches, token bindings "
                          "(`fa = kernel.launch(...)`), token waits, `with` joins, "
                          "literal `for` loops and literal-shaped array creations")
-
-    def _walk_creation(self, statement: ast.Assign) -> None:
-        """A literal-shaped array creation: `tmp = np.zeros(4, dtype=np.float32)`.
-
-        The recorder (`graph/creation.py`) validates and records; the plan's
-        created list and the binder's visible-name table are this walk's own
-        live state.
-        """
-        self._creations.walk_creation(statement)
-
-    def _walk_assignment(self, statement: ast.Assign) -> None:
-        targets: List[ast.expr] = statement.targets
-        if len(targets) != 1 or not isinstance(targets[0], ast.Name):
-            self._refuse(statement,
-                         "a launch token binds to one plain name: "
-                         "`fa = kernel.launch(...)`")
-        if targets[0].id in self._param_indexes:
-            self._refuse(statement,
-                         f"a token must not shadow the graph parameter "
-                         f"'{targets[0].id}': on the python backend the binding "
-                         f"would replace the caller's value")
-        call: ast.expr = statement.value
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "launch"):
-            self._refuse(statement,
-                         "only `name = kernel.launch(...)` may be assigned in a graph "
-                         "body; a bare call is a statement, not a value")
-        index: int = self._record_call(call, spine=False,
-                                       token=targets[0].id)
-        self._tokens[targets[0].id] = index
-    def _walk_with(self, statement: ast.With) -> None:
-        entered: Set[int] = set()
-        for item in statement.items:
-            if item.optional_vars is not None:
-                self._refuse(statement,
-                             "the `with` of a graph body binds nothing: `with fa, fb:`")
-            if not isinstance(item.context_expr, ast.Name):
-                self._refuse(statement,
-                             "the `with` of a graph body enters launch tokens: "
-                             "`with fa, fb:`")
-            token_name: str = item.context_expr.id
-            if token_name not in self._tokens:
-                self._refuse(statement,
-                             f"'{token_name}' is not a launch token: only a name bound "
-                             f"to `kernel.launch(...)` can be entered")
-            entered.add(self._tokens[token_name])
-        self._scopes.append(entered)
-        try:
-            self._walk_body(statement.body)
-        finally:
-            self._scopes.pop()
-
-    def _literal_bool(self, node: ast.expr) -> Optional[bool]:
-        """The truth of a build-time-decidable condition, or None (the folder's)."""
-        return self._literals.literal_bool(node)
-
-    def _literal_object(self, node: ast.expr) -> object:
-        """The build-time value of an expression, or `_UNRESOLVED` (the folder's)."""
-        return self._literals.literal_object(node)
-
-    def _walk_for(self, statement: ast.For) -> None:
-        iterations: range = self._literal_range(statement)
-        if not isinstance(statement.target, ast.Name):
-            self._refuse(statement,
-                         "a graph body's for loop binds one name; the loop's launches "
-                         "cannot reach it anyway (their arguments are the graph's "
-                         "parameters)")
-        if statement.target.id in self._param_indexes:
-            self._refuse(statement,
-                         f"the for loop's name shadows the graph parameter "
-                         f"'{statement.target.id}': the loop binds the name on the "
-                         f"python backend, the plan maps it to the parameter")
-        for _ in iterations:
-            self._walk_body(statement.body)
-
-    def _literal_range(self, statement: ast.For) -> range:
-        iterator: ast.expr = statement.iter
-        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
-                and iterator.func.id == "range"):
-            self._refuse(statement,
-                         "a graph body's for loops run `range` over literals: the "
-                         "unrolled launches are part of the fixed topology")
-        if iterator.keywords:
-            self._refuse(statement, "range takes literal positional bounds here")
-        bounds: List[int] = []
-        for argument in iterator.args:
-            value: Optional[int] = self._literal_int(argument)
-            if value is None:
-                self._refuse(statement,
-                             "a for loop's range must be literals: a count that varies "
-                             "per call changes the topology")
-            bounds.append(value)
-        try:
-            return range(*bounds)
-        except (ValueError, TypeError):
-            self._refuse(statement,
-                         f"range({', '.join(str(b) for b in bounds)}) is not a valid "
-                         f"range")
-
-    def _literal_int(self, node: ast.expr) -> Optional[int]:
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Sub):
-            operand: Optional[int] = self._literal_int(node.operand)
-            return -operand if operand is not None else None
-        value: object = _literal_value(node)
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        return None
 
     def _is_wait_form(self, call: ast.Call) -> bool:
         """Whether a statement call is `fa.wait()` / `fa.result()` on a bound name."""
@@ -393,9 +297,26 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
         target: ast.expr = func
         if isinstance(target, ast.Attribute):
             if target.attr != "launch":
+                # The attribute spelling names its own cause: an attribute of
+                # a KERNEL has no `.foo` to call (the existing message), and
+                # an attribute of anything else (a module -- the route a
+                # kernel_import wrapper reaches through) is not a @kernel
+                # function object in the body's scope at all (the G-16 row's
+                # "a graph body calls kernels by name" named neither).
+                dotted: str = _dotted_name(target)
+                base: object = target.value
+                if isinstance(base, ast.Name) \
+                        and isinstance(_lookup_name(self._func, base.id), PyKernel):
+                    self._refuse(func,
+                                 f"'.{target.attr}' is not a launch: a graph body "
+                                 f"calls kernels, optionally bracketed and with "
+                                 f"`.launch()`")
                 self._refuse(func,
-                             f"'.{target.attr}' is not a launch: a graph body calls "
-                             f"kernels, optionally bracketed and with `.launch()`")
+                             f"'{dotted}' is not a @kernel function in the "
+                             f"graph's scope: a graph body calls kernels by bare "
+                             f"name (a method graph's receiver reaches its own "
+                             f"through `{self._receiver_name or 'self'}.<kernel>(...)`), "
+                             f"and a kernel_import kernel cannot be a node")
             target = target.value
         if isinstance(target, ast.Subscript):
             work_sizes = self._bracket_of(target)
@@ -412,10 +333,16 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
                     and target.value.id == self._receiver_name:
                 kernel: object = self._receiver_kernel_of(target.attr, func)
                 return kernel, work_sizes, f"{self._receiver_name}.{target.attr}"
+            # A module attribute (`module.kernel`, the spelling a
+            # kernel_import wrapper reaches through) is not a @kernel
+            # function object in the body's scope -- the refusal names
+            # that, not a generic "call kernels by name" (the G-16 row).
             self._refuse(func,
-                         f"a graph body calls kernels by name (a method graph's "
-                         f"receiver reaches its own through "
-                         f"`{self._receiver_name or 'self'}.<kernel>(...)`)")
+                         f"'{_dotted_name(target)}' is not a @kernel function "
+                         f"in the graph's scope: a graph body calls kernels by "
+                         f"bare name (a method graph's receiver reaches its own "
+                         f"through `{self._receiver_name or 'self'}.<kernel>(...)`), "
+                         f"and a kernel_import kernel cannot be a node")
         if not isinstance(target, ast.Name):
             self._refuse(func, "a graph body calls kernels by name")
         name: str = target.id
@@ -451,13 +378,32 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
     def _refuse_at(self, node: ast.AST, func: Callable, message: str) -> NoReturn:
         error: SyntaxError = SyntaxError(message)
         error.filename = getattr(getattr(func, "__code__", None), "co_filename", "")
-        error.lineno = getattr(node, "lineno", 1)
+        # The parsed copy's lines are relative to the function (the `def`
+        # line is 1 -- `get_dedented_source` re-parses the dedented text),
+        # so the raw `node.lineno` reported line 2 for a statement sitting
+        # forty lines into the file (the G-15 small numbers). `_source_first_line`
+        # answers the file line the copy's line 1 came from; adding it back
+        # puts the error on the statement's own file line.
+        first_line: int = _source_first_line(func)
+        error.lineno = getattr(node, "lineno", 1) + first_line - 1
         error.offset = getattr(node, "col_offset", 0) + 1
         raise error
 
 
 def _body_statements(func: Callable) -> List[ast.stmt]:
     return _function_body(parse_kernel_body(func))
+
+
+def _dotted_name(target: ast.Attribute) -> str:
+    """The dotted spelling one attribute chain carries (`module.kernel`)."""
+    parts: List[str] = []
+    node: ast.expr = target
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
 
 
 def _tuple_of_ints(value: tuple) -> bool:

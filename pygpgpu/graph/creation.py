@@ -92,6 +92,9 @@ class CreationRecorder:
                          "fact of the plan, frozen at build")
         function_name: str = creation.func.attr  # ty: ignore[unresolved-attribute]
         fill_value: object = 0
+        dtype_argument: Optional[ast.expr] = None
+        positional_dtype: bool = False
+        keyword_dtype_seen: bool = False
         if function_name == "full":
             if len(creation.args) < 2:
                 self._refuse(statement, "np.full takes a fill value")
@@ -103,12 +106,38 @@ class CreationRecorder:
                              "the buffer's contents are the plan's own")
             fill_value = fill_literal
             shape_arguments: List[ast.expr] = [creation.args[0]]
+            # numpy's own signature: np.full(shape, fill_value, dtype=None)
+            # -- the third positional is the dtype slot, the same reading
+            # the zeros branch gives its second.
+            if len(creation.args) == 3:
+                dtype_argument = creation.args[2]
+                positional_dtype = True
+            elif len(creation.args) > 3:
+                self._refuse(statement,
+                             "np.full takes at most a shape, a fill value and "
+                             "a dtype: more positional arguments have no "
+                             "reading numpy would give")
         else:
-            shape_arguments = list(creation.args)
-        dtype_argument: Optional[ast.expr] = None
+            # numpy's own reading of `np.zeros(shape, dtype)`: the FIRST
+            # positional is the shape, and a second positional is the DTYPE
+            # slot -- `np.zeros(2, 2)` asks numpy for a dtype it cannot
+            # interpret (the TypeError the plan used to answer with a (2, 2)
+            # buffer, the G-13 split), and `np.zeros(4, np.float32)` is the
+            # positional-dtype spelling numpy itself accepts. A third
+            # positional has no slot numpy would read as a shape.
+            if len(creation.args) > 2:
+                self._refuse(statement,
+                             f"np.{function_name} takes at most a shape and a "
+                             f"dtype: {len(creation.args)} positional arguments "
+                             f"have no reading numpy would give")
+            shape_arguments: List[ast.expr] = [creation.args[0]]
+            if len(creation.args) == 2:
+                dtype_argument = creation.args[1]
+                positional_dtype = True
         for keyword in creation.keywords:
             if keyword.arg == "dtype":
                 dtype_argument = keyword.value
+                keyword_dtype_seen = True
             elif keyword.arg == "order":
                 self._refuse(statement,
                              "an array creation takes no `order=`: the graph's "
@@ -118,6 +147,13 @@ class CreationRecorder:
                              f"an array creation takes no '{keyword.arg}=': the "
                              f"plan carries the shape and the dtype, nothing "
                              f"else")
+        if positional_dtype and keyword_dtype_seen:
+            # The dtype slot took the positional argument, and a `dtype=`
+            # keyword arrived besides it: one slot, two spells (numpy
+            # answers the same confusion with its own TypeError).
+            self._refuse(statement,
+                         "the dtype is spelled twice: a positional argument "
+                         "and `dtype=`")
         shape: List[int] = []
         for argument in shape_arguments:
             extent: Optional[int] = self._literal_int(argument)

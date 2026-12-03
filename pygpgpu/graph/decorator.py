@@ -86,6 +86,22 @@ class GraphKernel(_DevicePathMixin, _OraclePathMixin):
             # The receiver never enters the plan: strip it from the graph's
             # own parameter list, the same strip a bound kernel method does.
             positional = positional[1:]
+        for name, parameter in parameters.items():
+            # A `*args`/`**kwargs` parameter has no position the plan could
+            # map a body argument onto: the walk used to reach the call site
+            # and report the argument expression it could not evaluate
+            # (the G-16 row) -- the signature is the cause, and decoration
+            # is where it refuses.
+            if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+                raise ValueError(
+                    f"@graph '{func.__name__}' takes no *{name}: the plan maps "
+                    f"the body's arguments onto named parameters by position, "
+                    f"and a *args parameter has none")
+            if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+                raise ValueError(
+                    f"@graph '{func.__name__}' takes no **{name}: the plan maps "
+                    f"the body's arguments onto named parameters by position, "
+                    f"and a **kwargs parameter has none")
         for name in positional:
             if parameters[name].kind is inspect.Parameter.KEYWORD_ONLY:
                 raise ValueError(

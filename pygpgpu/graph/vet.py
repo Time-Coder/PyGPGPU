@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import inspect
 import types
 from types import FunctionType
@@ -44,6 +45,16 @@ class KernelVetMixin:
             return self.kernels[name]
         value: Optional[object] = _lookup_name(self._func, name)
         if value is None:
+            # A python builtin (`print`, `len`) is not in the graph's
+            # globals -- the not-defined refusal it used to hit named no
+            # cause. The body's statement kinds are what they are: a
+            # `print` is host output the device has no channel for.
+            if hasattr(builtins, name):
+                self._refuse(node,
+                             f"'{name}' is a python builtin: a graph body's "
+                             f"statements are kernel launches, and '{name}' "
+                             f"cannot be one (print runs on the host, and a "
+                             f"graph launch has no host region of its own)")
             self._refuse(node, f"'{name}' is not defined")
         if not isinstance(value, PyKernel):
             self._refuse(node,
