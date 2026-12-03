@@ -197,7 +197,14 @@ def test_an_axis_is_one_launch_term_not_a_built_vector(gpu_backend)->None:
     extension:str = {"cuda": "cu", "opencl": "cl", "hip": "hip"}[gpu_backend]
     files = sorted(glob.glob(f"{cache_dir}/*.{extension}"))
     assert files, f"no generated source under {cache_dir}"
-    source:str = pathlib.Path(files[0]).read_text(encoding="utf-8")
+    # The generated file is named after this kernel's own SOURCE MODULE
+    # (`source_path`); the directory is shared by every module this process
+    # compiled, and a files[0] read raced whatever compiled into it around
+    # this launch.
+    source_stem:str = pathlib.Path(reads_one_axis.raw_func.__code__.co_filename).stem
+    owned = [path for path in files if pathlib.Path(path).stem == source_stem]
+    assert owned, f"no generated source named *{source_stem}* under {cache_dir}"
+    source:str = pathlib.Path(owned[0]).read_text(encoding="utf-8")
 
     axis_line:str = next(line for line in source.splitlines() if "lane =" in line)
     assert "make_int3" not in axis_line, axis_line
