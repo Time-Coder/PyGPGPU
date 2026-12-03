@@ -103,8 +103,12 @@ class Point(ctypes.Structure):
 
 @kernel
 def move_point(p: Point, out: np.ndarray):
+    # K-05 refuses an unguarded member store inside the magic loop (the structure is
+    # one location shared by every work item), so the write is guarded: exactly one
+    # work item stores, and the caller's structure still receives the write.
     for i in range(out.shape[0]):
-        p.x = p.x + 1.0
+        if i == 0:
+            p.x = p.x + 1.0
         out[i] = p.x
 
 

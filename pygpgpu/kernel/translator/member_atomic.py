@@ -58,7 +58,10 @@ class _MemberAtomicMixin:
                 receiver_dtype, self.backend)
             if member not in member_types:
                 return None
-            return (f"({self.self_param})->{member}", member_types[member])
+            element:object = member_types[member]
+            if not self._atomic_member_element(element):
+                return None
+            return (f"({self.self_param})->{member}", element)
         base_t:DeviceType = self._lookup(base_id)
         if not (isinstance(base_t, tuple) and is_ptr(base_t)):
             return None
@@ -68,7 +71,28 @@ class _MemberAtomicMixin:
         member_types = _structs_module.member_types(dtype, self.backend)
         if target.attr not in member_types:
             return None
-        return (f"({base_id}[0]).{target.attr}", member_types[target.attr])
+        element = member_types[target.attr]
+        if not self._atomic_member_element(element):
+            return None
+        return (f"({base_id}[0]).{target.attr}", element)
+
+    def _atomic_member_element(self, element:object)->bool:
+        """Whether this member's type is one a device atomic can serve.
+
+        A scalar (`int`, `float`) is; a nested structure or a vector is not -- and it
+        must NOT take the atomic path at all: `self.cell += other` on a class-typed
+        member is that class's `__iadd__` (the structure-operator machinery translates
+        the call), and a vector member's update is its per-component spelling. Both
+        were reaching the plain path before the member atomic existed, and answering
+        None here keeps them on it.
+        """
+        from .. import structs as _structs_module  # noqa: PLC0415
+
+        if _structs_module.dtype_for(element) is not None:
+            return False
+        from .vectors import is_vec  # noqa: PLC0415
+
+        return not is_vec(element)
 
     def _visit_member_atomic_augassign(self, node:ast.AugAssign, op_name:str,
                                        atomic_name:str, member_lvalue:str,

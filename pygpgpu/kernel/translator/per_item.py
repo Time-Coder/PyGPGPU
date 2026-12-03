@@ -186,7 +186,14 @@ class _PerItemStateMixin:
         """
         if not self.is_kernel:
             return
-        array:str = self._array_name(target.value)
+        try:
+            array:str = self._array_name(target.value)
+        except SyntaxError:
+            # A nested member (`self.row.values[0]`) has no array name this helper can
+            # carry -- the store path already resolved it through the attribute
+            # machinery, and the cross-element question only means anything between
+            # two subscripts the same array name answers for.
+            return
         if not array:
             return
         binding:DeviceType = self._lookup(array)

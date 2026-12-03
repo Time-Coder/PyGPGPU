@@ -144,9 +144,11 @@ class _InstanceWriter:
 
     @kernel
     def run(self, out: np.ndarray):
+        # K-05: the member store is guarded, so exactly one work item stores it.
         for i in range(out.shape[0]):
             out[i] = self.gain
-            self.count = 3
+            if i == 0:
+                self.count = 3
 
 
 class _ClassWriter:
@@ -155,9 +157,11 @@ class _ClassWriter:
     @classmethod
     @kernel
     def run(cls, out: np.ndarray):
+        # K-05: the member store is guarded, so exactly one work item stores it.
         for i in range(out.shape[0]):
             out[i] = 1.0
-            cls.version = 9
+            if i == 0:
+                cls.version = 9
 
 
 def test_an_instance_member_store_comes_home(runner):
@@ -190,8 +194,10 @@ def test_an_object_argument_member_store_survives_launch():
             self.base = 1.0
 
     def _body(item, out: np.ndarray):
+        # K-05: the member store is guarded, so exactly one work item stores it.
         for i in range(out.shape[0]):
-            item.base = 7.0
+            if i == 0:
+                item.base = 7.0
 
     bag = _Bag()
     body = kernel(_body)
@@ -387,11 +393,13 @@ def test_a_two_level_nested_store_reaches_the_object(runner):
 
         @kernel
         def run(self, out: np.ndarray):
+            # K-05: the member stores are guarded, so exactly one work item stores them.
             for i in range(out.shape[0]):
                 out[i] = self.inner.point.x + self.inner.point.y
-                self.inner.point.x = 10.0
-                self.inner.v.x = 20.0
-                self.tag = 3
+                if i == 0:
+                    self.inner.point.x = 10.0
+                    self.inner.v.x = 20.0
+                    self.tag = 3
 
     instance = _Outer()
     out = np.zeros(4, dtype=np.float32)
@@ -418,10 +426,13 @@ def test_an_array_field_of_a_nested_member_store_comes_home(runner):
 
         @kernel
         def run(self, out: np.ndarray):
+            # K-05: the member stores are guarded, so exactly one work item stores them.
+            # `self.row.values[0] = ...` is an element store and stays unguarded.
             for i in range(out.shape[0]):
                 out[i] = self.row.values[i]
                 self.row.values[0] = 9.0
-                self.row.n = 5
+                if i == 0:
+                    self.row.n = 5
 
     holder = _Holder()
     out = np.zeros(3, dtype=np.float32)
