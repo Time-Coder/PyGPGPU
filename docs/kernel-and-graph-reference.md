@@ -41,15 +41,10 @@ the reproducer on every backend.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-03 | S1 | graph nodes | Code after a node kernel's loop is dropped on the device |
-| G-04 | S1 | graph nodes | A bracket smaller than the loop domain leaves elements unwritten |
 | G-05 | S1 | graph args | A `gnp` array argument stays all zeros (cuda/hip) |
 | G-06 | S1 | graph threads | One graph object called from several threads mixes their arguments (cuda/hip) |
-| G-08 | S3 | graph nodes | Unsupported node kernels fail at the first call with an internal error, not at build |
-| G-09 | S3 | graph args | An omitted scalar default raises `KeyError` on the device |
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | G-11 | S3 | graph launch | `launch().result()` is `None` on a device and the return value on python |
-| G-12 | S3 | graph nodes | A node without a work-size bracket builds, then fails on the device only |
 | G-13 | S3 | graph creations | `np.zeros(2, 2)` is accepted by the plan and refused by numpy |
 | G-14 | S3 | graph receiver | Classmethod graphs do not work in any decorator order |
 | G-15 | S4 | graph refusals | Refusal positions point at the wrong line |
@@ -92,7 +87,7 @@ walk does not recognize is refused at the first call, before any launch.
 | `tmp = np.zeros(4, dtype=np.float32)` | supported | A plan-owned buffer, see 2.4 |
 | `return a` / `return a, b` | supported | Hands back graph parameters, see 2.5 |
 | `pass`, comments | supported | Ignored |
-| `k(a)` with no bracket | **inconsistent** | Builds; device raises, python runs it ([G-12](#g-12)) |
+| `k(a)` with no bracket | refused | The geometry is frozen; the build refuses the bracketless spelling |
 | `x = 1`, `x = a + b` | refused | Only `name = kernel.launch(...)` may be assigned |
 | `self.x = 1` | refused | Message names launch tokens ([G-16](#g-16)) |
 | `global X` / `nonlocal X` | refused | |
@@ -122,9 +117,12 @@ walk does not recognize is refused at the first call, before any launch.
 | `k["cuda"](...)` | refused: select the backend on the graph object |
 
 A node's kernel is also refused at build when it returns a value, launches
-another kernel from device code, or has more than one magic loop. Several other
-kernel shapes are **not** refused at build and fail later at the first call
-with an internal error ([G-08](#g-08)).
+another kernel from device code, has more than one magic loop, carries
+statements outside its dispatch loop (host-region code above it, a tail after
+it), reads or writes an outer scope (`global`/`nonlocal`, a closure cell, a
+module global), or is fed a python object through a graph parameter -- every
+shape whose compiled signature would carry hidden device parameters the
+node's argument mapping does not bind, refused at build with its reason.
 
 ### 2.3 Arguments of a node call
 
@@ -136,12 +134,12 @@ with an internal error ([G-08](#g-08)).
 | `self.factor` (scalar member) | supported | Read from the instance per launch (baked on opencl) |
 | `self.table` (array member) | supported | Graph-owned buffer refreshed per launch, read-only |
 | Keyword arguments (`v=5.0`) | supported | |
-| An omitted argument with a scalar default | **broken** on devices ([G-09](#g-09)) |
+| An omitted argument with a scalar default | supported | The default snapshots into the plan |
 | An omitted argument with an array default | refused | |
 | `a + 1`, `a[0]`, `obj.x` (non-receiver), a ternary | refused | "cannot evaluate" |
 | A `for` loop variable | refused | "not a parameter of this graph" |
 | `self` itself, as an argument | refused | |
-| A python object (struct-like argument) | **fails late** ([G-08](#g-08)) |
+| A python object (struct-like argument) | refused at build | A struct pointer the plan cannot bind |
 | An `Image` | refused at the first call |
 | A `gnp` array | **wrong result** ([G-05](#g-05)) |
 | A non-contiguous view | refused on output arrays |
@@ -196,26 +194,6 @@ Classmethod graphs do not work ([G-14](#g-14)).
 
 ## 3. `@graph`: defects
 
-<a id="g-03"></a>
-### G-03 (S1) Code after a node kernel's loop is dropped
-
-```python
-@kernel
-def tail_only(out):
-    for i in range(out.shape[0]):
-        out[i] = 1.0
-    out[0] = 99.0       # post-processing
-
-@graph
-def g(out):
-    tail_only[(4,)](out)
-
-# python: [99 1 1 1]   device: [1 1 1 1], on every call
-```
-
-A plain `tail_only["cuda"](out)` gives `[99 1 1 1]`. The graph launches only
-the compiled loop body; the kernel's host tail never runs.
-
 <a id="g-04"></a>
 ### G-04 (S1) A bracket smaller than the loop domain leaves elements unwritten
 
@@ -268,48 +246,6 @@ Cause: the executor keeps per-call state on itself with no lock. Each node's
 fills, and `launch` assigns `self._stream`, so two threads overwrite each
 other's values between the fill and `cuGraphExecKernelNodeSetParams`.
 
-<a id="g-08"></a>
-### G-08 (S3) Unsupported node kernels fail at the first call with an internal error
-
-Each of these kernels works as a plain call and on the python backend, but as a
-graph node on a device it raises `RuntimeError: the graph node launching 'k'
-has no compiled kernel for this device`, or a bare `KeyError`:
-
-| Kernel shape | Device error |
-|---|---|
-| Statement above the loop that the loop reads (`k = 2.0`) | `KeyError: 'k'` |
-| Statement above the loop that nothing reads | `KeyError: 'unused'` |
-| Creation above the loop (`tmp = np.full(...)`) | RuntimeError "no compiled kernel" |
-| An object argument (read or write of `obj.n`, `obj.arr[i]`, `obj.box.n`) | RuntimeError |
-| `global` or `nonlocal` write | RuntimeError |
-| Reading a module global or an outer array | `KeyError` / RuntimeError |
-
-Cause: the kernel's translation adds hidden device parameters (host-region
-values, outer-scope values, struct pointers) that the node's argument mapping
-does not know, so `_fits_layout` rejects the compiled entry or the scalar fill
-looks the hidden name up in `arg_params`. The build-time vet does not inspect
-these shapes, so the plan is accepted.
-
-<a id="g-09"></a>
-### G-09 (S3) An omitted scalar default raises `KeyError` on the device
-
-```python
-@kernel
-def fill_d(out, v=3.0):
-    for i in range(out.shape[0]):
-        out[i] = v
-
-@graph
-def g(out):
-    fill_d[(4,)](out)
-
-g["cuda"](out)      # KeyError: 'v'      python: [3 3 3 3]
-```
-
-Passing the value (`fill_d[(4,)](out, 3.0)` or `v=3.0`) works. The executors'
-scalar fill looks the name up in `arg_params`; an omitted default is in
-neither `arg_params` nor `arg_consts`.
-
 <a id="g-10"></a>
 ### G-10 (S3) Module constants are frozen on the device and re-read by the oracle
 
@@ -335,13 +271,6 @@ the documented plan contract, but the two backends answer differently.
 For `return out`, `g["cuda"].launch(out).result()` is `None`, while
 `g["python"].launch(out).result()` is the array. The blocking call answers the
 array on both.
-
-<a id="g-12"></a>
-### G-12 (S3) A node without a work-size bracket fails on the device only
-
-`k(out)` inside a graph body passes the build and runs on the python backend.
-On a device it raises `ValueError: the graph node launching 'k' carries no
-work-size bracket` at the first call. The build should refuse it.
 
 <a id="g-13"></a>
 ### G-13 (S3) `np.zeros(2, 2)` is accepted by the plan and refused by numpy
@@ -718,18 +647,17 @@ itself is correct.
 ## 6. Answers to the ten questions
 
 1. **Host pre/post code in a node kernel.** Not supported. A statement above
-   the loop fails at the first call with `KeyError` ([G-08](#g-08)); a tail
-   after the loop is silently dropped ([G-03](#g-03)). A graph body has no
-   host region of its own: put pre/post-processing in a python function that
-   calls the graph.
+   the loop, and a tail after it, refuse at build ("carries code above/after
+   its dispatch loop"): a graph node is one launch, and a graph body has no
+   host region of its own -- put pre/post-processing in a python function
+   that calls the graph.
 2. **A node kernel writing object members.** A python object cannot be a node
-   argument: the call raises at the first call ([G-08](#g-08)), and the
-   caller's object is untouched (the warm-up compiles without executing). A
+   argument: the build refuses it, and the caller's object is untouched. A
    graph body cannot write back to objects.
-3. **`global`/`nonlocal` in a node kernel.** The kernel's module global is
-   untouched when the call fails; the shape fails at the first call
-   ([G-08](#g-08)). A graph body refuses `global`/`nonlocal`. Module constants
-   in the graph body itself are frozen at the first call ([G-10](#g-10)).
+3. **`global`/`nonlocal` in a node kernel.** Refused at build (the
+   declaration, a closure cell, and a module global read all refuse). A
+   graph body refuses `global`/`nonlocal` too. Module constants in the graph
+   body itself are frozen at the first call ([G-10](#g-10)).
 4. **Python helpers in a graph body.** Refused, even if the helper only
    launches kernels.
 5. **A graph calling a graph.** Refused.

@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import ast
 import inspect
+import types
 from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from ..kernel import PyKernel
 from ..kernel.translator.dispatch_domain import _is_magic_loop_stmt, _parameter_names_of
 from ..kernel.translator.source_text import parse_kernel_body
+from ..kernel.translator.walk import _BUILTIN_NAMES, _UNRESOLVED, _declared_scope_names
 
 
 class KernelVetMixin:
@@ -109,7 +111,20 @@ class KernelVetMixin:
 
 
     def _vet_kernel(self, kernel: PyKernel, name: str, node: ast.expr) -> None:
-        """The one-kernel structural checks, run once per kernel object."""
+        """The one-kernel structural checks, run once per kernel object.
+
+        A node launches ONE kernel with ONLY the arguments the call carries --
+        the binder maps parameters to graph parameters, build-time scalars,
+        body creations and receiver members, and nothing else. A kernel whose
+        translation adds hidden device parameters (host-region values, outer
+        scope values, object structure pointers) cannot be a node: its
+        compiled signature carries parameters the node's argument mapping
+        does not know, and the launch would either fail to match a compiled
+        entry or fill a scalar from a name the plan never recorded. Every
+        such shape refuses here, at build, with the reason -- the device
+        never sees one ([G-08] of the defect reference), and a body's tail
+        after its loop is refused rather than dropped on the device ([G-03]).
+        """
         if id(kernel) in self._vetted:
             return
         self._vetted.add(id(kernel))
@@ -135,6 +150,104 @@ class KernelVetMixin:
                             f"'{name}' has {len(dispatches)} dispatch loops: a "
                             f"multi-pass body launches once per pass, and a graph node "
                             f"is one launch")
+        self._vet_body_shape(kernel, name, dispatches, tree, params)
+        self._vet_outer_scope(kernel, name, tree)
+
+    def _vet_body_shape(self, kernel: PyKernel, name: str,
+                        dispatches: List[ast.stmt], tree: ast.Module,
+                        params: Set[str]) -> None:
+        """Refuse a node kernel whose body carries statements outside its loop.
+
+        The region above the first magic loop and the tail after the last one
+        are HOST code in this package's model -- the host runs them, the
+        device never does, and a graph node's plan has no host region of its
+        own. A statement above the loop compiled as a hidden host-region
+        parameter the node's argument mapping does not carry; a tail was
+        silently dropped (G-03). A gid-style body (`domain=...`) has no
+        magic loop: every statement is per-work-item code and none of this
+        applies. `pass` and a docstring are inert either way.
+        """
+        raw_func: Callable = kernel.raw_func
+        body: List[ast.stmt] = _function_body(tree)
+        if dispatches:
+            first: int = body.index(dispatches[0])
+            last: int = body.index(dispatches[-1])
+            for statement in body[:first]:
+                if _is_inert_statement(statement):
+                    continue
+                self._refuse_at(statement, raw_func,
+                                f"'{name}' carries code above its dispatch loop: "
+                                f"a graph node is one launch, and the statements "
+                                f"above a magic loop are host work the device "
+                                f"never runs -- move the work into the loop body "
+                                f"or run it before the graph call")
+            for statement in body[last + 1:]:
+                if _is_inert_statement(statement) or isinstance(statement, ast.Return):
+                    continue
+                self._refuse_at(statement, raw_func,
+                                f"'{name}' carries code after its dispatch loop: "
+                                f"a graph node's launch covers only the loop's own "
+                                f"work items, so a tail would be dropped -- move "
+                                f"the work into the loop body or run it after the "
+                                f"graph call")
+
+    def _vet_outer_scope(self, kernel: PyKernel, name: str,
+                         tree: ast.Module) -> None:
+        """Refuse a node kernel that reads or writes an outer scope.
+
+        A `global`/`nonlocal` name travels as a writable pointer parameter
+        the host fills and copies back; a free variable or module global the
+        body reads becomes a read-only parameter. Either way the compiled
+        signature carries parameters the node's argument mapping does not
+        know -- and a write would mutate the caller's scope from a graph
+        call whose order no token declares. The value a node kernel reads
+        must be a kernel parameter (pass it on the call), spelled as a
+        build-time constant inside the body.
+        """
+        raw_func: Callable = kernel.raw_func
+        code: object = getattr(raw_func, "__code__", None)
+        if code is None:
+            return
+        declared: Set[str] = _declared_scope_names(tree)
+        if declared:
+            self._refuse_at(tree.body[0], raw_func,
+                            f"'{name}' declares {'/'.join(sorted(declared))} with "
+                            f"global/nonlocal: a graph node cannot write an outer "
+                            f"scope (the write would escape every edge the body "
+                            f"declares). Make the name a kernel parameter")
+        # A free variable (a closure cell) is an outer value the same way: the
+        # name the body loads resolves outside the function, and the launch
+        # would carry it as a hidden parameter.
+        freevars: Tuple[str, ...] = tuple(getattr(code, "co_freevars", ()) or ())
+        if freevars:
+            self._refuse_at(tree.body[0], raw_func,
+                            f"'{name}' reads {'/'.join(freevars)} from its enclosing "
+                            f"scope: a graph node's parameters are the call's own "
+                            f"arguments -- make it a kernel parameter")
+        # A module global the body loads as a plain variable (`np`, `math` and
+        # the index builtins resolve their own way, and a name the body assigns
+        # is a local). The read-only parameter the translation adds is a hidden
+        # parameter the node's mapping does not carry.
+        bound: Set[str] = set(_parameter_names_of(raw_func)) | _body_bound_names(tree)
+        globalns: Dict[str, object] = getattr(raw_func, "__globals__", {})
+        for read_name in sorted(_body_loaded_names(tree)):
+            if read_name in bound or read_name in declared or read_name in freevars:
+                continue
+            if read_name in _BUILTIN_NAMES or read_name in _INDEX_RESOLVED_NAMES:
+                continue
+            value: object = globalns.get(read_name, _UNRESOLVED)
+            if value is _UNRESOLVED or isinstance(value, types.ModuleType):
+                continue
+            if callable(value) and not isinstance(value, type):
+                # A helper function the body calls resolves through its own
+                # module -- the translation inlines it, never a parameter.
+                continue
+            self._refuse_at(tree.body[0], raw_func,
+                            f"'{name}' reads the module global '{read_name}': a graph "
+                            f"node's parameters are the call's own arguments, and the "
+                            f"translation would carry this name as a hidden parameter "
+                            f"the plan does not know. Make it a kernel parameter, or "
+                            f"a build-time constant inside the body")
 
     def _node_name(self, func_name: str) -> str:
         count: int = self._counts.get(func_name, 0) + 1
@@ -146,6 +259,51 @@ class KernelVetMixin:
 
     def _refuse_at(self, node: ast.AST, func: Callable, message: str) -> NoReturn:
         raise NotImplementedError  # BodyBuilder's own; declared for `self.`
+
+
+def _is_inert_statement(statement: ast.stmt) -> bool:
+    """Whether a region statement does nothing a plan would miss.
+
+    A `pass` and a docstring (a bare constant expression) run no work and
+    bind no name, so they are allowed on either side of the dispatch loop.
+    """
+    if isinstance(statement, ast.Pass):
+        return True
+    if isinstance(statement, ast.Expr) and isinstance(statement.value,
+                                                      ast.Constant) \
+            and isinstance(statement.value.value, str):
+        return True
+    return False
+
+
+def _body_bound_names(tree: ast.Module) -> Set[str]:
+    """The names the body assigns (locals), a loop binds, or defines."""
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+    return names
+
+
+def _body_loaded_names(tree: ast.Module) -> Set[str]:
+    """The names the body loads as a plain variable."""
+    return {node.id for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+
+
+# The index work-item queries and CUDA's index vectors resolve through the
+# translator's own tables -- never outer values -- so the vet leaves them out
+# of the module-global check (the same exclusion `_bind_outer_variables`
+# applies, spelled as a name set here because the vet reads no translator).
+_INDEX_RESOLVED_NAMES: Set[str] = {
+    "get_global_id", "get_local_id", "get_group_id", "get_local_size",
+    "get_global_size", "get_num_groups", "get_work_dim", "get_global_offset",
+    "get_enqueued_local_size", "get_platform_id", "get_device_id",
+    "get_dimension_id", "get_max_work_dimensions",
+    "blockIdx", "threadIdx", "blockDim", "gridDim",
+}
 
 
 def _receiver_member_writes(kernel: PyKernel) -> "Set[str]":

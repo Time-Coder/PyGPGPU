@@ -203,3 +203,276 @@ def test_g07_side_effect_free_refusal(gpu_backend):
 
 
 G07_COUNTER = 0
+
+
+# ---------------------------------------------------------------------------
+# G-08: unsupported node kernels refused at build, before any launch
+# ---------------------------------------------------------------------------
+
+
+def _build_raises(graph_obj, *values, match):
+    """The plan build refuses, on the python backend's own path."""
+    with pytest.raises((SyntaxError, ValueError), match=match):
+        graph_obj._plan_for(tuple(values))
+
+
+def test_g08_global_write_is_refused_at_build():
+    """`global COUNTER` in a node kernel refuses at build (the G-07 error too)."""
+
+    @kernel
+    def bumps_counter(out):
+        global G07_COUNTER
+        for i in range(out.shape[0]):
+            out[i] = 1.0
+            G07_COUNTER += 1
+
+    @graph
+    def pipeline(out):
+        bumps_counter[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries code above its dispatch loop")
+    assert G07_COUNTER == 0
+
+
+G_SCALE = 2.0
+
+
+@kernel
+def fills_scaled(out):
+    for i in range(out.shape[0]):
+        out[i] = G_SCALE
+
+
+def test_g08_reading_a_module_global_is_refused_at_build():
+    """A module constant read inside the loop is a hidden outer parameter."""
+
+    @graph
+    def pipeline(out):
+        fills_scaled[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="reads the module global 'G_SCALE'")
+
+
+def test_g08_closure_cell_is_refused_at_build():
+    """A free variable the body reads is an outer value, refused at build."""
+    held = 2.0
+
+    @kernel
+    def fills_held(out):
+        for i in range(out.shape[0]):
+            out[i] = held
+
+    @graph
+    def pipeline(out):
+        fills_held[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32), match="enclosing scope")
+
+
+def test_g08_code_above_the_loop_is_refused_at_build():
+    """A host-region statement above the loop hides a parameter the plan misses."""
+
+    @kernel
+    def fills_local(out):
+        factor = 2.0
+        for i in range(out.shape[0]):
+            out[i] = factor
+
+    @graph
+    def pipeline(out):
+        fills_local[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries code above its dispatch loop")
+
+
+def test_g08_a_creation_above_the_loop_is_refused_at_build():
+    """`tmp = np.zeros(...)` above the loop is host work a node cannot carry."""
+
+    @kernel
+    def fills_created(out):
+        tmp = np.zeros(4, dtype=np.float32)
+        for i in range(out.shape[0]):
+            out[i] = tmp[i]
+
+    @graph
+    def pipeline(out):
+        fills_created[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries code above its dispatch loop")
+
+
+def test_g08_an_object_argument_is_refused_at_build():
+    """A python object parameter is a struct pointer the plan cannot bind."""
+
+    @kernel
+    def reads_box(out, box):
+        for i in range(out.shape[0]):
+            out[i] = box.n
+
+    class Box:
+        def __init__(self):
+            self.n = 7.0
+
+    @graph
+    def pipeline(out, box):
+        reads_box[(4,)](out, box)
+
+    _build_raises(pipeline, np.zeros(4, np.float32), Box(),
+                  match="python object cannot be a node argument")
+
+
+def test_g08_a_creation_feeding_a_node_still_builds():
+    """A plan-owned creation travels as the plan's own buffer -- no refusal."""
+
+    @graph
+    def pipeline(out):
+        tmp = np.zeros(4, dtype=np.float32)
+        fill[(4,)](tmp)
+        copy[(4,)](tmp, out)
+
+    plan = pipeline._plan_for((np.zeros(4, np.float32), np.zeros(4, np.float32)))
+    assert [node.name for node in plan.nodes] == ["fill", "copy"]
+
+
+# ---------------------------------------------------------------------------
+# G-03: a tail after the node kernel's loop was dropped on the device
+# ---------------------------------------------------------------------------
+
+
+def test_g03_a_tail_is_refused_at_build():
+    """Code after the loop refuses at build; the device never drops it silently."""
+
+    @kernel
+    def fills_then_tails(out):
+        for i in range(out.shape[0]):
+            out[i] = 1.0
+        out[0] = 99.0
+
+    @graph
+    def pipeline(out):
+        fills_then_tails[(4,)](out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries code after its dispatch loop")
+
+
+def test_g03_a_plain_call_still_runs_the_tail(gpu_backend):
+    """The tail refusal is a GRAPH shape: the plain call runs it as before."""
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @kernel
+    def fills_then_tails(out):
+        for i in range(out.shape[0]):
+            out[i] = 1.0
+        out[0] = 99.0
+
+    out = np.zeros(4, np.float32)
+    fills_then_tails[gpu_backend](out)
+    np.testing.assert_array_equal(out, np.array([99.0, 1.0, 1.0, 1.0],
+                                                dtype=np.float32))
+
+
+# ---------------------------------------------------------------------------
+# G-09: an omitted scalar default raised KeyError on the device
+# ---------------------------------------------------------------------------
+
+
+@kernel
+def fill_defaulted(out, v=3.0):
+    for i in range(out.shape[0]):
+        out[i] = v
+
+
+@kernel
+def fill(out):
+    for i in range(out.shape[0]):
+        out[i] = 1.0
+
+
+@kernel
+def copy(a, out):
+    for i in range(out.shape[0]):
+        out[i] = a[i]
+
+
+def test_g09_omitted_scalar_default_reaches_the_device(gpu_backend):
+    """The default snapshots into the plan, and the device fill reads it."""
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @graph
+    def pipeline(out):
+        fill_defaulted[(4,)](out)
+
+    out = np.zeros(4, np.float32)
+    pipeline[gpu_backend](out)
+    np.testing.assert_array_equal(out, np.full(4, 3.0, dtype=np.float32))
+
+
+def test_g09_python_backend_answers_the_same():
+    """The oracle reads the same snapshot -- the two backends agree."""
+    @graph
+    def pipeline(out):
+        fill_defaulted[(4,)](out)
+
+    out = np.zeros(4, np.float32)
+    pipeline(out)
+    np.testing.assert_array_equal(out, np.full(4, 3.0, dtype=np.float32))
+
+
+def test_g09_a_passed_value_overrides_the_default(gpu_backend):
+    """Passing the argument still wins, on the device and in python."""
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("a graph launches on cuda, hip or opencl")
+
+    @graph
+    def pipeline(out, v):
+        fill_defaulted[(4,)](out, v)
+
+    out = np.zeros(4, np.float32)
+    pipeline[gpu_backend](out, 5.0)
+    np.testing.assert_array_equal(out, np.full(4, 5.0, dtype=np.float32))
+
+
+# ---------------------------------------------------------------------------
+# G-12: a node without a work-size bracket failed on the device only
+# ---------------------------------------------------------------------------
+
+
+def test_g12_a_bare_call_is_refused_at_build():
+    """`k(a)` inside a graph body refuses at build, on every backend."""
+
+    @graph
+    def pipeline(out):
+        fill(out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries no work-size bracket")
+
+
+def test_g12_a_bracketless_launch_is_refused_at_build():
+    """The `.launch` spelling carries the same rule."""
+
+    @graph
+    def pipeline(out):
+        fill.launch(out)
+
+    _build_raises(pipeline, np.zeros(4, np.float32),
+                  match="carries no work-size bracket")
+
+
+def test_g12_a_bracketed_launch_still_builds():
+    """The supported free-limb spelling is untouched."""
+    @graph
+    def pipeline(out):
+        fa = fill[(4,)].launch(out)
+        with fa:
+            pass
+
+    plan = pipeline._plan_for((np.zeros(4, np.float32),))
+    assert plan.nodes[0].work_sizes == (4,)

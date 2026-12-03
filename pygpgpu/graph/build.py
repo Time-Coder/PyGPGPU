@@ -355,6 +355,18 @@ class BodyBuilder(_BranchWalkMixin, KernelVetMixin):
         kernel: object
         work_sizes: Optional[object]
         kernel, work_sizes, func_name = self._resolve_callee(call.func)
+        if work_sizes is None:
+            # The geometry is frozen per node: a recording with no bracket
+            # would leave the executor's dispatch unanswered, which used to
+            # surface as a device-side ValueError at the first call (G-12)
+            # while the python backend ran the body -- both refuse here now,
+            # at build, where the mistake belongs.
+            self._refuse(call,
+                         f"the call of '{func_name}' carries no work-size bracket: "
+                         f"a graph freezes the launch geometry, so every kernel "
+                         f"call in a @graph body spells one "
+                         f"(`{func_name}[(blocks, threads)](...)` or "
+                         f"`{func_name}[total](...)`)")
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
         arg_created: Dict[str, str]

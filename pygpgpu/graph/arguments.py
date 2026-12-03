@@ -142,8 +142,12 @@ class ArgumentBinder:
                          f"kernel declares")
         # A parameter the site does not pass travels with its default. An ARRAY
         # default is one object for the life of the process, shared by every
-        # node that omits it, and no token can declare its ordering. A
-        # parameter with NO default is a call mistake python would reject:
+        # node that omits it, and no token can declare its ordering. A scalar
+        # default is a BUILD-TIME fact like any constant argument: the value
+        # snapshots into the plan's consts table, so every executor's scalar
+        # fill reads it from there -- an omitted default used to sit in no
+        # table at all and the device fill raised KeyError naming it (G-09).
+        # A parameter with NO default is a call mistake python would reject:
         # the node cannot launch without it.
         signature_parameters = inspect.signature(kernel.raw_func).parameters
         for kernel_param in kernel_params:
@@ -164,6 +168,7 @@ class ArgumentBinder:
                              f"'{kernel_param}': a graph body cannot declare the "
                              f"ordering of a default it does not pass; pass it "
                              f"explicitly")
+            consts[kernel_param] = default
         return mapping, consts, created, members
 
     def _member_of(self, argument: ast.expr) -> Optional[str]:

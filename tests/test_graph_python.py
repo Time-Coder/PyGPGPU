@@ -46,8 +46,8 @@ def test_a_chain_runs_in_python_order():
     @graph
     def pipeline(x, out):
         fill[(4,)](out)
-        add(out, out)
-        add(out, out)
+        add[(4,)](out, out)
+        add[(4,)](out, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -58,11 +58,11 @@ def test_a_chain_runs_in_python_order():
 def test_a_join_orders_the_limbs():
     @graph
     def pipeline(x, w, out, t1, t2):
-        fa = scale.launch(x, w, t1)
-        fb = fill.launch(t2)
+        fa = scale[(4,)].launch(x, w, t1)
+        fb = fill[(4,)].launch(t2)
         with fa, fb:
-            add(t1, out)
-            add(out, out)
+            add[(4,)](t1, out)
+            add[(4,)](out, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -75,7 +75,7 @@ def test_a_join_orders_the_limbs():
 def test_the_audit_refuses_on_the_python_path_too():
     @graph
     def pipeline(tmp, out):
-        fa = fill.launch(tmp)
+        fa = fill[(4,)].launch(tmp)
         add[(4,)](tmp, out)
 
     # fill writes tmp, add reads it, and the launch statement is a free limb:

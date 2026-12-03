@@ -232,6 +232,38 @@ class _DevicePathMixin:
         raise KeyError(f"the plan carries no creation named '{name}'")
 
     @staticmethod
+    def _vet_object_arguments(plan: GraphPlan, bound: Tuple[object, ...],
+                              param_names: List[str]) -> None:
+        """Refuse a node argument that would travel as a python object.
+
+        A structure-like value becomes the same synthesized structure its
+        plain-call twin gets: the compiled kernel declares a struct POINTER
+        the plan's node mapping cannot bind (the plan carries arrays, build
+        -time scalars, creations and receiver members -- not objects), and
+        the launch would fail to match a compiled entry. The refusal runs at
+        the plan's first build, on every backend the oracle included, and
+        names the graph-parameter spelling that works.
+
+        A scalar (python or numpy) and an array (numpy or gnp) are the two
+        kinds every executor binds; anything else an object makes of the
+        value is refused here.
+        """
+        for node in _DevicePathMixin._all_kernel_nodes(plan):
+            for kernel_param, graph_index in node.arg_params.items():
+                value: object = bound[graph_index]
+                if isinstance(value, np.ndarray):
+                    continue
+                if isinstance(value, (bool, int, float, complex, np.generic)):
+                    continue
+                raise ValueError(
+                    f"the graph parameter '{param_names[graph_index]}' feeds "
+                    f"'{node.name}' as '{kernel_param}', and the call passed a "
+                    f"{type(value).__name__}: a python object cannot be a node "
+                    f"argument -- the compiled kernel would carry a struct "
+                    f"pointer the plan's argument mapping does not bind. Pass "
+                    f"the members as scalars or arrays instead")
+
+    @staticmethod
     def _vet_member_arguments(plan: GraphPlan, instance: object) -> None:
         """Refuse a kernel that WRITES through a receiver-member argument.
 
@@ -354,6 +386,11 @@ class _DevicePathMixin:
             from .audit import audit
             audit(plan, self._array_flags, self._params)
             plan.reduce()
+            # A python object ARGUMENT is a struct pointer the plan's node
+            # mapping cannot bind: refused at the plan's first build, on every
+            # backend the oracle included (its body would otherwise run the
+            # spelling the device refuses).
+            self._vet_object_arguments(plan, bound, self._params)
             # A receiver-member argument (`self.factor` feeding a scalar
             # parameter) is a SCALAR fact: an ndarray member is a data flow
             # no edge declares. The first call's instance is in hand here --

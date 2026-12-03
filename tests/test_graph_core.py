@@ -53,8 +53,8 @@ def test_bare_calls_chain():
 def test_launch_limbs_are_free_until_declared():
     @graph
     def pipeline(out, tmp):
-        fa = fill.launch(out)
-        fb = fill.launch(tmp)
+        fa = fill[(4,)].launch(out)
+        fb = fill[(4,)].launch(tmp)
         with fa, fb:
             pass
 
@@ -66,13 +66,13 @@ def test_launch_limbs_are_free_until_declared():
 def test_diamond_with_scoped_joins():
     @graph
     def pipeline(x, out, t1, t2):
-        fa = copy.launch(x, t1)
+        fa = copy[(4,)].launch(x, t1)
         with fa:
-            fb = copy.launch(t1, t2)
+            fb = copy[(4,)].launch(t1, t2)
         with fa:
-            fc = copy.launch(t1, out)
+            fc = copy[(4,)].launch(t1, out)
         with fb, fc:
-            fd = combine.launch(t2, out, out)
+            fd = combine[(4,)].launch(t2, out, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(4)))
     assert [node.name for node in plan.nodes] == ["copy", "copy#2", "copy#3",
@@ -86,7 +86,7 @@ def test_diamond_with_scoped_joins():
 def test_statement_waits_are_persistent():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy.launch(x, tmp)
+        fa = copy[(4,)].launch(x, tmp)
         fa.wait()
         copy[(4,)](tmp, out)
 
@@ -97,7 +97,7 @@ def test_statement_waits_are_persistent():
 def test_result_statement_declares_the_same_edge():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy.launch(x, tmp)
+        fa = copy[(4,)].launch(x, tmp)
         fa.result()
         copy[(4,)](tmp, out)
 
@@ -120,7 +120,7 @@ def test_literal_for_unrolls():
 def test_arguments_map_to_graph_parameters():
     @graph
     def pipeline(a, b, out):
-        combine(a, b, out)
+        combine[(4,)](a, b, out)
 
     plan = _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32),
                  np.zeros(4, np.float32))
@@ -131,7 +131,7 @@ def test_arguments_map_to_graph_parameters():
 def test_tokens_carry_their_names():
     @graph
     def pipeline(x, out, tmp):
-        first = copy.launch(x, tmp)
+        first = copy[(4,)].launch(x, tmp)
         first.wait()
         copy[(4,)](tmp, out)
 
@@ -258,7 +258,7 @@ def test_only_a_launch_may_be_assigned():
 def test_arguments_must_be_graph_parameters():
     @graph
     def pipeline(out):
-        combine(out, out + out, out)
+        combine[(4,)](out, out + out, out)
 
     with pytest.raises(SyntaxError, match="named directly"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -267,7 +267,7 @@ def test_arguments_must_be_graph_parameters():
 def test_unknown_names_are_refused():
     @graph
     def pipeline(out):
-        combine(mystery, out, out)  # ty: ignore[unresolved-reference]
+        combine[(4,)](mystery, out, out)  # ty: ignore[unresolved-reference]
 
     with pytest.raises(SyntaxError, match="is not a parameter of this graph"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -294,7 +294,7 @@ def test_an_unknown_method_is_refused():
 def test_a_with_binding_is_refused():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy.launch(x, tmp)
+        fa = copy[(4,)].launch(x, tmp)
         with fa as t:
             copy[(4,)](tmp, out)
 
@@ -325,7 +325,7 @@ def test_waiting_an_unbound_token_is_refused():
 def test_waiting_with_arguments_is_refused():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy.launch(x, tmp)
+        fa = copy[(4,)].launch(x, tmp)
         fa.wait(1.0)
         copy[(4,)](tmp, out)
 
@@ -486,7 +486,7 @@ def test_an_array_default_is_refused():
 def test_a_double_binding_is_refused():
     @graph
     def pipeline(a, out):
-        combine(a, out, a=a, out=out)
+        combine[(4,)](a, out, a=a, out=out)  # ty: ignore[parameter-already-assigned]
 
     with pytest.raises(SyntaxError, match="binds 'a' twice"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
