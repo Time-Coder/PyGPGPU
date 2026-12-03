@@ -168,6 +168,12 @@ class _NodeBinding:
     def __init__(self) -> None:
         self.scalar_order: List[Tuple[str, object, Optional[object]]] = []
         self.array_order: List[Tuple[str, GraphBuffer]] = []
+        # The pointer holder one array parameter's slot owns, by kernel
+        # parameter name: `pointers` follows the DEVICE parameter order
+        # (`args.items()`), which is not "scalars first, arrays after" --
+        # a per-call re-point of an array slot (a gnp argument binds the
+        # array's own buffer) needs the holder by NAME, not by offset.
+        self.array_pointers: Dict[str, object] = {}
         # A method-kernel node's receiver facts (None for a plain kernel
         # node): the state the per-call launch packs the instance's members
         # through, and the member parameters the launch uploads.

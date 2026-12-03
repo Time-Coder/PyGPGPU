@@ -190,6 +190,7 @@ class _ConditionalGraphMixin:
                 buffer: GraphBuffer = receiver.struct_buffer
                 binding.array_order.append((name, buffer))
                 holder: object = pointer(c_void_p(buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             elif receiver is not None and name.startswith(f"_{self_param}_"):
@@ -200,6 +201,7 @@ class _ConditionalGraphMixin:
                 binding.array_order.append((name, member_buffer))
                 binding.member_order.append((name, member))
                 holder: object = pointer(c_void_p(member_buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             elif name in node.arg_members:
@@ -210,12 +212,14 @@ class _ConditionalGraphMixin:
                     node.arg_members[name])
                 binding.array_order.append((name, arg_buffer))
                 holder = pointer(c_void_p(arg_buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             else:
                 buffer2: GraphBuffer = self._node_buffer(node, name)
                 binding.array_order.append((name, buffer2))
                 holder: object = pointer(c_void_p(buffer2.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
         binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
@@ -294,7 +298,8 @@ class _ConditionalGraphMixin:
                     graph_index: int = body_node.arg_params[name]
                     value: object = values[graph_index]
                     if graph_index not in uploaded:
-                        self._upload(buffer, value)
+                        self._upload(body_binding.array_pointers[name],
+                                     value, graph_index)
                         uploaded[graph_index] = value
                     kernel_params.append(
                         cast(body_binding.pointers[array_base + slot_position],

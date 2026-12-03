@@ -28,7 +28,7 @@ from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _matching_cache_entry, _member_arrays_of,
                                _node_arg_dtypes,
                                _scalar_slot, graph_index_of)
-from ...cuda.oop.graph_base import ReceiverState
+from ...cuda.oop.graph_base import ReceiverState, _dispatch_of
 from ..driver import HIP
 from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
 from .buffer import Buffer
@@ -37,39 +37,7 @@ from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
 from .graph_receiver import _GraphReceiverMixin
 from .stream import Stream
 from ...cuda.oop.graph_coverage import check_call_coverage as _check_call_coverage
-
-
-def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[int, int, int],
-                                                                        Tuple[int, int, int]]:
-    """The (grid, block) triple a node's bracket names, CUDA's pair spelling.
-
-    The graph freezes the launch geometry, so a node's bracket is REQUIRED --
-    the automatic-size machinery reads argument shapes per call, and a shape
-    that changed between calls would either refuse or silently launch the old
-    grid. The graph path demands the bracket be spelled in the body.
-    """
-    if work_sizes is None:
-        raise ValueError(
-            f"the graph node launching '{kernel.raw_func.__name__}' carries no "
-            f"work-size bracket: a graph freezes the launch geometry, so every "
-            f"kernel call inside a @graph body spells one "
-            f"(`kernel[(blocks, threads)](...)`) or "
-            f"`kernel[total](...)` for a bare item count")
-    sizes: object = work_sizes
-    if isinstance(sizes, int) or (isinstance(sizes, tuple) and len(sizes) == 1):
-        # A bare item count: one thread per item, matching the plain path's
-        # spelling (blocks = total, threads = 1).
-        total: int = int(sizes[0]) if isinstance(sizes, tuple) else int(sizes)
-        return (total, 1, 1), (1, 1, 1)
-    if not isinstance(sizes, tuple):
-        raise ValueError(f"the bracket {sizes!r} is not a work size")
-    if len(sizes) == 2 and all(isinstance(part, int) for part in sizes):
-        blocks: int = int(sizes[0])
-        threads: int = int(sizes[1])
-        return (blocks, 1, 1), (threads, 1, 1)
-    raise ValueError(
-        f"the bracket {sizes!r} is not a graph launch shape: a graph node takes "
-        f"`[total]` or `[(blocks, threads)]`")
+from ...cuda.oop.graph_gnp import _GraphGnpMixin
 
 
 class GraphBuffer:
@@ -101,6 +69,12 @@ class _NodeBinding:
     def __init__(self) -> None:
         self.scalar_order: List[Tuple[str, object, Optional[int]]] = []
         self.array_order: List[Tuple[str, GraphBuffer]] = []
+        # The pointer holder one array parameter's slot owns, by kernel
+        # parameter name: `pointers` follows the DEVICE parameter order
+        # (`args.items()`), which is not "scalars first, arrays after" --
+        # a per-call re-point of an array slot (a gnp argument binds the
+        # array's own buffer) needs the holder by NAME, not by offset.
+        self.array_pointers: Dict[str, object] = {}
         self.pointers: List[object] = []
         self.params: hipKernelNodeParams = hipKernelNodeParams()
         self.params.extra = None
@@ -108,7 +82,7 @@ class _NodeBinding:
         self.param_array: Optional[object] = None
 
 
-class GraphExecHIP(_GraphReceiverMixin):
+class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
     """One instantiated HIP graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -140,6 +114,12 @@ class GraphExecHIP(_GraphReceiverMixin):
         self._nodes: List[int] = []
         self._bindings: List[_NodeBinding] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
+        # The gnp parameters' own device bindings, keyed by graph parameter
+        # index: `(mem_obj, upload event)` -- the array's OWN buffer, which
+        # the node pointer is re-pointed at per call and whose family the
+        # read-back marks written (the G-05 fix; a graph-owned buffer the
+        # family has no binding for would leave the host bytes stale).
+        self._gnp_bindings: Dict[int, Tuple[object, object]] = {}
         # The body's own creations (`tmp = np.zeros(4, ...)`): name -> the
         # graph-lifetime buffer the executor allocated for it, sized by the
         # plan's frozen shape. Its bytes never travel home -- the caller
@@ -270,6 +250,7 @@ class GraphExecHIP(_GraphReceiverMixin):
                     else receiver.member_buffer(name)
                 binding.array_order.append((name, buffer))
                 holder: object = pointer(c_void_p(buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             elif name in node.arg_members:
@@ -280,6 +261,7 @@ class GraphExecHIP(_GraphReceiverMixin):
                     node.arg_members[name])
                 binding.array_order.append((name, arg_buffer))
                 holder = pointer(c_void_p(arg_buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             else:
@@ -288,6 +270,7 @@ class GraphExecHIP(_GraphReceiverMixin):
                 # The c_void_p holder is PERSISTENT (see binding.pointers):
                 # an inline temp would dangle before the launch ran.
                 holder: object = pointer(c_void_p(buffer.buffer.id.value))
+                binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
         binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
@@ -443,8 +426,16 @@ class GraphExecHIP(_GraphReceiverMixin):
                 graph_index: int = node.arg_params[name]
                 value: object = values[graph_index]
                 if graph_index not in uploaded:
-                    self._upload(buffer, value)
+                    self._upload(binding.array_pointers[name],
+                                 value, graph_index)
                     uploaded[graph_index] = value
+                elif graph_index in self._gnp_bindings:
+                    # The upload ran once (the array's own binding), but
+                    # EVERY node binding this parameter must name that
+                    # buffer -- a second node's slot still holds the
+                    # executor's own address, and its kernel would read the
+                    # graph buffer the upload skipped.
+                    self._repoint_gnp(binding, name, graph_index)
                 kernel_params.append(cast(binding.pointers[array_base + slot_position],
                                           c_void_p))
             binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
@@ -462,19 +453,17 @@ class GraphExecHIP(_GraphReceiverMixin):
             if isinstance(host, gnp.ndarray):
                 # Device-resident: the array's deferred machinery pulls the
                 # bytes home when the host reads them (to_host on the gnp).
-                host._mark_device_written(buffer.buffer)
+                # The binding the launch ran on is the array's OWN, which is
+                # what makes the epoch bump land on the copy the kernel
+                # actually wrote (the G-05 zeros -- a graph-owned buffer the
+                # family has no binding for would answer the check with no
+                # candidates and the host bytes would go stale).
+                self._mark_gnp_written(graph_index, host)
             else:
                 buffer.buffer.read(stream, host_ptr=_host_pointer(host))
 
-    def _upload(self, buffer: GraphBuffer, value: object) -> None:
-        """Queue one array's bytes to the graph's buffer on the launch queue.
-
-        The launch queue is the right queue: the upload must complete before
-        the graph's kernels read the buffer, and a stream orders them.
-        """
-        if isinstance(value, gnp.ndarray):
-            return  # device-resident: the graph reads the array's own buffer
-        buffer.buffer.set_data(self._stream, value)
+    def _gnp_upload_target(self) -> Tuple[str, object]:
+        return "hip", self.context.device
 
     def destroy(self) -> None:
         if self._exec:

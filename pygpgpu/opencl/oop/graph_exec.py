@@ -252,10 +252,24 @@ class GraphExecOpenCL:
                     continue
                 value: object = values[graph_index]
                 if isinstance(value, gnp.ndarray):
-                    continue  # device-resident: the recorded handle IS the array's buffer
-                event: object = buffer.buffer.set_data(queue, value)
-                if event is not None:
-                    upload_events.append(event)
+                    # Device-resident: the recorded handle is the GRAPH's
+                    # own cl_mem, and without mutable dispatch it can never
+                    # change -- so the array's CONTENTS travel instead: the
+                    # host bytes (made current first, the same read the
+                    # plain path's host access pays) upload into the
+                    # recorded buffer, and the read-back round below DMA-s
+                    # the graph's bytes back into the array's own host view.
+                    # Binding the recorded command to the array's own cl_mem
+                    # is not an option a frozen recording can spell (G-05).
+                    value._ensure_host_bytes()
+                    event: object = buffer.buffer.set_data(
+                        queue, value.view(np.ndarray))
+                    if event is not None:
+                        upload_events.append(event)
+                else:
+                    event = buffer.buffer.set_data(queue, value)
+                    if event is not None:
+                        upload_events.append(event)
                 uploaded[graph_index] = value
         if upload_events:
             Event.wait(upload_events)
@@ -278,7 +292,15 @@ class GraphExecOpenCL:
                 continue
             host: object = values[graph_index]
             if isinstance(host, gnp.ndarray):
-                host._mark_device_written(buffer.buffer)
+                # Device-resident: the graph's bytes DMA straight into the
+                # array's own host view -- the recorded handle is the
+                # graph's cl_mem (a frozen recording cannot name the
+                # array's), and after the invoke's wait the host view IS
+                # current, which is what the family's host read answers
+                # (the G-05 fix; the epoch machinery stays untouched).
+                host._ensure_host_bytes()
+                buffer.buffer.bind_data(host.view(np.ndarray))
+                read_events.append(buffer.buffer.read(queue))
                 continue
             buffer.buffer.bind_data(host)
             read_events.append(buffer.buffer.read(queue))

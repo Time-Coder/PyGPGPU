@@ -50,9 +50,9 @@ from ... import numpy as gnp
 from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
 from .graph_conditional import _ConditionalBind, _ConditionalGraphMixin
 from .graph_coverage import check_call_coverage as _check_call_coverage
+from .graph_gnp import _GraphGnpMixin
 
-
-class GraphExecCUDA(_ConditionalGraphMixin):
+class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
     """One instantiated CUDA graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -62,8 +62,13 @@ class GraphExecCUDA(_ConditionalGraphMixin):
     differently-sized array is a signature change and re-instantiates (the
     decorator's cache keys on the signature, so it builds a new executor
     instead of reaching this one). Runtime conditionals (`if flag:`)
-    materialize through the `_ConditionalGraphMixin` half.
+    materialize through the `_ConditionalGraphMixin` half, and a gnp
+    array's own-binding upload through the `_GraphGnpMixin` half (its
+    `_gnp_upload_target` is cuda and this context's device).
     """
+
+    def _gnp_upload_target(self) -> Tuple[str, object]:
+        return "cuda", self.context.device
 
     def __init__(self, plan: "GraphPlan", context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
@@ -87,6 +92,12 @@ class GraphExecCUDA(_ConditionalGraphMixin):
         self._nodes: List[int] = []
         self._bindings: List[Optional[_NodeBinding]] = []
         self._array_buffers: Dict[int, GraphBuffer] = {}
+        # The gnp parameters' own device bindings, keyed by graph parameter
+        # index: `(mem_obj, upload event)` -- the array's OWN buffer, which
+        # the node pointer is re-pointed at per call and whose family the
+        # read-back marks written (the G-05 fix; a graph-owned buffer the
+        # family has no binding for would leave the host bytes stale).
+        self._gnp_bindings: Dict[int, Tuple[object, object]] = {}
         # The body's own creations (`tmp = np.zeros(4, ...)`): name -> the
         # graph-lifetime buffer the executor allocated for it, sized by the
         # plan's frozen shape. Its bytes never travel home -- the caller
@@ -434,8 +445,17 @@ class GraphExecCUDA(_ConditionalGraphMixin):
                 graph_index: int = node.arg_params[name]
                 value: object = values[graph_index]
                 if graph_index not in uploaded:
-                    self._upload(buffer, value)
+                    self._upload(binding.array_pointers[name],
+                                 value, graph_index)
                     uploaded[graph_index] = value
+                elif graph_index in self._gnp_bindings:
+                    # The upload ran once (the array's own binding), but
+                    # EVERY node binding this parameter must name that
+                    # buffer -- a second node's slot still holds the
+                    # executor's own address, and its kernel would read the
+                    # graph buffer the upload skipped.
+                    binding.array_pointers[name][0] = \
+                        int(hash(self._gnp_bindings[graph_index][0]))
                 kernel_params.append(cast(binding.pointers[array_base + slot_position],
                                           c_void_p))
             binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
@@ -456,19 +476,14 @@ class GraphExecCUDA(_ConditionalGraphMixin):
             if isinstance(host, gnp.ndarray):
                 # Device-resident: the array's deferred machinery pulls the
                 # bytes home when the host reads them (to_host on the gnp).
-                host._mark_device_written(buffer.buffer)
+                # The binding the launch ran on is the array's OWN, which is
+                # what makes the epoch bump land on the copy the kernel
+                # actually wrote -- a graph-owned buffer the family has no
+                # binding for would answer the check with no candidates and
+                # the host bytes would go stale (the G-05 zeros).
+                self._mark_gnp_written(graph_index, host)
             else:
                 buffer.buffer.read(stream, host_ptr=_host_pointer(host))
-
-    def _upload(self, buffer: GraphBuffer, value: object) -> None:
-        """Queue one array's bytes to the graph's buffer on the launch stream.
-
-        The launch stream is the right queue: the upload must complete before
-        the graph's kernels read the buffer, and a stream orders them.
-        """
-        if isinstance(value, gnp.ndarray):
-            return  # device-resident: the graph reads the array's own buffer
-        buffer.buffer.set_data(self._stream, value)
 
     def destroy(self) -> None:
         if self._exec:
