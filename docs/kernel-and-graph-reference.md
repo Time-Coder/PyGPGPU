@@ -44,7 +44,6 @@ the reproducer on every backend.
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
-| G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
 ## 2. `@graph`: what a body may contain
 
@@ -193,30 +192,6 @@ g["cuda"](out)      # device: still 2.0    python backend: 5.0
 The same split applies to a folded `if DEBUG:`: the device keeps the branch
 chosen at the first call, the python backend follows the new value. Freezing is
 the documented plan contract, but the two backends answer differently.
-
-<a id="g-17"></a>
-### G-17 (S1) A creation's device buffer is never initialized
-
-```python
-@graph
-def g(out):
-    tmp = np.zeros(4, dtype=np.float32)
-    copy[(4,)](tmp, out)
-
-out = np.full(4, 7.0, np.float32)
-g["cuda"](out)      # python: [0 0 0 0]   device: garbage (uninitialized pages)
-```
-
-The plan freezes the creation's shape and dtype, and the oracle creates a
-fresh `np.zeros` per call (`empty` reads as zeros) -- but the executor
-allocates the graph-lifetime buffer with the driver's raw allocator and
-never writes a byte: `np.zeros`' answer on a device is whatever memory was
-there. The plan's `creation_fill` (the `np.full` values) is read by the
-oracle only. A fresh allocation that happens to land on zeroed pages
-passes, which is why single runs looked correct. Found while fixing G-13
-(a positional-dtype creation's buffer contents were garbage between tests).
-The fix belongs on the executors: zero the buffer (or fill it from
-`creation_fill`) once at instantiation.
 
 ## 4. `@kernel`: what a body may contain
 

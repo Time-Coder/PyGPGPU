@@ -38,6 +38,7 @@ import numpy as np
 from ..driver import CUDA
 from ...graph.plan import GraphConditional, GraphPlan
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
+                               creation_initial_value,
                                _fill_scalar, _host_pointer,
                                _matching_cache_entry, _member_arrays_of,
                                _node_arg_dtypes,
@@ -334,8 +335,11 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         if created_name is not None:
             if created_name not in self._created_buffers:
                 created: object = self._created_by_name[created_name]
-                self._created_buffers[created_name] = GraphBuffer(
-                    self.context, created.nbytes)  # ty: ignore[unresolved-attribute]
+                buffer: GraphBuffer = GraphBuffer(self.context, created.nbytes)
+                # G-17: the buffer's one write -- the oracle's `np.zeros`/`np.full`
+                # answer, written once at instantiation, never per call.
+                buffer.initialize(creation_initial_value(created, self.plan))
+                self._created_buffers[created_name] = buffer
             return self._created_buffers[created_name]
         return self._array_buffer(graph_index_of(node, name))
 

@@ -24,37 +24,22 @@ from ...graph.plan import GraphConditional, GraphPlan
 import numpy as np
 
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
+                               creation_initial_value,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _host_pointer,
                                _matching_cache_entry, _member_arrays_of,
                                _node_arg_dtypes,
                                _scalar_slot, graph_index_of)
+from .graph_base import GraphBuffer
 from ...cuda.oop.graph_base import ReceiverState, _dispatch_of
 from ..driver import HIP
 from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
-from .buffer import Buffer
 from .context import Context
 from .graph_lowlevel import _add_kernel_node, _instantiate, _new_graph
 from .graph_receiver import _GraphReceiverMixin
 from .stream import Stream
 from ...cuda.oop.graph_coverage import check_call_coverage as _check_call_coverage
 from ...cuda.oop.graph_gnp import _GraphGnpMixin
-
-
-class GraphBuffer:
-    """A device buffer owned by a graph for its whole lifetime.
-
-    Not a pool buffer: the context's buffers are handed out per launch and
-    released on completion, and a graph's baked pointers must survive between
-    calls. The backing `Buffer` is created directly and never returned to a
-    pool; its `_host_ptr` is re-bound per call (`set_data` for the upload,
-    `bind_data` for a read-only argument), which is what points the
-    device-to-host copy of the read-back round at the right array.
-    """
-
-    def __init__(self, context: Context, nbytes: int) -> None:
-        self.buffer: Buffer = context.create_buffer(nbytes)
-        self.nbytes: int = nbytes
 
 
 class _NodeBinding:
@@ -337,8 +322,11 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         if created_name is not None:
             if created_name not in self._created_buffers:
                 created: object = self._created_by_name[created_name]
-                self._created_buffers[created_name] = GraphBuffer(
-                    self.context, created.nbytes)  # ty: ignore[unresolved-attribute]
+                buffer: GraphBuffer = GraphBuffer(self.context, created.nbytes)
+                # G-17: the buffer's one write -- the oracle's `np.zeros`/`np.full`
+                # answer, written once at instantiation, never per call.
+                buffer.initialize(creation_initial_value(created, self.plan))
+                self._created_buffers[created_name] = buffer
             return self._created_buffers[created_name]
         return self._array_buffer(graph_index_of(node, name))
 

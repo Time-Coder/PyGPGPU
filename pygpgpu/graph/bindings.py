@@ -127,6 +127,23 @@ def _contiguous_strides(shape: Tuple[int, ...]) -> Tuple[int, ...]:
     return tuple(strides)
 
 
+def creation_initial_value(created: object, plan: Optional[object]) -> np.ndarray:
+    """The bytes a creation's device buffer must hold at instantiation (G-17).
+
+    The oracle reads `np.zeros` per call (`empty` reads as zeros, whose answer must
+    not depend on uninitialized memory) and `np.full`'s fill value; the executor's
+    buffer is long-lived, so the ONE write it gets at instantiation has to say the
+    same thing. A fresh allocation that happens to land on zeroed pages used to pass,
+    which is why single runs looked correct while repeated ones read garbage.
+    """
+    array: np.ndarray = np.zeros(created.shape, dtype=created.dtype)  # ty: ignore[unresolved-attribute]
+    fill: object = (plan.creation_fill.get(created.name, 0)  # ty: ignore[unresolved-attribute]
+                    if plan is not None else 0)
+    if fill:
+        array[...] = fill
+    return np.ascontiguousarray(array)
+
+
 def _array_extents_from_values(plan: GraphPlan, param_names: List[str],
                                values: Tuple[object, ...]) -> Dict[int, Tuple[int, np.dtype]]:
     """`(nbytes, dtype)` per graph ARRAY parameter, from the first call's values.

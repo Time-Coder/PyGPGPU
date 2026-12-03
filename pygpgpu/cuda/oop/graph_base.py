@@ -14,6 +14,7 @@ from inspect import signature
 
 import numpy as np
 
+from ..driver import CUDA, CUdeviceptr
 from ..driver.cuinfo_sig_graph import CUDA_KERNEL_NODE_PARAMS
 from .context import Context
 
@@ -154,6 +155,18 @@ class GraphBuffer:
     def __init__(self, context: Context, nbytes: int) -> None:
         self.buffer: object = context.create_buffer(nbytes)
         self.nbytes: int = nbytes
+
+    def initialize(self, data: np.ndarray) -> None:
+        """Write one host array into the buffer, once, synchronously (G-17).
+
+        A creation's buffer is a long-lived allocation no launch ever uploads: the
+        oracle reads `np.zeros` (and `np.full`'s fill) every call, so the buffer's ONE
+        write at instantiation has to say the same thing, or the device reads whatever
+        pages the allocation landed on. The synchronous copy is safe here -- the
+        instantiation runs before any launch of this graph, with the context current.
+        """
+        host_ptr, contiguous = self.buffer._host_pointer_of(data)
+        CUDA.cuMemcpyHtoD_v2(CUdeviceptr(self.buffer.id.value), host_ptr, self.nbytes)
 
 
 class _NodeBinding:

@@ -27,6 +27,7 @@ import numpy as np
 from ...graph.plan import GraphPlan
 from ...cuda.oop.graph_base import ReceiverState, _pad_struct
 from ...graph.bindings import (_array_extents_from_values,
+                               creation_initial_value,
                                _extent_of, _extent_of_shape, _extent_source,
                                _fill_scalar, _fits_layout,
                                _member_arrays_of, _node_arg_dtypes,
@@ -127,8 +128,14 @@ class GraphBuffer:
     points the read-back round at the right array.
     """
 
-    def __init__(self, context: Context, nbytes: int) -> None:
-        self.buffer: Buffer = context.create_buffer(None, nbytes, 0)
+    def __init__(self, context: Context, nbytes: int,
+                 data: Optional[np.ndarray] = None) -> None:
+        # `data` is the creation buffer's ONE write (G-17): the context's
+        # `create_buffer` copies it at allocation (CL_MEM_COPY_HOST_PTR), so a
+        # `np.zeros`/`np.full` creation says on the device what the oracle reads
+        # per call. `None` keeps the old uninitialized allocation, which is what
+        # the array parameters want -- their contents are uploaded per call.
+        self.buffer: Buffer = context.create_buffer(data, nbytes, 0)
         self.nbytes: int = nbytes
 
 
@@ -217,8 +224,12 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
         if created_name is not None:
             if created_name not in created_buffers:
                 created: object = created_by_name[created_name]
+                # G-17: the creation's buffer is created WITH its content -- the
+                # context's own COPY_HOST_PTR allocation -- so `np.zeros`/`np.full`
+                # read the same on the device as the oracle does per call.
                 created_buffers[created_name] = GraphBuffer(
-                    context, created.nbytes)  # ty: ignore[unresolved-attribute]
+                    context, created.nbytes,
+                    data=creation_initial_value(created, plan))  # ty: ignore[unresolved-attribute]
             return created_buffers[created_name]
         if graph_index not in array_buffers:
             nbytes, _dtype = array_extents[graph_index]
