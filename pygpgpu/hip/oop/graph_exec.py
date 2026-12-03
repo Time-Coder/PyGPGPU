@@ -24,8 +24,9 @@ import numpy as np
 
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _extent_of, _extent_of_shape, _extent_source,
-                               _fill_scalar, _fits_layout, _host_pointer,
-                               _member_arrays_of,
+                               _fill_scalar, _host_pointer,
+                               _matching_cache_entry, _member_arrays_of,
+                               _node_arg_dtypes,
                                _scalar_slot, graph_index_of)
 from ...cuda.oop.graph_base import ReceiverState
 from ..driver import HIP
@@ -156,6 +157,7 @@ class GraphExecHIP(_GraphReceiverMixin):
         self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
+        self._first_values: Tuple[object, ...] = first_values
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, object]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -292,25 +294,26 @@ class GraphExecHIP(_GraphReceiverMixin):
     def _device_kernel(self, node: object) -> object:
         """The compiled oop Kernel one node launches, from PyKernel's cache.
 
-        The decorator's device path warm-launches every node's kernel with the
-        graph's own arguments BEFORE building the executor (a real bracketed
-        launch is what compiles the kernel and fills the cache), so by the
-        time this runs the entry exists. The layout check keeps a cache entry
-        whose parameter list does not fit the node's mapping (a shape extent
-        the body's arguments no longer carry) from being mistaken for this
-        node's kernel.
+        The decorator's device path compiles every node's kernel (the
+        kernel's own prepare phase) BEFORE building the executor, so by the
+        time this runs the entry exists. The shared match keeps a cache
+        entry whose device, parameter layout or parameter dtypes do not fit
+        the node (another specialization of the same kernel spells the same
+        pointer names) from being mistaken for this node's kernel.
         """
         kernel: object = node.kernel
         device_key: str = self.context.device.name
         member_arrays: set = _member_arrays_of(node, self._instance)
-        for cache_key, entry in kernel._cache.items():
-            if cache_key.startswith(f"hip|{device_key}|") \
-                    and _fits_layout(entry[0], node, self._array_params,
-                                     member_arrays):
-                return entry[0]
+        expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
+            node, self._first_values, self._instance, self._created_by_name)
+        entry: object = _matching_cache_entry(kernel, node, self._array_params,
+                                              member_arrays, [device_key],
+                                              expected_dtypes)
+        if entry is not None:
+            return entry
         raise RuntimeError(
             f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
-            f"kernel for this device: a @graph's device path warm-launches the "
+            f"kernel for this device: a @graph's device path compiles the "
             f"kernels its body calls first -- if you reach this, the warm-up "
             f"missed this node")
 

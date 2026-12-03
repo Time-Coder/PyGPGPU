@@ -41,13 +41,10 @@ the reproducer on every backend.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-01 | S1 | graph warm-up | The first call runs every node kernel one extra time on the caller's arrays |
-| G-02 | S1 | graph cache | A second dtype reuses the first dtype's compiled kernel and reinterprets the bytes |
 | G-03 | S1 | graph nodes | Code after a node kernel's loop is dropped on the device |
 | G-04 | S1 | graph nodes | A bracket smaller than the loop domain leaves elements unwritten |
 | G-05 | S1 | graph args | A `gnp` array argument stays all zeros (cuda/hip) |
 | G-06 | S1 | graph threads | One graph object called from several threads mixes their arguments (cuda/hip) |
-| G-07 | S2 | graph nodes | An unsupported node kernel raises only after it already ran once |
 | G-08 | S3 | graph nodes | Unsupported node kernels fail at the first call with an internal error, not at build |
 | G-09 | S3 | graph args | An omitted scalar default raises `KeyError` on the device |
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
@@ -126,8 +123,8 @@ walk does not recognize is refused at the first call, before any launch.
 
 A node's kernel is also refused at build when it returns a value, launches
 another kernel from device code, or has more than one magic loop. Several other
-kernel shapes are **not** refused at build and fail later, after running once
-([G-07](#g-07), [G-08](#g-08)).
+kernel shapes are **not** refused at build and fail later at the first call
+with an internal error ([G-08](#g-08)).
 
 ### 2.3 Arguments of a node call
 
@@ -144,7 +141,7 @@ kernel shapes are **not** refused at build and fail later, after running once
 | `a + 1`, `a[0]`, `obj.x` (non-receiver), a ternary | refused | "cannot evaluate" |
 | A `for` loop variable | refused | "not a parameter of this graph" |
 | `self` itself, as an argument | refused | |
-| A python object (struct-like argument) | **fails late** ([G-07](#g-07)) |
+| A python object (struct-like argument) | **fails late** ([G-08](#g-08)) |
 | An `Image` | refused at the first call |
 | A `gnp` array | **wrong result** ([G-05](#g-05)) |
 | A non-contiguous view | refused on output arrays |
@@ -198,62 +195,6 @@ Classmethod graphs do not work ([G-14](#g-14)).
 - One graph object can be called on cuda, hip and opencl in one process.
 
 ## 3. `@graph`: defects
-
-<a id="g-01"></a>
-### G-01 (S1) The first call runs every node kernel one extra time
-
-```python
-@kernel
-def bump(a):
-    for i in range(a.shape[0]):
-        a[i] += 1.0
-
-@graph
-def g(a):
-    bump[(4,)](a)
-
-a = np.zeros(4, np.float32)
-g["cuda"](a)        # python: [1 1 1 1]   device: [2 2 2 2]
-g["cuda"](a)        # python: [2 2 2 2]   device: [3 3 3 3]
-```
-
-The same doubling hits an atomic sum (4 ones sum to 8) and a shared-memory
-histogram (every bin counts twice). All three backends. Later calls on the
-same executor are correct; only the call that builds an executor doubles, and a
-new executor is built for every new argument signature.
-
-Cause: `_DevicePathMixin._warm_kernels` (`graph/device_path.py`) compiles each
-node's kernel by launching it for real with the caller's own arrays, then the
-graph launches it again. When the kernel's cache already holds a fitting entry
-(a plain call ran first), the warm-up is skipped and the result is correct.
-
-<a id="g-02"></a>
-### G-02 (S1) A second dtype reuses the first dtype's compiled kernel
-
-```python
-@kernel
-def fill2(out):
-    for i in range(out.shape[0]):
-        out[i] = 2.0
-
-@graph
-def g(out):
-    fill2[(4,)](out)
-
-g["cuda"](np.zeros(4, np.float32))
-i32 = np.zeros(4, np.int32)
-g["cuda"](i32)      # python: [2 2 2 2]   device: [1073741824 ...] (2.0f's bit pattern)
-```
-
-float64 first then float32 gives `[0, 2, 0, 2]`; int32 first then float32 gives
-`3e-45`. All three backends. The executor cache key does carry the dtype, so a
-second executor is built, but it picks the wrong compiled kernel.
-
-Cause: `_fits_layout` (`graph/bindings.py`) matches a cache entry by pointer
-parameter names only. Every dtype specialization of one kernel has the same
-names, so the first entry in `kernel._cache` wins. The warm-up is also skipped
-because `_has_compiled_kernel` already sees a "fitting" entry, so the right
-specialization is never compiled.
 
 <a id="g-03"></a>
 ### G-03 (S1) Code after a node kernel's loop is dropped
@@ -327,37 +268,12 @@ Cause: the executor keeps per-call state on itself with no lock. Each node's
 fills, and `launch` assigns `self._stream`, so two threads overwrite each
 other's values between the fill and `cuGraphExecKernelNodeSetParams`.
 
-<a id="g-07"></a>
-### G-07 (S2) An unsupported node kernel raises only after it already ran once
-
-```python
-COUNTER = 0
-
-@kernel
-def bump_global(out):
-    global COUNTER
-    for i in range(out.shape[0]):
-        out[i] = 1.0
-        COUNTER += 1
-
-@graph
-def g(out):
-    bump_global[(4,)](out)
-
-g["cuda"](out)      # raises RuntimeError
-COUNTER, out        # 4, [1 1 1 1]: the warm-up launch already wrote both
-```
-
-The same holds for an object argument (`obj.n = 7` is written back before the
-error). This follows from [G-01](#g-01) and [G-08](#g-08).
-
 <a id="g-08"></a>
 ### G-08 (S3) Unsupported node kernels fail at the first call with an internal error
 
 Each of these kernels works as a plain call and on the python backend, but as a
 graph node on a device it raises `RuntimeError: the graph node launching 'k'
-has no compiled kernel for this device ... the warm-up missed this node`, or a
-bare `KeyError`:
+has no compiled kernel for this device`, or a bare `KeyError`:
 
 | Kernel shape | Device error |
 |---|---|
@@ -561,7 +477,7 @@ what was observed.
 | The magic loop variable read after the loop | **NameError on the device** ([K-15](#k-15)) |
 | `launch()`, `await`, two launches writing one array, multi-pass `launch()` | correct |
 | One kernel called from 8 threads | correct |
-| One kernel called with six dtypes in turn | correct (contrast [G-02](#g-02)) |
+| One kernel called with six dtypes in turn | correct |
 | AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
 | `inline` blocks: capture, re-capture per execution, `return` via `inline as` | correct |
 | An `inline` block assigning a local after its loop | **lost** ([K-08](#k-08)) |
@@ -802,15 +718,16 @@ itself is correct.
 ## 6. Answers to the ten questions
 
 1. **Host pre/post code in a node kernel.** Not supported. A statement above
-   the loop fails at the first call with `KeyError` ([G-08](#g-08)) after the
-   kernel ran once; a tail after the loop is silently dropped
-   ([G-03](#g-03)). A graph body has no host region of its own: put
-   pre/post-processing in a python function that calls the graph.
+   the loop fails at the first call with `KeyError` ([G-08](#g-08)); a tail
+   after the loop is silently dropped ([G-03](#g-03)). A graph body has no
+   host region of its own: put pre/post-processing in a python function that
+   calls the graph.
 2. **A node kernel writing object members.** A python object cannot be a node
-   argument: the call raises after the member was already written once
-   ([G-07](#g-07)). A graph body cannot write back to objects.
-3. **`global`/`nonlocal` in a node kernel.** Fails at the first call after one
-   real write ([G-07](#g-07)); even reading a module global fails
+   argument: the call raises at the first call ([G-08](#g-08)), and the
+   caller's object is untouched (the warm-up compiles without executing). A
+   graph body cannot write back to objects.
+3. **`global`/`nonlocal` in a node kernel.** The kernel's module global is
+   untouched when the call fails; the shape fails at the first call
    ([G-08](#g-08)). A graph body refuses `global`/`nonlocal`. Module constants
    in the graph body itself are frozen at the first call ([G-10](#g-10)).
 4. **Python helpers in a graph body.** Refused, even if the helper only

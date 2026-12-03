@@ -28,11 +28,11 @@ from ...graph.plan import GraphPlan
 from ...cuda.oop.graph_base import ReceiverState, _pad_struct
 from ...graph.bindings import (_array_extents_from_values,
                                _extent_of, _extent_of_shape, _extent_source,
-                               _fill_scalar, _fits_layout, _member_arrays_of,
+                               _fill_scalar, _fits_layout,
+                               _member_arrays_of, _node_arg_dtypes,
                                _scalar_slot,
                                graph_index_of)
-from ..driver import CL
-from ..driver.cltypes import cl_kernel, cl_mem, cl_int
+from ..driver import CL, cl_int, cl_kernel, cl_kernel_arg_address_qualifier, cl_mem
 from ..driver.clinfo_sig_command_buffer import (
     cl_command_buffer_khr, cl_mutable_command_khr, cl_sync_point_khr,
     CL_COMMAND_BUFFER_SIMULTANEOUS_USE_KHR,
@@ -78,13 +78,21 @@ class _PlatformEntryPoints:
 
 def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[int, int, int],
                                                                         Tuple[int, int, int]]:
-    """The (global, local) triple a node's bracket names, CUDA's pair spelling.
+    """The (global, local) triple a node's bracket names, OpenCL's own pair.
+
+    The bracket is CUDA's spelling on every backend -- `(blocks, threads)`,
+    or a bare item count -- and `utils.blocks_to_global` is the one place
+    that translation lives: `global = blocks * threads`, `local = threads`.
+    Passing the blocks count straight through as the global work size ran
+    `blocks` work items instead of `blocks * threads`, which the histogram
+    shape exposed (four groups of four ran as one group of four).
 
     The graph freezes the launch geometry, so a node's bracket is REQUIRED --
     the automatic-size machinery reads argument shapes per call, and a shape
     that changed between calls would either refuse or silently launch the old
     grid. The graph path demands the bracket be spelled in the body.
     """
+    from ...utils import blocks_to_global
     if work_sizes is None:
         raise ValueError(
             f"the graph node launching '{kernel.raw_func.__name__}' carries no "
@@ -102,7 +110,8 @@ def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[in
     if len(sizes) == 2 and all(isinstance(part, int) for part in sizes):
         blocks: int = int(sizes[0])
         threads: int = int(sizes[1])
-        return (blocks, 1, 1), (threads, 1, 1)
+        global_size, local_size = blocks_to_global((blocks,), (threads,))
+        return ((global_size[0], 1, 1), (local_size[0], 1, 1))
     raise ValueError(
         f"the bracket {sizes!r} is not a graph launch shape: a graph node takes "
         f"`[total]` or `[(blocks, threads)]`")
@@ -168,19 +177,24 @@ def record_plan(plan: GraphPlan, context: Context, param_names: List[str],
     """
     entry_points: _PlatformEntryPoints = _PlatformEntryPoints(context.platform,
                                                               need_mutable=False)
+    created_by_name: Dict[str, object] = {created.name: created
+                                          for created in plan.created}
     # Resolve every node's compiled kernel FIRST: `_array_extents_from_values`
     # reads `node.device_kernel` for the pointer-argument facts, the same
-    # attribute the CUDA and HIP executors set.
+    # attribute the CUDA and HIP executors set. The local sizes travel too:
+    # a shared-buffer parameter (`__local int* _local0`) binds by SIZE with
+    # a NULL value at record time, and the compiled entry's `_local_sizes`
+    # -- one entry per `_local{i}`, in declaration order -- is where the
+    # byte counts live.
     for node in plan.nodes:
         node.device_kernel: object = _device_kernel(node, context, array_params,
-                                                    instance)
+                                                    instance, first_values,
+                                                    created_by_name)
     array_extents: Dict[int, Tuple[int, object]] = \
         _array_extents_from_values(plan, param_names, first_values)
     array_buffers: Dict[int, GraphBuffer] = {}
     created_buffers: Dict[str, GraphBuffer] = {}
     member_arg_buffers: Dict[str, GraphBuffer] = {}
-    created_by_name: Dict[str, object] = {created.name: created
-                                          for created in plan.created}
 
     def array_buffer(graph_index: int, created_name: Optional[str],
                      member_name: Optional[str] = None) -> GraphBuffer:
@@ -340,6 +354,20 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
                 receiver.size_member(arg_name, getattr(instance, member))
     for name, arg_info in device_kernel.args.items():
         index: int = names.index(name)
+        if arg_info.address_qualifier == cl_kernel_arg_address_qualifier.CL_KERNEL_ARG_ADDRESS_LOCAL:
+            # A work-group storage buffer (`__local int* _local0`): a
+            # recorded command binds it by SIZE with a NULL value -- the
+            # runtime allocates the storage per group at replay, which is
+            # the only spelling a `cl_mem` handle cannot carry (the storage
+            # is per dispatch, not a buffer object). The byte counts are the
+            # compiled entry's `_local_sizes`, one per `_local{i}` in
+            # declaration order, which `_device_kernel` resolved alongside
+            # the kernel.
+            ordinal: int = int(name[len("_local"):])
+            local_sizes: List[int] = getattr(node, "local_sizes", []) or []
+            nbytes: int = local_sizes[ordinal] if ordinal < len(local_sizes) else 0
+            CL.clSetKernelArg(handle, index, max(nbytes, 1), None)
+            continue
         if arg_info.is_ptr:
             if receiver is not None and (name == self_param
                                          or name.startswith(f"_{self_param}_")):
@@ -408,18 +436,20 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
 
 
 def _device_kernel(node: object, context: Context, array_params: set,
-                   instance: object = None) -> object:
+                   instance: object = None,
+                   first_values: Tuple[object, ...] = (),
+                   created_by_name: Optional[Dict[str, object]] = None) -> object:
     """The compiled oop Kernel one node launches, from PyKernel's cache.
 
-    The decorator's device path warm-launches every node's kernel with the
-    graph's own arguments BEFORE building the executor (a real bracketed
-    launch is what compiles the kernel and fills the cache), so by the time
-    this runs the entry exists. The layout check keeps a cache entry whose
-    parameter list does not fit the node's mapping (a shape extent the
-    body's arguments no longer carry) from being mistaken for this node's
-    kernel. The entry must belong to THIS context: a graph records on one
-    platform's runtime, and another platform's kernel handle is a foreign
-    pointer its runtime never saw.
+    The decorator's device path compiles every node's kernel (the kernel's
+    own prepare phase) BEFORE building the executor, so by the time this
+    runs the entry exists. The shared match keeps a cache entry whose
+    device, parameter layout or parameter dtypes do not fit the node
+    (another specialization of the same kernel spells the same pointer
+    names) from being mistaken for this node's kernel. The entry must
+    belong to THIS context: a graph records on one platform's runtime, and
+    another platform's kernel handle is a foreign pointer its runtime never
+    saw.
     """
     kernel: object = node.kernel
     # The cache key spells the device NAME (`_resolve_device` answers
@@ -429,15 +459,23 @@ def _device_kernel(node: object, context: Context, array_params: set,
     # context's platform runtime.
     device_names: List[str] = [device.name for device in context.devices]
     member_arrays: set = _member_arrays_of(node, instance)
-    for cache_key, entry in kernel._cache.items():
-        if not cache_key.startswith("opencl|"):
+    expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
+        node, first_values, instance, created_by_name or {})
+    for cache_key, cache_entry in kernel._cache.items():
+        parts: List[str] = cache_key.split("|", 2)
+        if len(parts) < 2 or parts[1] not in device_names:
             continue
-        if cache_key.split("|")[1] not in device_names:
-            continue
-        if _fits_layout(entry[0], node, array_params, member_arrays):
-            return entry[0]
+        if _fits_layout(cache_entry[0], node, array_params, member_arrays,
+                        expected_dtypes):
+            # The shared-buffer byte counts (`_local_sizes`, one per
+            # `_local{i}` in declaration order) travel beside the kernel:
+            # the recorder binds a `__local` parameter with its SIZE and a
+            # NULL value, which is the one spelling a recorded command can
+            # carry for storage the runtime allocates per group.
+            node.local_sizes: List[int] = list(cache_entry[3])
+            return cache_entry[0]
     raise RuntimeError(
         f"the graph node launching '{kernel.raw_func.__name__}' has no compiled "
-        f"kernel for this device: a @graph's device path warm-launches the "
+        f"kernel for this device: a @graph's device path compiles the "
         f"kernels its body calls first -- if you reach this, the warm-up "
         f"missed this node")

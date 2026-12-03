@@ -12,6 +12,7 @@
 # and this module owns the arithmetic.
 from __future__ import annotations
 
+import re
 from ctypes import (c_double, c_float, c_int8, c_int16, c_int32, c_int64,
                     c_ubyte, c_uint32, c_uint64, c_ushort, c_void_p)
 from typing import Callable, Dict, List, Optional, Tuple
@@ -19,6 +20,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from .. import numpy as gnp
+from ..kernel import PyKernel
 from .plan import GraphConditional, GraphPlan
 
 
@@ -178,8 +180,63 @@ def _member_arrays_of(node: object, instance: object) -> set:
             if isinstance(getattr(instance, member, None), np.ndarray)}
 
 
+def _node_arg_dtypes(node: object, values: Tuple[object, ...],
+                     instance: object,
+                     created_by_name: Dict[str, object]) -> Dict[str, np.dtype]:
+    """The element dtype each kernel argument's ARRAY source carries.
+
+    The mapping a layout match checks the compiled entry against: a
+    parameter fed by a graph parameter takes the call value's dtype, one fed
+    by a body creation the plan's frozen dtype, one fed by a receiver member
+    the instance's array dtype. A parameter whose argument is a scalar (or
+    absent from all three maps) is not in the answer -- the match leaves its
+    dtype unchecked.
+    """
+    expected: Dict[str, np.dtype] = {}
+    for kernel_param, graph_index in node.arg_params.items():  # ty: ignore[unresolved-attribute]
+        value: object = values[graph_index]
+        if isinstance(value, np.ndarray):
+            expected[kernel_param] = value.dtype
+    for kernel_param, created_name in node.arg_created.items():  # ty: ignore[unresolved-attribute]
+        created: object = created_by_name.get(created_name)
+        if created is not None:
+            expected[kernel_param] = created.dtype  # ty: ignore[unresolved-attribute]
+    for kernel_param, member in node.arg_members.items():  # ty: ignore[unresolved-attribute]
+        member_value: object = getattr(instance, member, None)
+        if isinstance(member_value, np.ndarray):
+            expected[kernel_param] = member_value.dtype
+    return expected
+
+
+def _matching_cache_entry(kernel: "PyKernel", node: object, array_params: set,
+                          member_arrays: set, device_keys: "List[str]",
+                          expected_dtypes: Dict[str, np.dtype]) -> Optional[object]:
+    """The kernel's cache entry one node launches, or None.
+
+    The ONE match every reader of the cache shares -- the warm-up's
+    already-compiled probe (`_has_compiled_kernel`) and each executor's
+    `_device_kernel` -- so the two can never disagree: an entry is this
+    node's when its key names one of the devices the graph runs on AND its
+    parameter layout fits the node's mapping AND every pointer parameter
+    whose source array is in hand declares that array's element dtype.
+    The dtype half is what keeps a second dtype from reusing the first
+    dtype's specialization ([G-02] of the defect reference): one kernel's
+    dtype specializations spell the SAME pointer names, so the layout alone
+    matched the first entry and the launch reinterpreted the bytes.
+    """
+    for cache_key, entry in kernel._cache.items():
+        parts: List[str] = cache_key.split("|", 2)
+        if len(parts) < 2 or parts[1] not in device_keys:
+            continue
+        if _fits_layout(entry[0], node, array_params, member_arrays,
+                        expected_dtypes):
+            return entry[0]
+    return None
+
+
 def _fits_layout(device_kernel: object, node: object, array_params: set,
-                 member_arrays: Optional[set] = None) -> bool:
+                 member_arrays: Optional[set] = None,
+                 expected_dtypes: Optional[Dict[str, np.dtype]] = None) -> bool:
     """Whether a cache entry's parameter list fits the node's declared mapping.
 
     A magic-loop kernel's signature carries the shape extents of its arrays
@@ -199,6 +256,14 @@ def _fits_layout(device_kernel: object, node: object, array_params: set,
     and trails the caller's arrays with its `_self_<attr>` member arrays --
     the executor binds both from the per-call instance -- so they join the
     expected list in the order the entry spells them.
+
+    `expected_dtypes` adds the dtype half of the match: for every kernel
+    parameter whose source array is in hand (a graph parameter's call value,
+    a body creation's plan dtype, a receiver member's instance array), the
+    entry's pointer must declare that array's element dtype. Every dtype
+    specialization of one kernel spells the same pointer names, so without
+    it the first specialization in the cache won for a second dtype and the
+    launch reinterpreted the bytes (the graph cache's G-02).
     """
     from .vet import _positional_params
     member_arrays = member_arrays if member_arrays is not None else set()
@@ -209,7 +274,18 @@ def _fits_layout(device_kernel: object, node: object, array_params: set,
                          or name in node.arg_created  # ty: ignore[unresolved-attribute]
                          or name in member_arrays]
     entry_pointers: List[str] = [name for name, arg in device_kernel.args.items()  # ty: ignore[unresolved-attribute]
-                                 if arg.is_ptr]
+                                 if arg.is_ptr and not _is_shared_buffer_param(name)]
+    if expected_dtypes:
+        for name, arg in device_kernel.args.items():  # ty: ignore[unresolved-attribute]
+            if not arg.is_ptr:
+                continue
+            expected: Optional[np.dtype] = expected_dtypes.get(name)
+            if expected is None:
+                continue
+            declared: Optional[np.dtype] = _pointer_dtype_of(arg)
+            if declared is not None \
+                    and _comparable_dtype(declared) != _comparable_dtype(expected):
+                return False
     self_param: str = getattr(node.kernel, "_self_param", "") or ""  # ty: ignore[unresolved-attribute]
     if getattr(node.kernel, "_is_method", False) and self_param:  # ty: ignore[unresolved-attribute]
         # The receiver's pointers are whatever the entry spells: the struct
@@ -246,6 +322,58 @@ def _scalar_slot(base_type: str) -> object:
         raise NotImplementedError(
             f"a graph node's scalar parameter of type '{base_type}' has no ctypes "
             f"carrier yet") from None
+
+
+# The device type name one pointer parameter declares -> the numpy dtype its
+# elements carry. This is a fact of the DEVICE vocabulary every backend
+# agrees on (a vector is a layout of its components), so one neutral table
+# serves the match for cuda, hip and opencl alike. The `char`...`ulong`
+# widths are the same ctypes classes the scalar slots use, and `long` is
+# 64 bits on every backend this table serves (the CUDA C spelling that makes
+# it 32 bits is rewritten to `long long` before it reaches a kernel's
+# parameter list -- see `translator._CUDA_TYPE_NAMES`).
+_PTR_ELEMENT_DTYPES: Dict[str, np.dtype] = {
+    name: np.dtype(cls) for name, cls in _SCALAR_SLOT_TYPES.items()
+}
+
+
+def _comparable_dtype(dtype: np.dtype) -> np.dtype:
+    """The dtype the layout match compares: python's bool travels as uchar.
+
+    A bool array's kernel parameter is declared `uchar` (the host converts
+    the elements, see AGENTS.md), so a `bool` argument and a `uchar` pointer
+    name the same element width -- normalizing the expected side to the
+    device's spelling keeps that agreement from reading as a mismatch.
+    """
+    if dtype == np.bool_:
+        return np.dtype(np.uint8)
+    return dtype
+
+
+def _pointer_dtype_of(arg_info: object) -> Optional[np.dtype]:
+    """The element dtype one compiled pointer parameter declares, or None.
+
+    A name the table does not carry (a structure, a vector, `half`) leaves
+    the dtype check off for that parameter -- the layout match then decides
+    on the pointer list alone, exactly as it did before this check existed.
+    """
+    base_type_str: str = arg_info.base_type_str  # ty: ignore[unresolved-attribute]
+    return _PTR_ELEMENT_DTYPES.get(base_type_str)
+
+
+_SHARED_BUFFER_PARAM: str = r"_local[0-9]+"
+
+
+def _is_shared_buffer_param(name: str) -> bool:
+    """Whether a compiled pointer parameter is a work-group storage buffer.
+
+    `local_array_per_group`/`shared_array_per_block` declare one `__local`
+    parameter per buffer on OpenCL (`_local0`, ...), named by the translator
+    and bound by the backend itself, never by a node's argument mapping --
+    a mapped list can never carry one, so counting it in the pointer list
+    made every shared-buffer kernel's layout match answer False.
+    """
+    return re.fullmatch(_SHARED_BUFFER_PARAM, name) is not None
 
 
 def _fill_scalar(slot: object, value: object) -> None:

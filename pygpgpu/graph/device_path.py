@@ -17,7 +17,7 @@ import numpy as np
 from ..image import Image
 from ..kernel import PyKernel
 from .audit import param_io, written_params_of
-from .bindings import _member_arrays_of
+from .bindings import _member_arrays_of, _node_arg_dtypes
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .selection import (_has_compiled_kernel, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
@@ -78,8 +78,15 @@ class _DevicePathMixin:
             if backend not in ("cuda", "hip", "opencl"):
                 raise NotImplementedError(
                     f"the graph driver binding for '{backend}' is not wired yet")
-            self._warm_kernels(plan, bound, backend, device, instance)
+            # The context first: the device keys the warm-up compiles on and
+            # the skip probe reads are the executor context's own device's,
+            # so a compile cannot land on a different device than the launch.
             context: object = self._context_of(backend, device)
+            if backend == "opencl":
+                device_keys: List[str] = [chosen.name for chosen in context.devices]  # ty: ignore[unresolved-attribute]
+            else:
+                device_keys = [context.device.name]  # ty: ignore[unresolved-attribute]
+            self._warm_kernels(plan, bound, backend, device_keys, instance)
             # One import and one construction per branch: the executor and its
             # context are the branch's OWN classes (a shared scope would make
             # both names unions, and every cross pairing a type error). The
@@ -114,41 +121,50 @@ class _DevicePathMixin:
         return executor
 
     def _warm_kernels(self, plan: GraphPlan, bound: Tuple[object, ...],
-                      backend: str, device: Optional[int],
+                      backend: str, device_keys: List[str],
                       instance: object = None) -> None:
-        """Compile every node's kernel with one real bracketed launch.
+        """Compile every node's kernel WITHOUT executing it.
 
         A graph node needs the device handle (`CUfunction`) and the parsed
-        argument layout, and only a real launch puts both in the kernel's
-        cache. The warm-up runs the kernel with the graph's own arguments and
-        the node's bracket -- the launch the graph would run anyway, paid once
-        at instantiation; the graph's first call overwrites whatever the
-        warm-up wrote.
+        argument layout in its kernel's cache, and only the kernel's own
+        compile puts both there. The warm-up therefore runs the kernel's
+        PREPARE phase only -- the backend/device resolution, the argument
+        typing and the compile -- and never the launch: the old warm-up ran
+        each node's kernel for real on the caller's own arrays, so the
+        graph's first call answered every kernel's effect twice (the
+        reference's G-01), and an unsupported node kernel managed one real
+        run before its error surfaced (G-07). The prepare phase's only host
+        work is the host-region discovery run, which executes on isolated
+        copies, and the created-value evaluation, which builds new arrays --
+        neither touches the caller's data.
+
+        The device keys name the devices the executor resolves its context
+        from, so a kernel is compiled on the device the graph launches it
+        on, and the skip probe (`_has_compiled_kernel`) reads the same
+        keys -- a compile for another device of the backend does not satisfy
+        this node.
         """
         array_params: set = self._array_param_set()
-        devices: List[object] = []
-        opencl_index: Optional[int] = None
-        if backend == "opencl":
-            devices = _opencl_flat_devices()
-            # The same device `_context_of` resolves: a bare selector walks
-            # from the given index until a platform carries the extension.
-            opencl_index = _opencl_graph_device_index(0 if device is None
-                                                      else device)
         for node in self._all_kernel_nodes(plan):
             kernel: PyKernel = node.kernel
             member_arrays: set = _member_arrays_of(node, instance)
+            created_by_name: Dict[str, object] = {
+                created.name: created for created in plan.created}
+            expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
+                node, bound, instance, created_by_name)
             if _has_compiled_kernel(kernel, node, array_params, backend,
-                                    member_arrays):
+                                    member_arrays, device_keys,
+                                    expected_dtypes):
                 continue
             # The node's own positional arguments, in the kernel's declaration
             # order: a mapped graph parameter takes the call's value, a
             # build-time scalar the plan snapshotted, an omitted scalar its
-            # default (an array default was refused at build). The warm-up is
-            # a real launch of the node, so it must carry every argument the
-            # node's own call carries. A method kernel's receiver param is
-            # absent from that list (the binder skipped it); the INSTANCE
-            # supplies it instead -- the same first call's receiver the
-            # executor's buffers are sized from.
+            # default (an array default was refused at build). The values are
+            # what the TYPES are read from -- nothing is launched -- so the
+            # caller's arrays pass unchanged. A method kernel's receiver
+            # param is absent from that list (the binder skipped it); the
+            # INSTANCE supplies it instead -- the same first call's receiver
+            # the executor's buffers are sized from.
             signature_parameters = inspect.signature(kernel.raw_func).parameters
             values: List[object] = []
             for name in _positional_params(kernel.raw_func):
@@ -157,16 +173,14 @@ class _DevicePathMixin:
                 if name in node.arg_params:
                     values.append(bound[node.arg_params[name]])
                 elif name in node.arg_members:
-                    # A receiver member (`self.factor`): the warm-up is a
-                    # real launch of the node, so it carries the same value
-                    # the per-call fill reads -- the instance's, at this
-                    # first call.
+                    # A receiver member (`self.factor`): the same value the
+                    # per-call fill reads -- the instance's, at this first
+                    # call.
                     values.append(getattr(instance, node.arg_members[name]))
                 elif name in node.arg_created:
                     # A body creation: a fresh numpy array of the plan's
-                    # frozen shape, exactly what the node's real launch
-                    # would carry (the device buffer the executor binds is
-                    # the same size).
+                    # frozen shape, whose dtype is the one the node's
+                    # signature carries.
                     created: CreatedBuffer = self._created_by_name(
                         plan, node.arg_created[name])
                     values.append(np.zeros(created.shape, dtype=created.dtype))
@@ -176,19 +190,17 @@ class _DevicePathMixin:
                     values.append(signature_parameters[name].default)
             warm_instance: object = instance if getattr(kernel, "_is_method", False) \
                 else None
-            if backend == "opencl":
-                # The device must travel as the device selector (the kernel
-                # launch machinery splits `backend_sel` from `device_sel`):
-                # the warm-up is what puts the compiled kernel in the cache
-                # under the right `opencl|<device>|` key, so its device and
-                # the executor's must be the same one.
-                device_obj: object = devices[opencl_index or 0]
-                device_sel: str = device_obj.name  # ty: ignore[unresolved-attribute]
-                kernel._invoke(warm_instance, tuple(values), backend, device_sel,
-                               None, None)
-                continue
-            kernel._invoke(warm_instance, tuple(values), backend, None,
-                           None, None)
+            # One prepare, no launch: `plan.entry` lands in the kernel's
+            # `_cache` at the end of the prepare phase (`_prepare_launch`),
+            # which is the fact `_has_compiled_kernel` and the executor's
+            # `_device_kernel` both read. The device key selects the device
+            # the graph launches on (the same `_resolve_device` call the
+            # real launch path makes).
+            from ..kernel.decorator.launch_plan import LaunchPlan  # noqa: PLC0415 (import cycle)
+            warm_plan: object = LaunchPlan()
+            device_sel: str = device_keys[0]
+            kernel._prepare_launch(warm_plan, warm_instance, tuple(values),
+                                   backend, device_sel, None, None, "call")
 
     def _array_param_set(self) -> set:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
