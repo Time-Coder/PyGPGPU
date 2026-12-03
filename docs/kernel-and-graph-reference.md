@@ -43,7 +43,6 @@ the reproducer on every backend.
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
-| K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
 | G-17 | S1 | graph creations | A creation's device buffer is never initialized: `np.zeros` reads uninitialized memory |
 
@@ -272,7 +271,7 @@ what was observed.
 | python int / float / bool / complex scalars | supported; out-of-range ints refused, floats overflow to inf as python's float32 does |
 | A one-element array where a scalar is used | refused |
 | Objects with attributes, `__slots__` objects | supported; attribute writes are written back |
-| A `dict` | refused on devices, accepted by python ([K-14](#k-14)) |
+| A `dict` | refused on devices, accepted by python |
 | `None` default | refused |
 | Keyword-only parameters, `*args` | refused (the parameter kind named) |
 | `gnp` arrays | supported |
@@ -291,7 +290,7 @@ what was observed.
 | `print()` | supported on cuda/opencl, refused on hip |
 | Value `return` in the loop, after the loop (launch-wide value), tuples | supported |
 | `x[-1]` | supported |
-| `x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array | refused on devices, accepted by python ([K-14](#k-14)) |
+| `x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array | refused on devices, accepted by python |
 | String literals, list comprehensions, walrus, `try`, `lambda`, nested `def` | refused |
 | Helpers (plain functions), recursion including `fib` | supported |
 | Helper with a defaulted parameter the call omits | supported (the default binds) |
@@ -334,16 +333,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-14"></a>
-### K-14 (S3) Python accepts, the device refuses
-
-`x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array, `zip(a, b)`, a
-`dict` argument, a 2-D argument for a body that indexes one axis, and an
-`assert` that is false (the device raises, as python does). These are
-documented limits: the device spells each refusal where the translator can
-carry it, and the python backend keeps running the body as written -- the
-oracle is python's, not the device's.
 
 <a id="k-17"></a>
 ### K-17 (S3) A method helper's call refuses with the receiver counted as an omitted argument
