@@ -238,6 +238,57 @@ def _refuse_a_gid_style_body(node:ast.With)->None:
         "where `@kernel(domain=\"...\")` can name the array beside the body")
 
 
+def _refuse_a_tail_local_assignment(node:ast.With)->None:
+    """A plain-name assignment after the block's last magic loop is lost tail code (K-08).
+
+    The block is translated as a kernel body, so the statements after its last magic loop
+    are the host tail -- run once, in the launch's own namespace, where a plain-name
+    assignment binds a local the caller's frame never sees. The same block reads as
+    ordinary python at the launch site, where the name WOULD bind -- so the two disagree
+    silently. The value reaches the caller through the block's `return` (delivered on the
+    object `with inline as result, ...` binds), through an array element, or through a
+    captured object's member; a bare local refuses, the same way the block already refuses
+    `nonlocal`. A tail that carries a value-returning `return` is the return machinery's
+    own namespace -- its locals are what the return reads -- so it stays allowed.
+    """
+    loops:List[ast.For] = _magic_loops(node)
+    if not loops:
+        return
+    last:ast.For = loops[-1]
+    tail:List[ast.stmt] = node.body[node.body.index(last) + 1:]
+    if not tail:
+        return
+    tail_module:ast.Module = ast.Module(body=tail, type_ignores=[])
+    if any(isinstance(child, ast.Return) and child.value is not None
+           for child in ast.walk(tail_module)):
+        return
+    # A name the block declares `global` reaches the module's own namespace -- the rebuilt
+    # function's globals dictionary is the module's own -- so a tail assignment to one is
+    # exactly what python means, and the module test pins it.
+    module_globals:set = {name for child in ast.walk(node)
+                          if isinstance(child, ast.Global)
+                          for name in child.names}
+    for child in ast.walk(tail_module):
+        name:str = ""
+        if isinstance(child, ast.Assign) and child.targets:
+            if isinstance(child.targets[0], ast.Name):
+                name = child.targets[0].id
+        elif isinstance(child, (ast.AnnAssign, ast.AugAssign)) \
+                and isinstance(child.target, ast.Name):
+            name = child.target.id
+        if not name or name in module_globals:
+            continue
+        spelling:str = ast.unparse(child)
+        raise SyntaxError(
+            f"`{spelling}` after the block's magic loop is the kernel's host tail, and the "
+            f"assignment binds a local in the launch's own namespace -- your frame never "
+            f"sees it, while python reading the same block as ordinary code would bind "
+            f"`{name}`, so the two disagree silently. Return the value instead (`with "
+            f"inline as result, kernel(...):` and `return {name}` as the tail's last "
+            f"statement delivers it on `result.value`), write it into an array element or "
+            f"a captured object's member, or compute it outside the block")
+
+
 def _bound_in_the_block(body:List[ast.stmt])->set:
     """The names the block itself binds, which are therefore not captured from the frame."""
     bound:set = set()
@@ -361,6 +412,7 @@ def capture(spec:object, inline_object:object)->InlineBlock:
     _refuse_a_nonlocal(node)
     _refuse_await_and_yield(node)
     _refuse_a_gid_style_body(node)
+    _refuse_a_tail_local_assignment(node)
     return InlineBlock(spec, node, frame, filename, captured_names(node, frame))
 
 

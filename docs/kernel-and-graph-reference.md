@@ -43,7 +43,6 @@ the reproducer on every backend.
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
-| K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 | K-14 | S3 | kernel semantics | Python accepts, the device refuses (several spellings) |
 | K-17 | S3 | kernel helpers | A method helper's call (and a descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`) refuses: the receiver is counted as an omitted argument |
@@ -317,7 +316,7 @@ what was observed.
 | One kernel called with six dtypes in turn | correct |
 | AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
 | `inline` blocks: capture, re-capture per execution, `return` via `inline as` | correct |
-| An `inline` block assigning a local after its loop | **lost** ([K-08](#k-08)) |
+| An `inline` block assigning a local after its loop | refused: the tail binds a local in the launch's own namespace, not the caller's |
 
 ## 5. `@kernel`: defects
 
@@ -334,23 +333,6 @@ negated, and converted back, losing range and precision; an int64 array goes
 through float the same way. AGENTS.md states that a `.metal` module refuses a
 wrong dtype at the call; the OpenCL path does not. The kernel also accepts
 `n = 100` over 4 elements (a handwritten kernel's own bound, by design).
-
-<a id="k-08"></a>
-### K-08 (S1) An `inline` block's local assignment never reaches the caller
-
-```python
-total = 0.0
-with inline, kernel(default_device="cuda"):
-    for i in range(out.shape[0]):
-        out[i] = 1.0
-    total = 5.0
-total       # 0.0 on cuda and on python; plain python gives 5.0
-```
-
-The block runs as a separate function, so the assignment binds its own local.
-It is consistent across backends, but it silently differs from the python the
-block is written as. It should be refused (the block already refuses
-`nonlocal`) or written back.
 
 <a id="k-13"></a>
 ### K-13 (S3) Python raises, the device returns a value
