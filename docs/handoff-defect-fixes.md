@@ -9,19 +9,33 @@ must stay green, tests cover all backends via `gpu_backend`).
 
 ## State after the second session (2026-12)
 
-Every recorded defect is FIXED except two, which stay in the doc:
+Every recorded defect is FIXED. K-17 (newly discovered in this session) is
+fixed too; only K-13 stays in the doc as a documented limit (no exception
+channel on device; no code change needed).
 
-- **K-13** — documented limit (no exception channel on device); the note is
-  in the doc, no code change needed.
-- **K-17** — NEWLY RECORDED, not fixed: a method helper's call (and a
-  descriptor's `__get__`/`__set__`, a classmethod helper, `super().method`)
-  refuses because `_bind_omitted_defaults` (added with K-10/K-11) counts the
-  callee's receiver as an omitted argument, while a method call's `args` list
-  excludes it (the receiver travels through `self_param`/`call_codes`). At
-  `be3ce50` this was 86 device failures, concentrated in the
-  classmethod/helper/descriptor/regressions test files. Fix shape: account
-  for `receiver_offset` in `_bind_omitted_defaults`'s `len(args)` comparison
-  (`device_call.py`).
+What the second session fixed, one commit each (tests on every backend):
+
+- **K-17** — FIXED: `_bind_omitted_defaults` (in
+  `translator/call_defaults.py`, beside the extracted
+  `_assemble_call_arguments`) counts the DECLARED parameters the call feeds --
+  `len(args)` plus the declared-but-separately-fed leading ones (a method
+  helper's receiver travels through `self_param`; a descriptor accessor's own
+  receiver is skipped via `leading_skips`) -- instead of the plain `len(args)`
+  that refused a method call's last supplied argument as omitted. A None
+  default (`owner=None` of a descriptor `__get__`) stays unbound instead of
+  failing `infer_ctype`. Three more halves fixed beside it: the receiver-code
+  insertion no longer fires for calls that name no receiver (a plain helper, a
+  descriptor accessor) -- 81666c6 had dropped the `self_param` guard and made
+  every such call from a method kernel one argument too long;
+  `_device_func_name` sanitizes a nested definition's full qualname chain into
+  the device name (the bare `sample` collided between `Base.sample` and
+  `Derived.sample` in one function body, so a `super().sample(...)` call
+  reached the override's own body -- infinite recursion,
+  CUDA_ERROR_ILLEGAL_ADDRESS at the first launch); and the caller's discovered
+  attributes forward in every call shape (`self_types =
+  dict(self.self_attr_types)`), which chains a class-attribute read through a
+  receiver handed to a plain helper. Pinned by
+  `tests/test_kernel_method_helpers.py`.
 
 What the second session fixed, one commit each (tests on every backend):
 
@@ -82,31 +96,33 @@ What the second session fixed, one commit each (tests on every backend):
 
 ## Commits landed (newest first)
 
-1. `3252c70` — G-10 (constants re-read per call)
-2. `162502d` — G-17 (creation buffer initialized)
-3. `7be4283` — K-14 (pinned; doc section removed)
-4. `0cd1f0c` — K-07 (pointer dtype gate)
-5. `bcaccd6` — K-08 (inline tail local refused)
-6. `b52dea8` — K-06 (header host region for real)
-7. `9dc4efe` — K-05/K-09 follow-ups (struct members, nested member targets)
-8. `2a96e23` — K-16 (documented creation refusal)
-9. `8ce82f6` — K-17 recorded (pre-existing helper-call refusal)
-10. `dfd46e9` — K-15 (host region loop-variable reads)
-11. `b59d612` — K-04 (cross-element read refused)
-12. `27548ee` — K-09 (member atomic)
-13. `950895c` — K-02/K-03/K-05 (per-item race refusals)
-14. `de2fb71` — doc: remove K-10/K-11 rows/sections
-15. `81666c6` — K-10 + K-11 (param_kinds.py, call_defaults.py)
-16. `a79e857` — K-12 + K-01 (zero-length skip, INT32 overflow refusal)
-17. `ede5acd` — G-11 + G-14 (future delivery, classmethod unwrap)
-18. `0b0ed8f` — AGENTS.md updates for G-13/15/16 + G-17
-19. `94fd707` — G-13 + G-15 + G-16 (numpy reading, file lines, causes)
-20. `3bd693a` — G-06 (per-executor launch lock)
-21. `84a5f2b` — doc: G-05 updates
-22. `b7708da` — G-05 (gnp args use the array's own device copy)
-23. `b92430b` — G-04 (bracket-vs-domain coverage)
-24. `cbb693b` — G-08 + G-03 + G-09 + G-12 (build vet)
-25. `6aeeccd` — G-01 + G-02 + G-07 (compile-only warm-up, dtype match)
+1. `ba1df42` — K-17 (method-call parameter accounting + name collision + receiver forwarding)
+2. `037a318` — handoff updated for the second session
+3. `3252c70` — G-10 (constants re-read per call)
+4. `162502d` — G-17 (creation buffer initialized)
+5. `7be4283` — K-14 (pinned; doc section removed)
+6. `0cd1f0c` — K-07 (pointer dtype gate)
+7. `bcaccd6` — K-08 (inline tail local refused)
+8. `b52dea8` — K-06 (header host region for real)
+9. `9dc4efe` — K-05/K-09 follow-ups (struct members, nested member targets)
+10. `2a96e23` — K-16 (documented creation refusal)
+11. `8ce82f6` — K-17 recorded (pre-existing helper-call refusal)
+12. `dfd46e9` — K-15 (host region loop-variable reads)
+13. `b59d612` — K-04 (cross-element read refused)
+14. `27548ee` — K-09 (member atomic)
+15. `950895c` — K-02/K-03/K-05 (per-item race refusals)
+16. `de2fb71` — doc: remove K-10/K-11 rows/sections
+17. `81666c6` — K-10 + K-11 (param_kinds.py, call_defaults.py)
+18. `a79e857` — K-12 + K-01 (zero-length skip, INT32 overflow refusal)
+19. `ede5acd` — G-11 + G-14 (future delivery, classmethod unwrap)
+20. `0b0ed8f` — AGENTS.md updates for G-13/15/16 + G-17
+21. `94fd707` — G-13 + G-15 + G-16 (numpy reading, file lines, causes)
+22. `3bd693a` — G-06 (per-executor launch lock)
+23. `84a5f2b` — doc: G-05 updates
+24. `b7708da` — G-05 (gnp args use the array's own device copy)
+25. `b92430b` — G-04 (bracket-vs-domain coverage)
+26. `cbb693b` — G-08 + G-03 + G-09 + G-12 (build vet)
+27. `6aeeccd` — G-01 + G-02 + G-07 (compile-only warm-up, dtype match)
 26. `d276e70` — initial doc commit
 
 ## Defects FIXED (rows/sections already removed from the doc)
@@ -114,13 +130,12 @@ What the second session fixed, one commit each (tests on every backend):
 G-01 G-02 G-03 G-04 G-05 G-06 G-07 G-08 G-09 G-10 G-11 G-12 G-14 G-15 G-16
 G-17
 K-01 K-02 K-03 K-04 K-05 K-06 K-07 K-08 K-09 K-10 K-11 K-12 K-14 K-15 K-16
+K-17
 
 ## Defects RECORDED, not fixed (rows/sections stay in the doc)
 
 - **K-13** is a documented limit (no exception channel on device) — the note
   is already in the doc, no code change needed.
-- **K-17** is newly recorded (the helper-call receiver counting); see the
-  fix shape above.
 
 ## CRITICAL: the scripted-edit trap
 
@@ -153,7 +168,8 @@ in the second session, both caught before anything was committed:
 - `tests/test_kernel_creation_refusal.py` (K-16),
   `tests/test_kernel_host_region_fix.py` (K-06),
   `tests/test_kernel_inline_tail.py` (K-08),
-  `tests/test_kernel_device_refusals.py` (K-14).
+  `tests/test_kernel_device_refusals.py` (K-14),
+  `tests/test_kernel_method_helpers.py` (K-17).
 - Tests UPDATED to the refused shape (the guarded member store):
   `tests/test_kernel_generated_layout.py`,
   `tests/test_blackbox_usage_round2.py`,
