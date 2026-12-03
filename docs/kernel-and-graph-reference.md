@@ -11,9 +11,10 @@ row was observed on real devices, not inferred from the code:
 | opencl | pocl CPU device | `cl_khr_command_buffer` 0.9.4 |
 | python | the interpreter backend | the oracle every device must agree with |
 
-Tested at commit `8e47a79`. Each defect has an ID (`G-` for `@graph`, `K-` for
-`@kernel`), a severity, a minimal reproducer, what python does, what the device
-does, and the suspected cause where the code makes it clear. Severity:
+Measured at commit `8e47a79`; the fixes were verified at `7752a49`. Each
+defect has an ID (`G-` for `@graph`, `K-` for `@kernel`), a severity, a
+minimal reproducer, what python does, what the device does, and the suspected
+cause where the code makes it clear. Severity:
 
 - **S1 wrong result**: the call returns normally and the numbers are wrong.
 - **S2 side effect then error**: the call raises, but only after changing the
@@ -24,8 +25,11 @@ does, and the suspected cause where the code makes it clear. Severity:
 - **S4 misleading message**: the refusal is correct but the message names the
   wrong cause or position.
 
-The defects are recorded, not fixed. Each fix should come with a test that runs
-the reproducer on every backend.
+This document records the writing inventory below and the defects that still
+stand. A defect whose fix landed is pinned by the tests that run its
+reproducer on every backend (`tests/test_graph_defects/`,
+`tests/test_kernel_race_refusals/`), and its row is removed from this
+document -- only a limit no code can lift stays recorded.
 
 ## Contents
 
