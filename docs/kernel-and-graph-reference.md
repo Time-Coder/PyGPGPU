@@ -42,7 +42,6 @@ the reproducer on every backend.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-10 | S3 | graph constants | Module constants are frozen on the device and re-read by the oracle |
-| K-06 | S1 | kernel host region | A write to an input above the loop is lost on the device |
 | K-07 | S1 | kernel_import | A pointer argument of the wrong dtype is converted silently, losing precision |
 | K-08 | S1 | inline block | A local assigned after the loop in a block never reaches the caller |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
@@ -321,21 +320,6 @@ what was observed.
 | An `inline` block assigning a local after its loop | **lost** ([K-08](#k-08)) |
 
 ## 5. `@kernel`: defects
-
-<a id="k-06"></a>
-### K-06 (S1) A write to an input above the loop is lost on the device
-
-```python
-@kernel
-def k(x, out):
-    x[0] = 10.0
-    for i in range(out.shape[0]):
-        out[i] = x[i]
-
-# x = ones(4):  python out [10 1 1 1]   device out [1 1 1 1]
-```
-
-The host region runs on the caller's array, but the upload happens before it.
 
 <a id="k-07"></a>
 ### K-07 (S1) `kernel_import`: a wrong-dtype pointer argument converts silently

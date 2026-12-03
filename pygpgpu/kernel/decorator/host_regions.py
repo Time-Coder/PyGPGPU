@@ -187,10 +187,9 @@ def _host_region_values(func:object,
             if not _is_array_pointer_assignment(statement)]
     outer_names:Set[str] = _outer_scope_names(func)
     built:Set[str] = set(created_names or ())
-    statements:List[object] = list(_outside_loops(body, params))
-    statements = [statement for statement in statements
-                  if _assigned_name_of(statement) not in outer_names
-                  and _assigned_name_of(statement) not in built]
+    outside:List[object] = [statement for statement in _outside_loops(body, params)
+                            if _assigned_name_of(statement) not in outer_names
+                            and _assigned_name_of(statement) not in built]
     # The tail after the **last** magic loop, with any `return` left out: it is host work, and
     # a name it binds (`rest = helper()` after the loop) has to reach the host that runs it.
     # `_magic_loop_end` answers the end of the *first* magic loop, because it is written for a
@@ -207,39 +206,46 @@ def _host_region_values(func:object,
                          if not isinstance(statement, ast.Return)
                          and _assigned_name_of(statement) not in outer_names
                          and _assigned_name_of(statement) not in built]
-    statements.extend(tail)
-    if not statements:
+    # The statements BEFORE the first magic loop are the one host region with **no second
+    # run**: the statements between two magic loops run again for real between the passes,
+    # and the tail runs again after the launch, so both keep discovery copies. The header's
+    # stores have no later run to apply them -- the launch's upload would carry the bytes
+    # the store was meant to change, and the caller's array would never see the write
+    # python makes (K-06). The header therefore runs on the caller's own objects, below;
+    # the rest stays on copies.
+    body_index:Dict[int, int] = {id(statement): index
+                                 for index, statement in enumerate(body)}
+    first_loop:int = min((body_index[id(statement)] for statement in body
+                          if isinstance(statement, ast.For)
+                          and _is_magic_loop_stmt(statement, params)), default=len(body))
+    header:List[object] = [statement for statement in outside
+                           if body_index[id(statement)] < first_loop]
+    rest:List[object] = [statement for statement in outside
+                         if body_index[id(statement)] >= first_loop]
+    rest.extend(tail)
+    if not header and not rest:
         return values, executed
 
-    globalns:Dict[str, object] = dict(func.__globals__)
-    # A global array the region mutates must not be the module's own: the discovery run
-    # would apply the store, and the launch's own run would apply it again.
-    loaded:Set[str] = {node.id for statement in statements
-                       for node in ast.walk(statement)
-                       if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
-    for name in loaded:
-        if isinstance(globalns.get(name), np.ndarray):
-            globalns[name] = _isolated(globalns[name])
-    localns:Dict[str, object] = {}
+    # --- the header, for real ---------------------------------------------------------
+    real_globalns:Dict[str, object] = dict(func.__globals__)
+    real_localns:Dict[str, object] = {}
     for arg_name, value in zip(_positional_argument_names(func), args or ()):
-        localns[arg_name] = _isolated(value)
+        real_localns[arg_name] = value
     receiver:str = _receiver_name(func)
     if receiver and instance is not None:
-        localns[receiver] = instance
+        real_localns[receiver] = instance
     for name, cell in zip(func.__code__.co_freevars, func.__closure__ or ()):
         try:
-            localns[name] = _isolated(cell.cell_contents)
+            real_localns[name] = cell.cell_contents
         except ValueError:
             pass
-
-    for statement in statements:
-        # One `exec` per statement, so an `import` binds its module and a nested block runs
-        # its own statements; the region is a run of statements in body order sharing one
-        # namespace, exactly like a function body.
+    for statement in header:
+        # One `exec` per statement, exactly like the discovery loop below: the region is a
+        # run of statements in body order sharing one namespace.
         try:
             module:ast.Module = ast.Module(body=[statement], type_ignores=[])
             exec(compile(module, "<kernel host region>", "exec"),  # noqa: S102 - the kernel source itself
-                 globalns, localns)
+                 real_globalns, real_localns)
         except Exception:
             # The host cannot run it, so it is not host work: the translator keeps it and
             # reports its own refusal if it is not device code either.
@@ -248,6 +254,56 @@ def _host_region_values(func:object,
         if lineno:
             executed.append(lineno)
         target:Optional[str] = _assigned_name_of(statement)
+        if target is not None and target in real_localns:
+            values[target] = real_localns[target]
+        elif isinstance(statement, ast.Assign) and len(statement.targets) == 1 \
+                and isinstance(statement.targets[0], ast.Tuple):
+            # `lo, hi = bounds(1)`: each unpacked name is a value of its own.
+            for element in statement.targets[0].elts:
+                if isinstance(element, ast.Name) and element.id in real_localns:
+                    values[element.id] = real_localns[element.id]
+
+    # --- the gaps and the tail, on copies ---------------------------------------------
+    globalns:Dict[str, object] = dict(func.__globals__)
+    # A global array the region mutates must not be the module's own: the discovery run
+    # would apply the store, and the launch's own run would apply it again.
+    loaded:Set[str] = {node.id for statement in rest
+                       for node in ast.walk(statement)
+                       if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    for name in loaded:
+        if isinstance(globalns.get(name), np.ndarray):
+            globalns[name] = _isolated(globalns[name])
+    localns:Dict[str, object] = {}
+    for arg_name, value in zip(_positional_argument_names(func), args or ()):
+        localns[arg_name] = _isolated(value)
+    if receiver and instance is not None:
+        localns[receiver] = _isolated(instance)
+    for name, cell in zip(func.__code__.co_freevars, func.__closure__ or ()):
+        try:
+            localns[name] = _isolated(cell.cell_contents)
+        except ValueError:
+            pass
+    # A gap statement may read a value the header bound (`mid = np.zeros(n)` between two
+    # loops): the copies see the header's bound values, though not its stores -- those the
+    # real between-passes run reapplies.
+    localns.update({name: _isolated(value) for name, value in values.items()
+                    if name not in localns})
+    for statement in rest:
+        # One `exec` per statement, so an `import` binds its module and a nested block runs
+        # its own statements; the region is a run of statements in body order sharing one
+        # namespace, exactly like a function body.
+        try:
+            module = ast.Module(body=[statement], type_ignores=[])
+            exec(compile(module, "<kernel host region>", "exec"),  # noqa: S102 - the kernel source itself
+                 globalns, localns)
+        except Exception:
+            # The host cannot run it, so it is not host work: the translator keeps it and
+            # reports its own refusal if it is not device code either.
+            continue
+        lineno = int(getattr(statement, "lineno", 0) or 0)
+        if lineno:
+            executed.append(lineno)
+        target = _assigned_name_of(statement)
         if target is not None and target in localns:
             values[target] = localns[target]
         elif isinstance(statement, ast.Assign) and len(statement.targets) == 1 \
