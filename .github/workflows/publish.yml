@@ -1,0 +1,63 @@
+# Build the release artifacts and publish them to PyPI.
+#
+# PyGPGPU is pure Python (its PyPI wheel is py3-none-any -- one artifact serves every
+# platform and interpreter from 3.7 up), so there is no per-platform matrix here: one
+# runner builds the wheel and the sdist, and Trusted Publishing uploads both. The
+# per-platform matrix machinery lives in the tree-sitter grammar packages this package
+# depends on (tree-sitter-metal/-opencl/-cuda37), whose extensions genuinely need it.
+#
+# The tag is the release. `workflow_dispatch` builds and keeps the artifacts without
+# publishing, so a packaging problem is found before the tag exists.
+#
+# One-time setup, on pypi.org under pygpgpu's Publishing settings: add this repository
+# with workflow `publish.yml`, environment `pypi`. The `pypi` environment is created by
+# the first run of this workflow; adding a required reviewer to it (repo Settings ->
+# Environments -> pypi) turns every later release into one approval click, if wanted.
+#
+# Release order matters across repositories: this package imports pygf at startup and
+# requires a minimum pygf version, so when a release needs a pygf feature, publish
+# pygf's tag FIRST, then this one.
+
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: wheel + sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the wheel and the sdist
+        run: |
+          python -m pip install build
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      # The one permission Trusted Publishing needs: mint the token from the job's
+      # own OIDC identity. No PyPI token is stored in the repository.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the wheel and the sdist
+        uses: pypa/gh-action-pypi-publish@release/v1
