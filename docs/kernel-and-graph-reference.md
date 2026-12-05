@@ -52,7 +52,6 @@ document -- only a limit no code can lift stays recorded.
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
-| K-24 | S3 | vector compare | `a == b` on vectors in a ternary or `if` reaches the device compiler and fails there |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-27 | S3 | narrowing | `255 * color.r` stored into uint8: python raises `OverflowError`, the device clamps. Decided: fix the python backend |
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
@@ -397,7 +396,7 @@ what was observed.
 | `print()` | supported on cuda/opencl, refused on hip |
 | Value `return` in the loop, after the loop (launch-wide value), tuples | supported |
 | `return float3(...)` built in the body | supported on every backend |
-| A vector compared in a ternary or `if` (`if a == b:`) | fails in every device compiler ([K-24](#k-24)); `c = a < b; c.x` works |
+| A vector compared in a ternary or `if` (`if a == b:`) | refused at translation, naming the component read or a component-wise test; `c = a < b; c.x` works |
 | A vector component stored into a vector ARRAY element (`points[i].x = v`) | supported on devices; the python backend drops the write |
 | `x << k`, `x >> k` with a count at or past the width | one answer on every backend: `0` for `<<`, the sign fill for `>>` |
 | `x[-1]` | supported |
@@ -521,29 +520,6 @@ Suspected cause: the synthesized method takes its receiver as a plain
 while the object argument is a `__global` pointer -- and OpenCL enforces the
 spaces, unlike CUDA. `self.method(...)` on a RECEIVER compiles (it spells the
 space), so only a method of an object ARGUMENT is affected.
-
-<a id="k-24"></a>
-### K-24 (S3) Comparing vectors in a condition reaches the device compiler
-
-```python
-@kernel
-def vec_eq_if(out):
-    for i in range(1):
-        a = float3(1, 2, 3)
-        b = float3(1, 2, 3)
-        if a == b:            # the same with a ternary, and with `<` in an `if`
-            out[0] = 1.0
-```
-
-The python backend answers `[1.0]` (a vector compare is component-wise, and the
-`int3` result is truthy). Every device backend fails in the COMPILER, with the
-generated source named and no translation-time message: cuda reports
-`error: expression must have bool type (or be convertible to bool)`, hip
-`HIP compilation failed`, and both OpenCL runtimes a `CompileError`. Reading a
-component of the compare (`c = a < b; c.x`) works on every backend, so only the
-vector used directly as a condition is affected. Suspected cause: the compare
-emits the C comparison, which is not defined for a structure type, and the
-translator has no `_truth_of` case for it.
 
 <a id="k-25"></a>
 ### K-25 (S3) A local assigned in one branch and read unconditionally

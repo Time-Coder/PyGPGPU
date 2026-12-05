@@ -22,6 +22,9 @@ from .receivers import (
 from .predicates import (
     promote,
 )
+from .vectors import (
+    is_vec,
+)
 from .type_map import (
     _check_integer_fits,
 )
@@ -331,6 +334,7 @@ class _ExpressionsMixin:
                 parts.append(self._truth_of(operand_code, operand_t, operand))
             return f"({join.join(parts)})"
         code, t = self._visit_expression(node)
+        self._refuse_vector_condition(t, node)
         dtype:Optional[np.dtype] = self._complex_dtype_of(t)
         if dtype is None:
             truth:Optional[str] = self._magic_truth_code(code, t, node)
@@ -340,6 +344,32 @@ class _ExpressionsMixin:
         self._require_complex(dtype)
         kind:str = self._complex_side(t, dtype)
         return (f"({kind}_equal({code}, {kind}_from_real(0)) == 0)")
+
+
+    def _refuse_vector_condition(self, t:object, node:ast.AST)->None:
+        """Refuse a vector used directly as a condition -- the truth is always true.
+
+        A vector comparison is component-wise, so `a == b` answers an `int3`, and a vector
+        has no `__bool__` of its own: python falls back to `__len__`, and a vector's length
+        is its component count, which is never zero. So `if a == b:` and `if a != b:` are
+        BOTH always true on the oracle -- the condition cannot discriminate, and a device
+        spelling of "always true" would be implementing a bug. Emitting the C comparison on a
+        structure type instead reached the device compiler with no translation-time message
+        (K-24).
+
+        This is what Taichi and Warp do too: neither lets a vector be a condition, and both
+        require an explicit reduction -- Taichi's `Vector` carries `.all()` / `.any()` for
+        exactly that reason. The message names the reduction a body can write today.
+        """
+        if not is_vec(t):
+            return
+        self._error(
+            f"a {t} value cannot be used as a condition: a vector comparison is "
+            f"component-wise, and a vector has no truth of its own -- python falls back to "
+            f"its length, which is never zero, so `a == b` and `a != b` are BOTH always "
+            f"true and the condition can never discriminate. Reduce it explicitly instead: "
+            f"read the component you mean (`c = a == b; if c.x:`), or test the operands "
+            f"component-wise (`if a.x == b.x and a.y == b.y:`)", node)
 
 
     def _truth_of(self, code:str, t:object, node:Optional[ast.AST]=None)->str:
@@ -356,6 +386,7 @@ class _ExpressionsMixin:
         but noisy, and this keeps the emitted text readable.
         """
         dtype:Optional[np.dtype] = self._complex_dtype_of(t)
+        self._refuse_vector_condition(t, node)
         if dtype is not None:
             self._require_complex(dtype)
             kind:str = self._complex_side(t, dtype)
