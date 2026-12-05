@@ -62,7 +62,6 @@ document -- only a limit no code can lift stays recorded.
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-30 | S3 | loop index | Rebinding the magic loop's own index reaches the device compiler: `expression must be a modifiable lvalue` |
-| K-31 | S1 | autodiff | `k.grad(loss="out")` on an ELEMENT-WISE loss answers an all-zero gradient on every backend, the python oracle included. Decided: a per-index seed |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
 | K-33 | S3 | structures | `np.array([Pair(...), ...], dtype=Pair)` builds a (3, 2) array, not a struct array: every device refuses it, python raises |
 | K-34 | S3 | records | `rec[i].i` on a numpy record array works on every device and raises `AttributeError` on the python backend |
@@ -855,73 +854,6 @@ name works too (`j = i; out[j] = ...`); only assigning to the index itself
 breaks. The refusal vocabulary already has the right message for a neighbouring
 case ("the magic loop variable read after the loop" is refused with the reason);
 this one has none.
-
-<a id="k-31"></a>
-### K-31 (S1) `k.grad(loss="out")` on an element-wise loss answers an all-zero gradient
-
-```python
-@kernel
-def sumsq(x, out):
-    for i in range(out.shape[0]):
-        out[i] = x[i] * x[i]
-    return out
-
-grads = sumsq.grad(loss="out", wrt=["x"])(x, np.zeros(4, dtype=np.float32))
-```
-
-| Backend | `grads[0]` for `x = [0.5, 1.0, -1.5, 2.0]` | expected `2x` |
-|---|---|---|
-| python, cuda, hip, NVIDIA OpenCL, AMD OpenCL | `[0.0, 0.0, 0.0, 0.0]` | `[1.0, 2.0, -3.0, 4.0]` |
-
-The forward pass is right (`out = [0.25, 1.0, 2.25, 4.0]`) and the call returns
-normally, so a training loop reads "a gradient of zero" as a converged model. It
-is the same on EVERY backend including the python oracle, so this is the AD
-transform itself and not a code generator: `loss="out"` seeds the cotangent into
-slot 0 of the named buffer, and an element-wise loss's contributions never reach
-it. Measured, spelling by spelling:
-
-| Spelling | `grads[0]` |
-|---|---|
-| `loss="out"` with `out` element-wise (`out[i] = ...`) | all zero |
-| `loss="out"` with a 1-element `out` the kernel never accumulates into | all zero |
-| `loss="out"` with `out[0] += x[i]*x[i]` (a real scalar slot) | `[1.0, 2.0, -3.0, 4.0]` correct |
-| `loss="return"` on a carried scalar | `[1.0, 2.0, -3.0, 4.0]` correct |
-| `Tape().backward(out)` over one launch of the element-wise form | all zero |
-| `out` pre-filled with 1.0, or 7.0, before the call | all zero -- the form does not read a seed the caller left in the buffer |
-
-So the two spellings that work are a carried scalar (`loss="return"`) and a
-one-slot accumulator the kernel writes with `+=`; the element-wise spelling the
-form accepts answers zero.
-
-DECIDED (K-31): the form TRULY SUPPORTS an element-wise loss -- the seed lands
-per index on the cotangent array of the named buffer, so `out[i] = f(x[i])`
-with `loss="out"` answers `df/dx[i]` for every element. It is a fix of the
-form, not a refusal: the element-wise loss is the most ordinary spelling of a
-loss (one value per sample) and the forward pass already gets it right. What
-the change has to carry:
-
-1. **Every backend, the python backend included.** The zero is the oracle's
-   too (`[0, 0, 0, 0]` on `["python"]`), so this is the transform and no device
-   can be blamed; the fix is verified by the oracle agreeing with the device,
-   not by a device agreeing with the oracle.
-2. **`Tape` takes the same path** (`Tape().backward(out)` answered all zero over
-   one launch of the element-wise form), and it seeds `ones` into the loss's
-   cotangent buffer itself -- the per-index landing is what makes that seed
-   reach the gradient.
-3. **The two working spellings must not change:** `loss="return"` on a carried
-   scalar and `loss="out"` on a one-slot accumulator both answered
-   `[1.0, 2.0, -3.0, 4.0]`, and a one-element loss buffer must keep reading as
-   the scalar it is.
-4. **A value the caller left in the loss buffer is ignored today** (measured:
-   pre-filling `out` with 1.0 or with 7.0 changed nothing). Open point for the
-   maintainer, not settled by this row: with a per-index seed, does a
-   caller-supplied value in the loss buffer become per-element WEIGHTS, or does
-   the form keep deciding the seed itself (ones, the derivative of `sum(out)`)
-   and ignore what the buffer held?
-5. `jvp` is unaffected in principle (`poly.jvp(wrt=, tangent=)`) but refused
-   this shape with "the body returns nothing, and no `out=` was named", which is
-   the wrong cause for a body that writes `out` and returns it -- a separate
-   message defect that sits beside this one.
 
 <a id="k-32"></a>
 ### K-32 (S3) The python backend's shared buffer is per work item

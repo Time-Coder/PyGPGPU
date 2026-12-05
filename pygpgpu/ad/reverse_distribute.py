@@ -83,11 +83,13 @@ class _DistributeMixin:
                       saved:Dict[str, str])->List[ast.stmt]:
         """The adjoint of `out[i] = E`: distribute the element's cotangent onto E."""
         cot:Optional[OutCotangent] = self.cot_of_out
-        if cot is None:
-            return []
         root:Optional[str] = _root_name(target.value)
         if root is None:
             root = member_root_name(target.value)
+        if cot is None:
+            # No `out=` cotangent: the store may still be the loss's own element-wise
+            # spelling, `loss[i] = E`, which is the element-wise form's seed sink (K-31).
+            return self._reverse_loss_store(target, root, value, saved)
         if root != cot.out_param:
             # The store lands somewhere the cotangent does not flow from (a member, a
             # different array): _check_scanned refuses every legal-looking case, and
@@ -97,6 +99,36 @@ class _DistributeMixin:
                 f"(`{cot.out_param}`): member stores have no gradient slot in the fused "
                 f"form -- pass the member as its own array argument", target)
         incoming:ast.expr = cot(copied(target.slice))
+        replaced:ast.expr = self._substituted(value, saved)
+        self.pending = []
+        self._current_saves = dict(saved)
+        contributions:List[Contribution] = self.distribute(replaced, incoming)
+        return self.pending + self._commit(contributions, reset_target=None)
+
+    def _reverse_loss_store(self, target:ast.Subscript, root:Optional[str],
+                            value:ast.expr, saved:Dict[str, str])->List[ast.stmt]:
+        """The adjoint of the loss's own element-wise store, `loss[i] = E`.
+
+        The element-wise loss is the most ordinary spelling of a loss (one value per
+        sample), and it is what `loss="out"` names. Its cotangent is PER INDEX: each
+        element of `out` is its own term of `sum(out)`, so each work item distributes its
+        own seed onto the expression it wrote. The fused walk used to answer nothing here
+        -- every contribution was dropped and the gradient came back all zero on every
+        backend including the oracle, which a training loop reads as a converged model
+        (K-31).
+
+        The seed is `1.0` for `k.grad` (the loss is `sum(out)`), the caller's per-element
+        weight for a tape's `SEED_COT` (`ones_like(loss)` by default, which the tape seeds
+        into the cotangent buffer the same way). A caller-supplied value in the loss's
+        PRIMAL buffer is never read as a seed: `loss="out"` means `d(sum(out))/dx`, and
+        per-element weights have their own spelling (`vjp` / `pullback(weight)`), which is
+        what Taichi and Warp both do -- Warp overwrites the loss adjoint with 1.0 and takes
+        weights through a separate `grads=` mapping; Taichi's tape requires a 0-D loss and
+        makes the caller set the weights explicitly for `kernel.grad()`.
+        """
+        if root is None or self.loss_name is None or root != self.loss_name:
+            return []
+        incoming:ast.expr = self._seed_expr(target.slice)
         replaced:ast.expr = self._substituted(value, saved)
         self.pending = []
         self._current_saves = dict(saved)
