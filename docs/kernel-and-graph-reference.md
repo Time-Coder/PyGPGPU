@@ -54,7 +54,6 @@ document -- only a limit no code can lift stays recorded.
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
 | K-24 | S3 | vector compare | `a == b` on vectors in a ternary or `if` reaches the device compiler and fails there |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
-| K-26 | S4 | selectors | `k["typo"]` is read as a device NAME: "no cuda device matches 'typo'" |
 | K-27 | S3 | narrowing | `255 * color.r` stored into uint8: python raises `OverflowError`, the device clamps. Decided: fix the python backend |
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
@@ -428,7 +427,7 @@ what was observed.
 | `launch()`, `await`, two launches writing one array, multi-pass `launch()` | correct |
 | A work-size bracket of `0`, negative, or past 2**31 | refused with the reason named |
 | A bracket smaller than the loop's domain | refused; a larger one runs |
-| An unknown BACKEND spelling (`k["cuuda"]`) | refused, but read as a device name of the default backend ([K-26](#k-26)) |
+| An unknown BACKEND spelling (`k["cuuda"]`) | refused, and the message says it is not a backend name either |
 | One kernel called from 8 threads | correct on every backend and every device: each thread's output is its own |
 | One kernel called with six dtypes in turn | correct |
 | AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
@@ -607,25 +606,6 @@ value comes from an earlier iteration of the SAME work item (B, C). (2) G
 widens the user-visible rule: "give the variable a value above the loop" does
 not make a device match python either, so the message must say what does --
 assign in an `else`, or compute the value without a conditional.
-
-<a id="k-26"></a>
-### K-26 (S4) `k["typo"]` is read as a device name
-
-```python
-k["nosuch"](x, out)     # ValueError: no cuda device matches 'nosuch'; available: NVIDIA GeForce RTX 4070 ...
-k["cpu"](x, out)        # ValueError: no cuda device matches 'cpu'; ...
-k["cuuda"](x, out)      # the same
-```
-
-A misspelled backend is a common mistake, and the message names the DEFAULT
-backend's device list, not the spelling: it says no cuda device is called
-`cuuda`, and it does so on a machine where `cuda` was never asked for. The
-refusal is right (nothing matches); the cause is not named. Suspected cause:
-`_parse_selector` falls back to "the whole string is a device identifier" for
-any string that is not a backend alias, and the device lookup then runs against
-the default backend. A bare device name IS a documented spelling
-(`k["opencl:gfx1036"]`, `k["gfx1036"]`), so the fallback cannot go away; what is
-missing is a word in the message that no BACKEND is spelled that way.
 
 <a id="k-27"></a>
 ### K-27 (S3) A float that exceeds an integer slot: python raises, the device clamps

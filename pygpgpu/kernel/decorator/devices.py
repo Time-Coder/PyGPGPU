@@ -445,8 +445,19 @@ def _resolve_device(backend:str, device_sel:Optional[str])->Tuple[object, str]:
 
     matches:List[object] = [d for d in devices if _device_match_keys(sel, d)]
     if not matches:
+        # A misspelled BACKEND reaches here as a device name, because a bare device name is
+        # a documented spelling (`k["opencl:gfx1036"]`, `k["gfx1036"]`) and the selector
+        # parser falls back to reading the whole string as one. The refusal is right -- nothing
+        # matches -- but saying "no cuda device matches 'cuuda'" on a machine that never asked
+        # for cuda names the wrong cause, so the message says what a backend is spelled like
+        # and which one this launch was resolving against (K-26).
         raise ValueError(
-            f"no {backend} device matches '{device_sel}'; available: " + ", ".join(d.name for d in devices))
+            f"no {backend} device matches '{device_sel}'; available: "
+            + ", ".join(d.name for d in devices)
+            + f". '{device_sel}' is not a backend name either (a backend is one of "
+            + ", ".join(DEFAULT_BACKEND_ORDER)
+            + f"); it was read as a device name of '{backend}', which is what this launch "
+              f"was resolving against. Check the spelling of both.")
     if index >= len(matches):
         raise ValueError(f"device match index {index} out of range for '{sel}' ({len(matches)} matches)")
     return matches[index], matches[index].name
