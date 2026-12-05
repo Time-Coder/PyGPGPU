@@ -193,22 +193,26 @@ them, the way a plain `@kernel` call does.
 ## 3. `@graph`: defects
 
 <a id="g-19"></a>
-### G-19 (S4) `k["cuda"][(n,)](...)` refuses as "one work-size bracket"
+### G-19 (S4) `k["cuda"][(1, 4)](...)` refuses with the selector named
 
 | Spelling | Message given | Actual cause |
 |---|---|---|
-| `copy["cuda"][(4,)](x, out)` | "a kernel call carries one work-size bracket" | the inner bracket is a device selector, not a second work size |
-| `copy["cuda"][(4,)].launch(x, out)` | the same | the same |
-| `copy[(4,)]["cuda"](x, out)` | "a graph body cannot select a backend" | correct |
+| `copy["cuda"][(1, 4)](x, out)` | "a graph body cannot select a backend" | the first bracket is the device selector; the second names the launch |
+| `copy["cuda"][(1, 4)].launch(x, out)` | the same | the same |
+| `copy[(1, 4)]["cuda"](x, out)` | "a graph body cannot select a backend" | correct (the second bracket is the selector) |
 | `copy["cuda"](x, out)` | "a graph body cannot select a backend" | correct |
 
-The refusal itself is right -- a graph body cannot select a backend ([2.2](#22-callees))
--- but the double-bracket spelling reports two work sizes. `_resolve_callee` takes
-the outer subscript as the work size and refuses any second subscript without
-classifying it, where `@kernel`'s nested launch peels every bracket and separates
-a string selector from a work size (`translator/nested_launch.py`). The message is
-the same one a genuinely doubled work-size bracket gets, so the two spellings are
-indistinguishable.## 4. `@kernel`: what a body may contain
+The refusal itself is right -- a graph body cannot select a backend
+([2.2](#22-callees)) -- but the double-bracket spelling used to report "a
+kernel call carries one work-size bracket", the same message a genuinely
+doubled work-size bracket gets, so the two spellings were
+indistinguishable. The call now classifies the second bracket: a string is
+a backend/device re-selection and refuses with its own cause named;
+anything else refuses with "a graph body already selected '<backend>' --
+a graph has no work size of its own" (`graph/call_forms.py`'s
+`_GraphCall.__getitem__`).
+
+## 4. `@kernel`: what a body may contain
 
 A `@kernel` body has three regions. Statements above the first magic loop and
 after the last one run once on the host; the magic loop body runs once per work
