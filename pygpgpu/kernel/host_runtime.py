@@ -120,11 +120,22 @@ def atomic_in_place(array: "np.ndarray[Any, Any]",
     declared rank. Indexing a multi-dimensional array directly would address axis 0
     instead, so the buffer is flattened first -- and, being a view of a contiguous array,
     the write still lands in the caller's data.
+
+    A NEGATIVE offset is dropped, which is what every device does: the emitted device code
+    indexes the raw buffer, so a negative offset there lands in whatever the allocator put
+    before the buffer and the store is simply lost. Letting numpy answer instead wrote
+    through its wrap-around into the bytes BEFORE the caller's view -- `atomic_add(bins,
+    -2, 1)` on an 8-element view of a 24-element buffer modified `big[14]`, data the caller
+    never handed to the kernel (K-20). The interpreter must not corrupt memory the device
+    would leave alone; a zero is returned so a caller reading the previous value gets a
+    number rather than an exception the device never raises.
     """
     store: object = array
     if getattr(array, "ndim", 1) > 1:
         store = array.reshape(-1)
     position: int = _flat_position(array, index)
+    if position < 0:
+        return 0
     previous: object = store[position]
     store[position] = apply(previous)
     return previous

@@ -22,6 +22,10 @@ from .predicates import (
     is_int,
     is_ptr,
 )
+from .bounds import (
+    out_of_range_reason,
+    provable_extent,
+)
 from .walk import (
     _constant_int_of,
 )
@@ -332,9 +336,23 @@ class _TargetsMixin:
         is an out-of-range index by python's own rules -- `a[k]` with a negative `k` is the
         same kind of mistake as `a[100]` on a short array, which the device has never
         bounds-checked either.
+
+        A *literal* index is a different matter: when the extent is a number this launch
+        already knows (a body-created array's constant shape, a work-group buffer's declared
+        shape, a baked shape), the access is provably past the end and is refused here with
+        both numbers, rather than reaching the device as a write into whatever the allocator
+        placed next door (K-20). That costs nothing at run time, which is why Taichi and Warp
+        both decline to check anything more: an out-of-range index is the caller's own bug,
+        and a guard on every access would charge every kernel for it.
         """
         constant:Optional[int] = _constant_int_of(node)
-        if constant is None or constant >= 0:
+        if constant is None:
+            return code
+        # Both signs are checked: a negative index inside `[-extent, -1]` is python's
+        # from-the-end spelling and folds below, while one PAST the start has no element to
+        # name -- the fold would clamp it to slot 0 and answer a number python never defined.
+        self._refuse_provably_out_of_range(constant, target, dim, literal_extent, node)
+        if constant >= 0:
             return code
         extent:Optional[str] = None
         if literal_extent is not None:
@@ -352,20 +370,39 @@ class _TargetsMixin:
         # raises IndexError, and no work item can raise it, so the offset is clamped.
         needed:int = -constant
         return f"((({extent}) - {needed} >= 0) ? (({extent}) - {needed}) : 0)"
-        if constant is not None:
-            if constant >= 0:
-                return code
-            if extent is None:
-                self._error(
-                    "a negative index needs the array's extent to count from the end, and "
-                    "the array this index addresses is not known here", node)
-            # `extent - n` is python's answer. If the array is shorter than the index python
-            # raises IndexError, and no work item can raise it, so the offset is clamped.
-            needed:int = -constant
-            return f"((({extent}) - {needed} >= 0) ? (({extent}) - {needed}) : 0)"
+
+    def _refuse_provably_out_of_range(self, constant:int, target:Optional[ast.expr],
+                                      dim:int, literal_extent:Optional[int],
+                                      node:ast.expr)->None:
+        """Refuse a literal index this launch can prove is outside its buffer.
+
+        The extent has to be a NUMBER: `literal_extent` is the one a work-group buffer
+        carries, and a binding's own declared shape is the other. A parameter array's extent
+        is a launch value, so nothing can be proven and the index is left to the caller's
+        own bounds -- which is the same position Taichi and Warp take, and the reason no
+        per-access guard is emitted.
+        """
+        extent:Optional[int] = literal_extent
+        name:str = "the array"
+        # Only a plain NAME is resolved: a member (`bag.values`) or a subscript reaches this
+        # method too, and `_array_name` refuses the shapes it cannot resolve -- calling it
+        # here would turn a legal store into "unsupported array expression". The extents
+        # that can be proven all hang off a name (`bodyarr`, a block-local declaration), and a
+        # per-group slice arrives with its `literal_extent` already in hand.
+        if extent is None and isinstance(target, ast.Name):
+            array_name:str = target.id
+            name = array_name
+            binding:object = self._lookup(array_name)
+            extent = provable_extent(binding, dim)
         if extent is None:
-            return f"((({code}) >= 0) ? ({code}) : 0)"
-        return f"((({code}) >= 0) ? ({code}) : (({code}) + ({extent})))"
+            return
+        reason:Optional[str] = out_of_range_reason(constant, extent, name)
+        if reason is not None:
+            self._error(
+                f"{reason}. The device has no bounds check, so this would write into "
+                f"whatever memory sits next to the buffer and return normally; an index "
+                f"the launch cannot prove wrong is left to your own bounds (a data-driven "
+                f"index like `bins[image[i]]` is the caller's responsibility)", node)
 
 
     def _work_group_shape(self, node:ast.expr)->Optional[Tuple[int, ...]]:

@@ -50,7 +50,6 @@ document -- only a limit no code can lift stays recorded.
 | G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
-| K-20 | S1 | bounds | An atomic index past the end of its buffer writes to unknown device memory and returns normally |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
 | K-23 | S3 | vector return | `return float3(...)` raises an internal `AttributeError` on cuda |
@@ -354,8 +353,8 @@ what was observed.
 | `total += x[i]`, read after the loop | supported: a shared slot updated atomically |
 | `total = total + x[i]`, `prod *= x[i]`, a max via `if` | refused with "one location shared by every work item" |
 | `out[idx[i]] += 1` (int or float) | supported: atomic |
-| `out[idx[i]] += 1` with an index PAST the end of `out` | python raises `IndexError`; every device writes to unknown device memory and returns ([K-20](#k-20)) |
-| `out[idx[i]] += 1` with a NEGATIVE index | every device drops the write; the python backend writes into the bytes BEFORE a view ([K-20](#k-20)) |
+| `out[idx[i]] += 1` with an index PAST the end of `out` | python raises `IndexError`; every device writes to unknown device memory and returns. A *literal* index the launch can prove wrong is refused at translation; a data-driven one is the caller's bounds |
+| `out[idx[i]] += 1` with a NEGATIVE index | every backend drops the write, the python one included |
 | `out[idx[i]] *= 2` | refused |
 | A scalar rebound in the loop (`v = v * 2`) | refused: per-item is silent, the shared slot is the spelling |
 | A running value read inside the loop (`out[i] = acc`) | refused (the reads race) |
@@ -454,33 +453,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-20"></a>
-### K-20 (S1) An atomic index past the end writes to unknown device memory
-
-```python
-@kernel
-def histogram(image, bins):
-    for i in range(image.shape[0]):
-        bins[image[i]] += 1
-
-image = np.arange(8, 16, dtype=np.int32)      # every value is out of range
-bins = np.zeros(8, dtype=np.int32)
-histogram(image, bins)
-```
-
-python raises `IndexError: index 8 is out of bounds for axis 0 with size 8`.
-Every device backend answers normally and leaves `bins` untouched: the atomic
-adds went to device memory past the end of the 8-element buffer. A write, not a
-read -- K-13's most dangerous row is an out-of-range READ, and this one lands in
-whatever the allocator placed next door. The same kernel with a plain store
-(`bins[image[i]] = 1`) behaves the same way, and a non-atomic store too.
-
-The mirror image: with a NEGATIVE index (`atomic_add(bins, -2, 1)`), the python
-backend writes through numpy's wrap-around into the bytes BEFORE the view
-(`big[14]`, `big[15]` of the 24-element buffer the 8-element `bins` is a view
-of) while every device drops the write. So the oracle is not a safe reference
-here either: it silently writes outside the caller's view.
 
 <a id="k-21"></a>
 ### K-21 (S3) Any float-to-int store fails to link on PoCL, reported as an execution error
@@ -1034,8 +1006,7 @@ NaN in `max` and in `x != x`, complex arithmetic, int64 literals and
 `int=np.int64`, float literals, ternaries and `while` loops inside a work item,
 branch-scoped variables (both branches assigning; one branch is K-25), value
 returns (first claim wins, tuples, `None`; a float3 BUILT in the body is K-23),
-atomic `+=` on a shared scalar and on data-driven indices (an index out of range
-is K-20), `global X += 1`,
+atomic `+=` on a shared scalar and on data-driven indices, `global X += 1`,
 helpers writing array arguments (directly, through an alias, through a member),
 partial writes keeping the rest of an array, read-only inputs left untouched,
 recursion, method kernels re-reading members, multi-pass bodies and their
