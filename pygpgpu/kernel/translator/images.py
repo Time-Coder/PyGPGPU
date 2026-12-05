@@ -24,6 +24,28 @@ TEXTURE_TEMPLATE_SCALARS:frozenset = frozenset(
 
 class _ImagesMixin:
 
+    def _require_float_image(self, scalar:str, node:ast.AST)->None:
+        """Refuse a non-float image by name, on every backend that cannot carry one (K-38).
+
+        OpenCL's `image2d_t` has no format this package's binding can build for an int or a
+        double image, and the two ways that surfaced were both unhelpful: an int32 image was
+        handed to the device compiler and came back as a `CompileError` quoting the generated
+        source, and a float64 image raised a bare `KeyError: 'double'` from the
+        `read_image*`/`write_image*` suffix table. CUDA already refused a non-float image by
+        name ("sampling a int image is not supported on cuda: only float images can be
+        sampled"), which is the shape this adds to opencl.
+
+        The limits are real -- the message says which dtype arrived and what would work --
+        so this is a named refusal rather than a widened format table.
+        """
+        if scalar == "float":
+            return
+        self._error(
+            f"a {scalar} image is not supported on opencl: this package's image binding "
+            f"carries float images only, so sampling or storing a {scalar} one cannot be "
+            f"emitted. Build the Image from float32 data (np.float32) and convert in the "
+            f"kernel, or use the python backend", node)
+
     def _metal_texture_type(self, name:str, image_t:object)->str:
         """The `texture2d<...>` declaration one image parameter carries on Metal.
 
@@ -151,8 +173,9 @@ class _ImagesMixin:
                     parts.append("((float)(%s))" % code)
             coord_code = "((float%d)(%s))" % (len(parts), ", ".join(parts))
             sampler = self._image_sampler(image_code)
+            self._require_float_image(scalar, node)
             call = "read_image%s(%s, %s, %s)" % (
-                {"float": "f", "int": "i", "uint": "ui"}[scalar],
+                {"float": "f"}[scalar],
                 image_code, sampler, coord_code)
         else:
             # CUDA: a float coordinate; integer subscripts land on the texel centre.
@@ -260,8 +283,9 @@ class _ImagesMixin:
                 packed = "((float4)(%s))" % value_code
             else:
                 packed = "((float4)(%s))" % value_code
+            self._require_float_image(scalar, target)
             self._emit("write_image%s(%s, %s, %s);" % (
-                {"float": "f", "int": "i", "uint": "ui"}[scalar],
+                {"float": "f"}[scalar],
                 image_code, coord_code, packed))
             return
 

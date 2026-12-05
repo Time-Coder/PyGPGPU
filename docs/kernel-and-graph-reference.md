@@ -62,7 +62,6 @@ document -- only a limit no code can lift stays recorded.
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
 | K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
-| K-38 | S3 | images | An int32 image reaches the OpenCL compiler as a `CompileError`; a float64 image raises an internal `KeyError: 'double'` |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
 ## 2. `@graph`: what a body may contain
@@ -840,27 +839,6 @@ name with a proper message ("the hip backend does not support images (read):
 HIP reuses CUDA code generation, which has no texture object type"), which is
 the shape the cuda path is missing. The second call after the failure is still
 `CUDA_ERROR_INVALID_VALUE`, so the context survives it.
-
-<a id="k-38"></a>
-### K-38 (S3) An int32 image reaches the OpenCL compiler; a float64 image raises `KeyError`
-
-```python
-src = Image(np.arange(16, dtype=np.int32).reshape(4, 4))
-dst = Image(np.zeros((4, 4), dtype=np.int32))
-invert["opencl:0"](src, dst)          # CompileError: Device('NVIDIA ...') reports: ...
-```
-
-| Spelling | python | cuda | opencl (both runtimes) |
-|---|---|---|---|
-| an int32 Image | `[1, 0, -1]` (numpy wrap) | refused by name: "sampling a int image is not supported on cuda: only float images can be sampled" | `CompileError` from the device compiler |
-| a float64 Image | works | `TypeError: CUDA arrays do not support dtype float64; supported: uint8, uint16, uint32, int8, int16, int32, float16, float32` | `KeyError: 'double'` |
-
-Both refusals are legitimate limits (OpenCL's `image2d_t` has no int32 or
-double format), but neither opencl one is a message: the int32 case hands the
-source to the compiler and reports whatever it says, and the float64 case raises
-a bare `KeyError` from a format lookup. cuda's two refusals name the reason. The
-python backend answers the int32 case with numpy's own wrap-around
-(`1 - 0` in uint8 arithmetic), which is a third answer for one spelling.
 
 ## 6. Answers to the ten questions
 
