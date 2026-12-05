@@ -13,8 +13,9 @@ from ..translator import (
 
 
 def _refuse_misbuilt_struct_array(full:Tuple[object, ...], param_names:Dict[int, str],
-                                  kernel_name:str)->None:
-    """Refuse an array whose dtype is a declared structure and whose rank is above one.
+                                  kernel_name:str,
+                                  subscript_indices:Optional[Dict[str, int]]=None)->None:
+    """Refuse a struct array numpy built the wrong way, when the body reads an element.
 
     `np.array([Pair(1, 1.5), ...], dtype=Pair)` does not build a struct array: numpy reads
     each `Pair` as a SEQUENCE and lays its members out as a row, so a 3-element list of
@@ -23,11 +24,21 @@ def _refuse_misbuilt_struct_array(full:Tuple[object, ...], param_names:Dict[int,
     dtype=Pair)` filled element by element (what example 14 uses) and
     `np.array(..., dtype=np.dtype(Pair))`, whose dtype has `.fields` and so keeps the rows.
 
+    The body's own spelling decides whether the rank is a mistake: `rows[i].i` reads one
+    element's member, which is a rank-1 struct array's shape -- a rank-2 array there IS the
+    misbuilt one. A body that spells `rows[i, j]["i"]` (what a real 2-D grid of structures
+    reads) asked for exactly this rank, and the dtype is honest, so the array is left
+    alone. Reading only the shapes would refuse example 14's legal `(2, 2)` grid.
+
     This runs before the subscript/shape checks, which would otherwise answer "too few
     indices for 'rows'" -- a true statement about the subscript and a wrong one about the
     cause.
     """
     from .. import structs as _structs_module  # noqa: PLC0415
+
+    # How many indices the body spells for each array it reads as an element: the
+    # translator's own record of `rows[i]` vs `rows[i, j]` (see _record_subscript_indices).
+    element_counts:Dict[str, int] = subscript_indices or {}
 
     for index, value in enumerate(full):
         if not isinstance(value, np.ndarray):
@@ -38,6 +49,14 @@ def _refuse_misbuilt_struct_array(full:Tuple[object, ...], param_names:Dict[int,
         if not _structs_module.is_declared_structure(dtype):
             continue
         name = param_names.get(index, f"argument {index}")
+        # A body that indexes this array with ONE index treats each element as one
+        # structure, and that is exactly the reading the misbuilt array breaks: the
+        # real rank is a higher one and the element read refuses. A body that spells
+        # the full rank reads sub-elements -- the legal 2-D grid shape -- and the
+        # dtype honestly describes it.
+        spelled:int = element_counts.get(name, 1)
+        if spelled > 1:
+            continue
         raise ValueError(
             f"{kernel_name}(): '{name}' has shape {value.shape} but its dtype is the "
             f"structure {dtype}: `np.array([...], dtype=<Structure>)` reads each instance "
@@ -86,8 +105,11 @@ def _check_shape_indices(kernel_name:str, full:List[object],
     # 2-member structures becomes a (3, 2) array of one-field records. Every device then
     # refused `rows[i].i` with "too few indices" and the interpreter raised a different
     # error, neither naming the construction (K-33). This runs before that check, so the
-    # caller is told what numpy did rather than what the subscript failed to do.
-    _refuse_misbuilt_struct_array(full, param_names, kernel_name)
+    # caller is told what numpy did rather than what the subscript failed to do. The
+    # body's own subscript spelling decides whether the rank is the mistake: a grid of
+    # structures spelled `rows[i, j]["i"]` is an honest shape, not a misbuild.
+    _refuse_misbuilt_struct_array(full, param_names, kernel_name,
+                                  launch_meta.get("subscript_indices"))
 
     # The loop's own iteration domain, and only that: every axis it names has to exist.
     first_line:int = int(launch_meta.get("source_first_line", 1) or 1)

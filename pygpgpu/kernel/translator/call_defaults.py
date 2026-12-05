@@ -88,6 +88,19 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
             # `__global` for it. Recorded by the callee's own parameter NAME below, once the
             # positional order is known (see `_private_pointer_names`).
             private_value_slots.add(index)
+        elif is_ptr(value_t) and re.fullmatch(r"[A-Za-z_]\w*", code) is not None \
+                and code not in dict(caller.params) \
+                and code not in caller.outer_vars \
+                and code not in caller.host_values \
+                and code not in caller.host_scalars \
+                and code not in caller.self_attr_types:
+            # A plain ARRAY pointer that is a *local* of the caller (`src = self.grid`,
+            # then `helper(src)`): the identifier names a private local (`float* src =
+            # _self_grid;`), while a kernel parameter of the same pointer type is the
+            # kernel's `__global` buffer. Declaring the callee's parameter `__global`
+            # made this call refuse with "changes address space of pointer" (K-22's
+            # other half) -- the space follows the VALUE, not the type.
+            private_value_slots.add(index)
     call_codes:List[str] = [c for c, _ in args]
     # The receiver is a method's first parameter, exactly as in the signature the
     # callee builds (see FunctionTranslator.__init__), so it is passed first. The

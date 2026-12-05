@@ -16,7 +16,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pygpgpu import kernel
+from pygpgpu import dot, float3, kernel
 
 
 @kernel
@@ -41,6 +41,12 @@ def write_record_attr(rec):
 def write_record_subscript(rec):
     for i in range(rec.shape[0]):
         rec[i]["i"] = rec[i]["i"] * 2
+
+
+@kernel
+def dot_of_vector_elements(vectors, out):
+    for i in range(out.shape[0]):
+        out[i] = dot(vectors[i], vectors[i])
 
 
 def _records():
@@ -82,3 +88,33 @@ def test_the_oracle_no_longer_raises_an_attribute_error():
         read_record_attr["python"](_records(), np.zeros(3, dtype=np.float32))
     except AttributeError as error:  # pragma: no cover - the regression this pins
         pytest.fail(f"the oracle still refuses the attribute spelling: {error}")
+
+
+def _vectors():
+    return np.array([float3(3.0, 4.0, 0.0), float3(1.0, 2.0, 2.0)])
+
+
+def test_a_vector_dtype_array_is_not_record_wrapped():
+    """A record view must not replace an element class numpy already builds live.
+
+    The K-34 view took every record-dtype array, and a vector dtype is a record dtype: a
+    `float3` wrapped into the attribute proxy still answered `.x` (the proxy forwards the
+    field names) but carried no vector arithmetic, so `dot(vectors[i], vectors[i])` died
+    with pygf's `not defined dot between '_RecordElement' and '_RecordElement'`. The
+    guard is the element class itself: a dtype whose elements numpy builds live is left
+    as the carrier it arrived in.
+    """
+    from pygpgpu.kernel.python_backend.analysis import as_host_array
+    from pygpgpu.numpy.ndarray._numpy_api import _element_class
+
+    vectors = _vectors()
+    assert _element_class(vectors.dtype) is float3
+    assert type(as_host_array(vectors)[0]) is float3
+
+
+def test_a_vector_element_dot_answers_on_every_backend(backend):
+    """The vector spelling through the same argument path stays the builtin's answer."""
+    vectors = _vectors()
+    out = np.zeros(2, dtype=np.float32)
+    dot_of_vector_elements[backend](vectors, out)
+    np.testing.assert_allclose(out, np.array([25.0, 9.0], dtype=np.float32))

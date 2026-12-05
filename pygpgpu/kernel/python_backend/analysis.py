@@ -189,10 +189,23 @@ def wrap_record_array(value: object) -> object:
     dtype, whose elements are already live instances), so the array is viewed as a subclass
     that wraps each element. A view keeps every ndarray behaviour and writes through to the
     caller's own memory, so the interpreter's answer stays the oracle's.
+
+    A dtype numpy itself answers with live elements is LEFT ALONE: a vector-dtype array's
+    elements come back as real vector instances (`vectors[0]` is a `pygf.float3`, carrying
+    the arithmetic and the vector functions a body calls), and viewing one as a record array
+    would replace the element class -- a `float3` wrapped as a `_RecordElement` still read
+    `.x` (the wrap forwards the field names) but refused `dot(a, b)` with pygf's TypeError,
+    because the wrap carries no vector operations.
     """
     if not isinstance(value, np.ndarray):
         return value
     if value.dtype.names is None or value.ndim == 0:
+        return value
+    # The element-class probe is the gnp layer's own (`_element_class`, cached per dtype):
+    # a dtype it recovers a class for is one whose elements numpy already builds live.
+    from ...numpy.ndarray._numpy_api import _element_class
+
+    if _element_class(value.dtype) is not None:
         return value
     return value.view(_RecordArrayView)
 

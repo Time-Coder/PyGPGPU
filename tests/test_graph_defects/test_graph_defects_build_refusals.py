@@ -272,4 +272,7 @@ def test_g12_a_bracketed_launch_still_builds():
             pass
 
     plan = pipeline._plan_for((np.zeros(4, np.float32),))
-    assert plan.nodes[0].work_sizes == (4,)
+    # The node records the bracket the body spelled -- CUDA's (blocks, threads) pair:
+    # one block of four threads is the launch this body freezes (the coverage check
+    # multiplies the pair out to the work-item total it compares against the domain).
+    assert plan.nodes[0].work_sizes == (1, 4)

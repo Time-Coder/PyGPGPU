@@ -1,6 +1,6 @@
 # The texture/surface resource descriptors.
 from ctypes import (
-    c_int, c_uint, c_float, c_size_t, Structure, c_void_p
+    c_int, c_uint, c_float, c_size_t, Structure
 )
 import ctypes as _ctypes
 from .core import CUarray
@@ -22,10 +22,19 @@ class _CUDA_RESOURCE_DESC_ARRAY(Structure):
 
 
 class _CUDA_RESOURCE_DESC_RES_UNION(_ctypes.Union):
-    """The 64-byte union that follows resType in CUDA_RESOURCE_DESC."""
+    """The union that follows resType in CUDA_RESOURCE_DESC.
+
+    cuda.h closes the union with `int reserved[32]` -- 128 bytes -- and the driver
+    reads the trailing `flags` word after the whole of it, so the union has to carry
+    those bytes even though only the `array` member is used here. Modelling it as 64
+    (`c_void_p * 8`) put `flags` at offset 72 instead of 136 and the descriptor 64
+    bytes short: the driver then read whatever followed the buffer as `flags`, which
+    made every surface/texture creation answer INVALID_VALUE at the flip of a byte
+    outside the struct (the "intermittent" refusal the creation retry was chasing).
+    """
     _fields_ = [
         ("array", _CUDA_RESOURCE_DESC_ARRAY),
-        ("reserved", c_void_p * 8),
+        ("reserved", c_int * 32),
     ]
 
 

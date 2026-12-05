@@ -112,6 +112,16 @@ class _PerItemStateMixin:
         bound.update(self.host_values)
         bound.update(self.host_scalars)
         bound.update(self.host_region_values)
+        # A gap value of a multi-pass body is declared on the phase's scope (`("carried",
+        # name)`, see _translate_phase_kernels) BEFORE this walk, while the parameter list
+        # gains it only after `_translate_magic_loop` returns -- and the launch passes the
+        # slot either way. A read of one inside the loop is a read of a value every work
+        # item enters the body with, exactly like a parameter's.
+        for scope in self.scopes:
+            for name, binding in scope.items():
+                if isinstance(binding, tuple) and len(binding) == 2 \
+                        and binding[0] == "carried":
+                    bound.add(name)
         if isinstance(loop, ast.For):
             bound.update(_target_names(loop.target))
         bound.update(self.work_item_indices)
