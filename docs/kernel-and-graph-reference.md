@@ -47,7 +47,7 @@ document -- only a limit no code can lift stays recorded.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
+| G-19 | S4 | graph callees | `pipeline["cuda"][(4,)]`'s second bracket answered `TypeError: not subscriptable`; it now names "a graph has no work size of its own" and the spelling that exists |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
@@ -100,7 +100,7 @@ walk does not recognize is refused at the first call, before any launch.
 | An AD form (`k.grad()[...]`) | refused |
 | `(k1 if DEBUG else k2)[...]` | refused |
 | `k["cuda"](...)` | refused: select the backend on the graph object |
-| `k["cuda"][(n,)](...)` | refused, but the message names two work sizes ([G-19](#g-19)) |
+| `k["cuda"][(n,)](...)` | refused: the message names the backend refusal ([G-19](#g-19)) |
 
 A node's kernel is also refused at build when it returns a value, launches
 another kernel from device code, has more than one magic loop, carries
@@ -209,9 +209,7 @@ the outer subscript as the work size and refuses any second subscript without
 classifying it, where `@kernel`'s nested launch peels every bracket and separates
 a string selector from a work size (`translator/nested_launch.py`). The message is
 the same one a genuinely doubled work-size bracket gets, so the two spellings are
-indistinguishable.
-
-## 4. `@kernel`: what a body may contain
+indistinguishable.## 4. `@kernel`: what a body may contain
 
 A `@kernel` body has three regions. Statements above the first magic loop and
 after the last one run once on the host; the magic loop body runs once per work
@@ -526,9 +524,11 @@ is still never chosen unless a list names it, because it is the oracle -- serial
 
 Today: a device selector in the body is REFUSED, with no warning --
 `k["cuda"](...)` ("a graph body cannot select a backend"), `k["cuda"][(n,)](...)`
-and `k["cuda"][(n,)].launch(...)` ("a kernel call carries one work-size bracket",
-the [G-19](#g-19) message), `k[(n,)]["cuda"](...)`. A call with no work-size
-bracket at all is refused too ("carries no work-size bracket", the G-12 shape).
+and `k["cuda"][(n,)].launch(...)` (the [G-19](#g-19) message for the top-level
+graph call now names "a graph has no work size of its own"; a body spelling
+still refuses as a backend selection), `k[(n,)]["cuda"](...)`. A call with no
+work-size bracket at all is refused too ("carries no work-size bracket", the
+G-12 shape).
 
 Decided: the rule a kernel's device-side launch already applies
 (`translator/nested_launch.py`): every bracket is peeled, a STRING entry is a

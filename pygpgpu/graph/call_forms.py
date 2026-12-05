@@ -57,6 +57,33 @@ class _GraphCall:
             f"opencl (the cl_khr_command_buffer extension), or runs serially "
             f"on 'python'")
 
+    def __getitem__(self, item: object) -> "_GraphCall":
+        """A second bracket on an already-selected graph, or the misspelling a reader means.
+
+        `pipeline['cuda'][(4,)]` looks like a kernel call's two brackets, and the
+        second one is a WORK SIZE here as surely as it is on a kernel -- but a
+        graph has no work size of its own (the body's node brackets freeze the
+        geometry), so the old answer was `TypeError: '_GraphCall' object is not
+        subscriptable`, which names no cause. The graph-level spelling for a
+        work size does not exist; the message names that and points at the
+        spelling that does. A string still re-selects (backend then device),
+        which is what `pipeline['cuda']['0']`'s shape asks for.
+        """
+        if not isinstance(item, str):
+            raise ValueError(
+                f"a graph has no work size of its own ({item!r} reads as one): the "
+                f"brackets belong to the kernel calls inside the body, spelled "
+                f"`kernel[(blocks, threads)](...)` there -- and this graph call "
+                f"already selected '{self._backend or 'a backend'}', so a second "
+                f"bracket cannot add a launch shape")
+        backend, device = self._backend, self._device
+        # Re-parse the selector, keeping the first bracket's choices where the
+        # second does not name them.
+        parsed = _GraphCall(self._graph, item, self._instance)
+        parsed._backend = parsed._backend or backend
+        parsed._device = parsed._device if parsed._backend else device
+        return parsed
+
     def __call__(self, *args: object, **kwargs: object) -> object:
         return self._graph._invoke(args, kwargs, nonblocking=False,
                                    backend=self._backend, device=self._device,

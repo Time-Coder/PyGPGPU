@@ -110,6 +110,39 @@ def _this_file_lines():
 
 
 # ---------------------------------------------------------------------------
+# G-19: the second bracket on a selected graph names its own cause
+# ---------------------------------------------------------------------------
+
+
+def test_g19_a_second_bracket_names_its_own_cause():
+    """`pipeline['cuda'][(4,)]` reads as a second bracket on a selected graph.
+
+    The kernel spelling `pipeline['cuda'][(4,)](...)` is what a reader coming
+    from `@kernel` writes, and the old answer was `TypeError: '_GraphCall'
+    object is not subscriptable`, which names no cause. A graph has no work
+    size of its own -- the node brackets inside the body freeze the geometry --
+    so the message says that and points at the spelling that does. A string
+    still re-selects, which is what the bracket shape asks for there.
+    """
+    @graph
+    def pipeline(out):
+        fill[(4,)](out)
+
+    with pytest.raises(ValueError) as caught:
+        pipeline["cuda"][(4,)]
+    message = str(caught.value)
+    assert "no work size of its own" in message, message
+    assert "already selected" in message, message
+    assert type(caught.value).__name__ == "ValueError"
+
+    # A second string bracket re-selects a DEVICE of the same backend: the
+    # same shape the first bracket's `cuda:0` suffix spells.
+    reselected = pipeline["cuda"]["cuda:0"]
+    assert reselected._backend == "cuda"
+    assert reselected._device == 0
+
+
+# ---------------------------------------------------------------------------
 # G-16: each refusal names its own cause
 # ---------------------------------------------------------------------------
 
