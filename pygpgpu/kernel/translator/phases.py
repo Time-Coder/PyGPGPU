@@ -61,6 +61,12 @@ class _PhasesMixin:
             # Whether any of those returns is device code, which is a different question:
             # a tail return runs on the host and claims nothing (see render_return_params).
             self._claims_on_device = _has_device_return(body, _parameter_names_of(self.func))
+            # A `for ... else` is refused before anything else can misread it (K-28): the
+            # else block's stores reach the carried-scalar scan through `ast.walk`, which
+            # made a private local written by a SERIAL loop look like a launch-wide race.
+            # The construct is not translated at all -- the else block would be dropped
+            # silently -- so the honest answer is the construct, not a race.
+            self._refuse_loop_else(body)
             # A local initialized above the loop and written inside it is one location for
             # the whole launch, not one per work item -- see _carried_scalars.
             self._bind_carried_scalars(body)
@@ -196,6 +202,7 @@ class _PhasesMixin:
             # A phase skips the main translate() walk, so the shared-slot binding has to run
             # here: without it, a scalar the loop accumulates compiles as per-item scratch
             # and the reduction silently loses every contribution but one work item's.
+            phase._refuse_loop_else(body)
             phase._bind_carried_scalars(body)
             for offender in phase._non_atomic_writes(body, phase.carried_scalars):
                 phase._error(
@@ -340,6 +347,42 @@ class _PhasesMixin:
         finally:
             self.after_magic_loop = previous
 
+
+    def _refuse_loop_else(self, body:List[ast.stmt])->None:
+        """Refuse a `for ... else` / `while ... else` by naming the construct (K-28).
+
+        The else block is not translated at all: `_visit_for` emits `for (...) { body }` and
+        never reads `orelse`, so the block would be DROPPED silently. Worse, its stores reach
+        the carried-scalar scan through `ast.walk`, which made a private local written by a
+        SERIAL loop look like a launch-wide race -- the refusal said "one location shared by
+        every work item" about `found` in `for j in ...: ... else: found = 2.0`, where
+        nothing is shared and nothing races.
+
+        So the construct is refused first, with the construct named and the rewrite a body
+        can write today: a flag set on `break`, tested after the loop.
+
+        Only a NON-EMPTY else block is refused. `for ...: ... else:` with nothing in it is
+        python's no-op and carries no stores to misread, so it stays legal -- the same line
+        the AD walk draws (`ad/reverse.LOOP_ELSE_REFUSAL`).
+        """
+        for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+            if not isinstance(node, (ast.For, ast.While)):
+                continue
+            # An else block that holds only `pass` or a docstring is python's no-op: it
+            # carries no stores to misread, so it stays legal exactly as an absent one does.
+            if not node.orelse or all(
+                    isinstance(item, ast.Pass)
+                    or (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
+                        and isinstance(item.value.value, str))
+                    for item in node.orelse):
+                continue
+            kind:str = "for" if isinstance(node, ast.For) else "while"
+            self._error(
+                f"the `else` block of a `{kind}` loop is not supported: it would be dropped, "
+                f"and a `{kind} ... else` runs the block only when the loop finished without "
+                f"`break`. Use a flag instead: set `found = False` before the loop, set it "
+                f"before each `break`, and test `if not found:` after the loop",
+                node.orelse[0])
 
     def _bind_carried_scalars(self, body:List[ast.stmt])->None:
         """Give every `carried` local a one-element buffer parameter instead of a device `T`.

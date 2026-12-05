@@ -53,7 +53,6 @@ document -- only a limit no code can lift stays recorded.
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
-| K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
@@ -415,7 +414,7 @@ what was observed.
 | A variable first assigned in an `if` above the loop | refused |
 | A variable first assigned in an `if` INSIDE the loop, read unconditionally | runs; the device answers the hoisted zero, python the previous iteration's value; decided: refuse ([K-25](#k-25)) |
 | The magic loop variable read after the loop | refused (the tail is host code) |
-| `for ... else` in a serial loop | refused as "one location shared by every work item" ([K-28](#k-28)) |
+| `for ... else` / `while ... else` | refused by naming the construct and the flag rewrite; an else block holding only `pass` is legal |
 | A walrus `:=` in the body | refused ("unsupported expression: NamedExpr") |
 | A generator helper, a `lambda` or a list comprehension in the body | refused |
 | `launch()`, `await`, two launches writing one array, multi-pass `launch()` | correct |
@@ -577,32 +576,6 @@ value comes from an earlier iteration of the SAME work item (B, C). (2) G
 widens the user-visible rule: "give the variable a value above the loop" does
 not make a device match python either, so the message must say what does --
 assign in an `else`, or compute the value without a conditional.
-
-<a id="k-28"></a>
-### K-28 (S4) `for ... else` refuses, naming a shared location
-
-```python
-@kernel
-def for_else(a):
-    out = np.zeros((1,), dtype=np.float32)
-    found = 0.0
-    for j in range(a.shape[0]):      # a SERIAL loop inside the one work item
-        if a[j] < 0:
-            found = 1.0
-            break
-    else:
-        found = 2.0
-    out[0] = found
-```
-
-The python backend answers `[1.0]` / `[2.0]`; every device refuses with
-"this variable is one location shared by every work item (it is accumulated
-inside the loop and read after it), so a plain store here races". `found` is a
-private local of ONE work item, written by a serial loop that is not the
-dispatch; nothing is shared and nothing races. The refusal is a limit (the
-translator does not support `for ... else`), and the message names the wrong
-cause. Suspected cause: the loop-exit/accumulator scan sees the `break` and the
-`else` as a carried value of the MAGIC loop.
 
 <a id="k-29"></a>
 ### K-29 (S1) A private int accumulator that outgrows int32 wraps silently on every device
