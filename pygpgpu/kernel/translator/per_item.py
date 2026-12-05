@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import ast
-from typing import List, Set
+from typing import Dict, List, Set, Tuple
 
 from .notation import (
     DeviceType,
@@ -27,6 +27,10 @@ class _PerItemStateMixin:
     _per_item_rmw_writes:Set[str] = set()
     _per_item_full_overwrites:Set[str] = set()
     _per_item_above_init:Set[str] = set()
+    # K-25: the branch-assigned reads, keyed by the READ's line. Empty until the magic-loop
+    # scan fills it, so a body with no magic loop refuses nothing (see
+    # `_scan_branch_assigned_reads`).
+    _branch_assigned_reads:"Dict[int, Tuple[str, ...]]" = {}
     # The name whose own entry value the statement currently being translated reads:
     # an in-place update's self-reference (`acc = acc + x[i]`) is the accumulation
     # itself, not an observation of the running value, so the restart refusal must not
@@ -85,6 +89,75 @@ class _PerItemStateMixin:
         self._per_item_above_init = {
             name for name in (_assigned_name_of(stmt) for stmt in body[:magic_index])
             if name is not None}
+        # K-25: the branch-assigned locals whose read the device cannot answer (see
+        # `_scan_branch_assigned_reads`). Everything a work item enters the body WITH -- the
+        # kernel's parameters, the loop's own index names, the names the host region bound,
+        # and the builtin/device names -- is bound on entry and never a branch-assigned local.
+        self._branch_assigned_reads = _scan_branch_assigned_reads(
+            loop.body if isinstance(loop, ast.For) else [], set(self._per_item_above_init),
+            self._names_bound_on_entry(loop))
+
+    def _names_bound_on_entry(self, loop:ast.stmt)->Set[str]:
+        """The names every work item enters the dispatch body WITH (K-25's entry set).
+
+        The kernel's parameters (through its positional list), the dispatch loop's own index
+        names, the host-region bindings the launch passes in, and every name the translator
+        resolves WITHOUT a local -- the builtins, the index vectors, the module constants.
+        The last group is read off the scope the translator has already built: a name that
+        resolves to a type is bound, and one that resolves to nothing is a local the body
+        assigns later (or an unknown name, which another refusal names).
+        """
+        bound:Set[str] = set(self.params and [name for name, _ in self.params] or [])
+        bound.update(self.outer_vars)
+        bound.update(self.host_values)
+        bound.update(self.host_scalars)
+        bound.update(self.host_region_values)
+        if isinstance(loop, ast.For):
+            bound.update(_target_names(loop.target))
+        bound.update(self.work_item_indices)
+        return bound
+
+    def _refuse_branch_assigned_read(self, node:ast.Name)->None:
+        """Refuse a read of a local that a path through the work item leaves unassigned (K-25).
+
+        Python's rule is that a variable belongs to the FUNCTION, not to the block that first
+        assigned it: `if a[i] > 0: v = 1.0` then `out[i] = v` reads, in the iteration that
+        skipped the branch, the value the iteration BEFORE it left -- which is why plain
+        CPython answers `[1, 1, 1, 1]` for `a = [1, -1, 5, -5]`. On the device every iteration
+        is its own work item with a private local, so the skipped iteration reads the hoisted
+        zero and answers `[1, 0, 1, 0]`. "The iteration before it" is another work item: a
+        loop-carried dependency in iteration order, the same shape `out[i + 1] = out[i] + 1`
+        is, which the package refuses as a race.
+
+        The scan refuses a read whenever a path from the start of the work item to it does
+        not assign the name -- UNLESS the nearest enclosing loop of the assignment is a SERIAL
+        loop that certainly runs, so the value comes from an earlier iteration of the SAME work
+        item (the `for j in range(4): if c: v = ...` / `out = v` shape, where the device
+        already matches python). Giving the variable a value ABOVE the loop does not remove
+        the leak (that is shape G), so the message names what does: assign in an `else`, or
+        compute the value without a conditional.
+        """
+        if not self.in_work_item_body:
+            return
+        # The ORDER-based refusal (shape E: the read precedes any assignment) fires from
+        # `_unknown_name_message` when the name is not yet in scope, and its message is the
+        # one the decision keeps. So a name the translator has NOT bound yet is left to that
+        # rule; this one is for a name that IS bound (a hoisted declaration) but whose value
+        # a path through the work item does not provide.
+        if self._lookup(node.id) is None:
+            return
+        node_line:int = int(getattr(node, "lineno", 0) or 0)
+        if node.id in self._branch_assigned_reads.get(node_line, ()):
+            self._error(
+                f"'{node.id}' is assigned inside a branch and read unconditionally: python "
+                f"makes the variable belong to the function, so the iteration that skips the "
+                f"branch reads the value the iteration before it left -- but on the device "
+                f"every iteration is its own work item with a private local, and \"the "
+                f"iteration before it\" is another work item. This is a loop-carried "
+                f"dependency in iteration order, which no device can compute. Assign in an "
+                f"`else` (`v = 0.0` otherwise), or compute the value without a conditional",
+                node)
+
 
     def _refuse_per_item_read(self, node:ast.Name)->None:
         """Refuse the two reads whose device answer silently differs from python's.
@@ -224,3 +297,179 @@ class _PerItemStateMixin:
                 f"array (`y[i] = x[i + 1]`), or split the body into two passes (two "
                 f"magic loops -- the first reads the array, the second writes it), "
                 f"which the launch runs back to back", node)
+
+
+#: The line numbers (keyed by the READ's line) of the names a path through the work item
+#: leaves unassigned. A line can carry more than one such read, hence the tuple of names.
+BranchAssignedReads = Dict[int, Tuple[str, ...]]
+
+
+def _scan_branch_assigned_reads(body:List[ast.stmt], above:Set[str],
+                                bound_on_entry:Set[str]=frozenset())->BranchAssignedReads:
+    """The reads of locals that some path through the work item leaves unassigned (K-25).
+
+    A forward walk over the statements carrying the set of names that are CERTAINLY assigned
+    at the current point:
+
+    * an assignment adds its target; a name that is a parameter or was assigned above the
+      loop starts in the set, because every work item enters the body with it;
+    * an `if` walks both branches and keeps only the names BOTH assign -- an `if` with no
+      `else` therefore keeps nothing the body assigned, which is exactly shape A;
+    * a SERIAL loop (`range` of a literal, or any loop whose count is not the dispatch) is
+      walked twice: once with the entry set and once with the set the first pass ended with,
+      so a read after the loop sees a value an earlier iteration of the SAME work item left.
+      That is the B/C exemption -- the leak stays inside one thread and the device already
+      matches python;
+    * a read of a name NOT in the set is recorded against its line.
+
+    A magic loop's body is what is walked, so the dispatch loop itself never appears here.
+    `try`/`with` are not translated at all and are refused elsewhere; `break`/`continue`
+    inside a serial loop are tolerated by walking the body as a straight sequence, which is
+    the conservative direction for the exemption (a loop that breaks early can only have
+    assigned FEWER names, and the read after it then refuses -- correct, since the device
+    cannot know how many iterations ran).
+    """
+    assigned:Set[str] = set(above) | set(bound_on_entry)
+    # A kernel PARAMETER and the loop's own index names are bound on entry to every work
+    # item: a read of them is never "a path leaves it unassigned". Without this the scan
+    # refused `a[i]` itself -- every parameter -- as a branch-assigned local.
+    #
+    # A name assigned ABOVE the loop (shape G) is seeded like any other, and the `if` below
+    # then DROPS it again: an `if` with no `else` keeps only what both branches assign, so a
+    # name the body re-assigns inside the branch leaves the `if` un-certain -- which is the
+    # decision's point: a value above the loop does not remove the leak.
+    result:BranchAssignedReads = {}
+    # The entry set, kept beside the walk: a name bound on entry (a parameter, a value from
+    # above the loop) that a branch overwrites is treated differently from one the body
+    # assigned unconditionally before the branch -- see the `if` branch.
+    _entry_certain:Set[str] = set(assigned)
+
+    def walk(statements:List[ast.stmt], certain:Set[str], check:bool=True,
+             exempt:frozenset=frozenset())->Set[str]:
+        for stmt in statements:
+            certain = _walk_one(stmt, certain, check, exempt)
+        return certain
+
+    def _walk_one(stmt:ast.stmt, certain:Set[str], check:bool=True,
+                  exempt:frozenset=frozenset())->Set[str]:
+        if isinstance(stmt, ast.Assign):
+            # The value is read BEFORE the targets are bound (`x = x + 1` reads the old x),
+            # so its reads are checked against the entry set first.
+            if check and stmt.value is not None:
+                _record_reads(stmt.value, certain, result, exempt)
+            for target in stmt.targets:
+                for name in _target_names(target):
+                    certain.add(name)
+            return certain
+        if isinstance(stmt, ast.AugAssign):
+            if check and stmt.value is not None:
+                _record_reads(stmt.value, certain, result, exempt)
+            for name in _target_names(stmt.target):
+                certain.add(name)
+            return certain
+        if isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            if check:
+                _record_reads(stmt.value, certain, result, exempt)
+            for name in _target_names(stmt.target):
+                certain.add(name)
+            return certain
+        if isinstance(stmt, ast.If):
+            # The test is evaluated on every path, so its reads are checked against the
+            # entry set -- and then the two branches are merged by INTERSECTION.
+            _record_reads(stmt.test, certain, result, exempt)
+            after_body:Set[str] = walk(list(stmt.body), set(certain), check, exempt)
+            if not stmt.orelse:
+                # No `else`: a name the body assigns is certain after the `if` only when the
+                # body had ALREADY assigned it unconditionally before the `if` --
+                # `v = 0.0; if c: v = 1.5; out[i] = v` binds `v` on both paths, and the
+                # branch only updates it. Two names are dropped instead:
+                #   * one the body INTRODUCES in the branch (shape A: `if c: v = 1.0`), which
+                #     is unbound on the skipped path;
+                #   * one bound ABOVE THE LOOP (shape G), because every work item enters the
+                #     body with the launch-wide value and the branch overwrites it per item --
+                #     a value above the loop does not remove the leak.
+                # A name a SERIAL loop enclosing this `if` assigns anywhere is kept as well:
+                # inside that loop the carried value is python's own.
+                introduced_or_above:Set[str] = (_assigned_in(list(stmt.body))
+                                                - (certain - _entry_certain))
+                return certain - (introduced_or_above - set(exempt))
+            after_else:Set[str] = walk(list(stmt.orelse), set(certain), check, exempt)
+            return after_body & after_else
+        if isinstance(stmt, (ast.For, ast.While)):
+            # A serial loop inside the work item: walk the body TWICE so a value an earlier
+            # iteration leaves is visible to a read after the loop and inside it (B, C). The
+            # loop's own bound/test is read on every path including the entry, so it is
+            # checked against the entry set; the body's reads are checked only on the second
+            # pass, which is the one that knows what an earlier iteration assigned.
+            # The body is walked twice so a value an EARLIER iteration leaves is visible to a
+            # later one (B, C: the leak stays inside one work item, and the device already
+            # matches python). A name the body assigns ANYWHERE is exempt from the check for
+            # the whole loop: the first iteration may read it before the assignment, but
+            # that is the carried shape the exemption exists for, and the device answers
+            # python's value for it because both run in one thread.
+            if isinstance(stmt, ast.For):
+                _record_reads(stmt.iter, certain, result, exempt)
+                certain = set(certain) | set(_target_names(stmt.target))
+            else:
+                _record_reads(stmt.test, certain, result, exempt)
+            exempt:Set[str] = _assigned_in(list(stmt.body))
+            # Pass 1 collects what the body assigns (no read checks). Pass 2 checks the
+            # reads, with the loop-assigned names exempt inside the loop; the set it returns
+            # is what the code AFTER the loop may read with certainty.
+            second:Set[str] = walk(list(stmt.body), set(certain), True, frozenset(exempt))
+            return second
+        # Any other statement: its reads are checked, and its nested statements (a `return`
+        # carrying an expression, an expression statement) are walked for their own reads.
+        for child in ast.iter_child_nodes(stmt):
+            if isinstance(child, ast.expr):
+                _record_reads(child, certain, result, exempt)
+            elif isinstance(child, ast.stmt):
+                certain = _walk_one(child, certain, check, exempt)
+        return certain
+
+    walk(body, assigned)
+    return result
+
+
+def _assigned_in(statements:List[ast.stmt])->Set[str]:
+    """Every plain name a block assigns anywhere under it, through nested statements."""
+    names:Set[str] = set()
+    for stmt in statements:
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    names.update(_target_names(target))
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                target:object = getattr(node, "target", None)
+                if isinstance(target, ast.expr):
+                    names.update(_target_names(target))
+    return names
+
+
+def _target_names(target:ast.expr)->List[str]:
+    """The plain names an assignment target binds, following a tuple unpacking."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names:List[str] = []
+        for element in target.elts:
+            names.extend(_target_names(element))
+        return names
+    return []
+
+
+def _record_reads(node:ast.expr, certain:Set[str], result:BranchAssignedReads,
+                  exempt:frozenset=frozenset())->None:
+    """Record every name read under `node` that `certain` does not cover.
+
+    `exempt` is the set of names a SERIAL loop's body assigns anywhere: inside that loop
+    they are the carried shape the K-25 exemption exists for, so their reads are not
+    recorded even on the first-iteration pass.
+    """
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) \
+                and child.id not in certain and child.id not in exempt:
+            line:int = int(getattr(child, "lineno", 0) or 0)
+            names:Tuple[str, ...] = result.get(line, ())
+            if child.id not in names:
+                result[line] = names + (child.id,)

@@ -50,7 +50,6 @@ document -- only a limit no code can lift stays recorded.
 | G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
-| K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
@@ -409,7 +408,7 @@ what was observed.
 | Rebinding an outer array | refused |
 | An input written above the loop | supported (written before the upload) |
 | A variable first assigned in an `if` above the loop | refused |
-| A variable first assigned in an `if` INSIDE the loop, read unconditionally | runs; the device answers the hoisted zero, python the previous iteration's value; decided: refuse ([K-25](#k-25)) |
+| A variable first assigned in an `if` INSIDE the loop, read unconditionally | refused at translation: python leaks the previous iteration's value, which is another work item's |
 | The magic loop variable read after the loop | refused (the tail is host code) |
 | `for ... else` / `while ... else` | refused by naming the construct and the flag rewrite; an else block holding only `pass` is legal |
 | A walrus `:=` in the body | refused ("unsupported expression: NamedExpr") |
@@ -441,68 +440,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-25"></a>
-### K-25 (S3) A local assigned in one branch and read unconditionally
-
-```python
-@kernel
-def branch_local(a):
-    out = np.zeros((4,), dtype=np.float32)
-    for i in range(out.shape[0]):
-        if a[i] > 0:
-            v = 1.0
-        out[i] = v            # no else
-```
-
-| Backend | `out` for `a = [1, -1, 5, -5]` |
-|---|---|
-| python (and plain CPython for the same body) | `[1.0, 1.0, 1.0, 1.0]` |
-| every device | `[1.0, 0.0, 1.0, 0.0]` |
-
-Plain CPython answers `[1.0, 1.0, 1.0, 1.0]` and so does the python backend: a
-variable belongs to the FUNCTION, not to the block that first assigned it, so
-the iteration that skipped the branch reads the value the iteration before it
-left. That is python's own scoping rule and it is the correct answer -- the
-DEFECT IS ON THE DEVICE SIDE: every device answers the hoisted zero
-(`[1.0, 0.0, 1.0, 0.0]`), so a device backend's scoping does not agree with the
-python backend's. Section 4.2 records the other half as a deliberate divergence
-(a branch that never assigns at all: python raises `UnboundLocalError`, the
-device reads the hoisted zero), which stays a documented limit because the
-device has no exception channel to raise from.
-
-DECIDED (K-25): refuse this read AT TRANSLATION. The refusal is correct, the
-message names python's rule and the reason: a variable belongs to the function,
-so the iteration that skips the branch reads the value the iteration before it
-left; on the device each iteration is its own work item with a private local,
-and "the iteration before it" is another work item -- a loop-carried dependency
-in iteration order, the same shape as `out[i + 1] = out[i] + 1`, which the
-package refuses as a race. No device can compute python's answer here.
-
-The scope of the refusal, measured shape by shape (`a = [1, -1, 5, -5]`):
-
-| Shape | python | every device | Under the decision |
-|---|---|---|---|
-| A. `if a[i] > 0: v = 1.0` then `out[i] = v`, directly in the body | `[1, 1, 1, 1]` | `[1, 0, 1, 0]` | refused |
-| G. `v = 0.0` ABOVE the loop, then `if a[i] > 0: v = 1.0`, then `out[i] = v` | `[1, 1, 1, 1]` | `[1, 0, 1, 0]` | refused -- a value above the loop does not remove the leak |
-| H. the same with the assignment in a NESTED `if/else`, the outer `if` having no `else` | `[0.5, 0.5, 1, 1]` | `[0.5, 0, 1, 0]` | refused |
-| D. the branch never taken for any element | `UnboundLocalError` | `[0, 0, 0, 0]` | refused -- the same SOURCE shape as A, which a static rule cannot tell apart |
-| B. the branch and the read both inside a SERIAL loop of one work item | `[4, 4, 4, 4]` | `[4, 4, 4, 4]` | NOT refused: the leak stays inside one thread and the device already matches python |
-| C. a serial loop assigns, the body reads after it | `[0, 1, 2, 3]` | the same | legal |
-| F. `if/else` with both branches assigning | `[1, -1, 1, -1]` | the same | legal |
-| E. the read BEFORE any assignment in the body | `UnboundLocalError` | already refused: "'v' is assigned inside a branch or loop, so it has no value yet at this point: give it one before the branch" | already refused |
-
-Two facts the implementation has to carry. (1) The existing refusal for E is
-ORDER-based -- it fires when the read precedes the assignment -- so A, G and H
-slip past it, and its own advice ("give it one before the branch") leads
-straight to G, which diverges the same way. The rule that covers all of them
-is: a read in the magic loop's body is refused whenever a path from the start
-of the work item to that read does not assign the name, UNLESS the nearest
-enclosing loop of the assignment is a serial loop that certainly runs, so the
-value comes from an earlier iteration of the SAME work item (B, C). (2) G
-widens the user-visible rule: "give the variable a value above the loop" does
-not make a device match python either, so the message must say what does --
-assign in an `else`, or compute the value without a conditional.
 
 <a id="k-29"></a>
 ### K-29 (S1) A private int accumulator that outgrows int32 wraps silently on every device
@@ -668,7 +605,8 @@ shift counts past the width, chained
 comparisons, `and`/`or` operand values,
 NaN in `max` and in `x != x`, complex arithmetic, int64 literals and
 `int=np.int64`, float literals, ternaries and `while` loops inside a work item,
-branch-scoped variables (both branches assigning; one branch is K-25), value
+branch-scoped variables (both branches assigning; a value assigned unconditionally before
+the branch; one branch is refused, see `tests/test_kernel_branch_assigned_local.py`), value
 returns (first claim wins, tuples, `None`),
 atomic `+=` on a shared scalar and on data-driven indices, `global X += 1`,
 helpers writing array arguments (directly, through an alias, through a member),

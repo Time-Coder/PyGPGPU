@@ -167,6 +167,7 @@ class _ExpressionsMixin:
         # value read inside the magic loop races or restarts per work item. Checked
         # before any binding lookup, because the conditions are name-based.
         self._refuse_per_item_read(node)
+        self._refuse_branch_assigned_read(node)
         host:Optional[HostValueEntry] = self.host_values.get(node.id)
         if host is not None:
             # The host created this object; on the device it is just the parameter that

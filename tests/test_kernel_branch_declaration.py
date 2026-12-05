@@ -80,11 +80,21 @@ def test_a_name_from_a_loop_body_survives_the_loop(gpu_backend: str) -> None:
     assert np.allclose(np.asarray(out), np.float32(10.0))
 
 
-def test_a_branch_that_did_not_run_leaves_zero(gpu_backend: str) -> None:
-    """The documented divergence: python raises, a device reads the hoisted zero."""
+def test_a_branch_that_did_not_run_is_refused(gpu_backend: str) -> None:
+    """A branch that never runs is the SAME source shape as one that sometimes runs.
+
+    This used to pin the documented divergence ("python raises, a device reads the hoisted
+    zero"). K-25 decided that shape is refused instead: a static rule cannot tell `flag = -1`
+    apart from `flag = 1` -- the branch is introduced in the body with nothing before it --
+    so both are refused at translation, with python's rule and the reason named. The oracle
+    still raises UnboundLocalError for it, which is the answer no device can give.
+    """
     out = np.zeros(4, dtype=np.float32)
-    assigned_in_one_branch[gpu_backend](out, -1)
-    assert np.allclose(np.asarray(out), np.float32(0.0))
+    with pytest.raises(SyntaxError) as caught:
+        assigned_in_one_branch[gpu_backend](out, -1)
+    assert "assigned inside a branch and read unconditionally" in str(caught.value)
+    with pytest.raises(UnboundLocalError):
+        assigned_in_one_branch["python"](out, -1)
 
 
 def test_the_interpreter_agrees_where_it_can() -> None:
