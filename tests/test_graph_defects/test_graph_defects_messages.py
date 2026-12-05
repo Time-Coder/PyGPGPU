@@ -38,7 +38,7 @@ def test_g13_a_second_positional_int_is_refused_as_the_dtype_it_is():
     @graph
     def pipeline(out):
         tmp = np.zeros(2, 2)
-        copy[(2,)](tmp, out)
+        copy[(1, 2)](tmp, out)
 
     _build_raises(pipeline, np.zeros(2, np.float32),
                   match="dtype must be a numpy spelling")
@@ -51,8 +51,8 @@ def test_g13_a_positional_dtype_builds_and_runs(gpu_backend):
     @graph
     def pipeline(out):
         tmp = np.zeros(4, np.float32)
-        fill[(4,)](tmp)
-        copy[(4,)](tmp, out)
+        fill[(1, 4)](tmp)
+        copy[(1, 4)](tmp, out)
 
     out = np.zeros(4, np.float32)
     pipeline[backend](out)
@@ -64,7 +64,7 @@ def test_g13_a_double_dtype_spelling_is_refused():
     @graph
     def pipeline(out):
         tmp = np.zeros(4, np.float32, dtype=np.float32)
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="spelled twice")
@@ -86,7 +86,7 @@ def test_g15_the_refusal_names_the_statement_s_file_line():
 
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
         # --- filler comments: the offending statement is far from the def ---
         # filler
         # filler
@@ -117,7 +117,7 @@ def _this_file_lines():
 def test_g19_a_second_bracket_names_its_own_cause():
     """`pipeline['cuda'][(4,)]` reads as a second bracket on a selected graph.
 
-    The kernel spelling `pipeline['cuda'][(4,)](...)` is what a reader coming
+    The kernel spelling `pipeline['cuda'][(1, 4)](...)` is what a reader coming
     from `@kernel` writes, and the old answer was `TypeError: '_GraphCall'
     object is not subscriptable`, which names no cause. A graph has no work
     size of its own -- the node brackets inside the body freeze the geometry --
@@ -126,7 +126,7 @@ def test_g19_a_second_bracket_names_its_own_cause():
     """
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     with pytest.raises(ValueError) as caught:
         pipeline["cuda"][(4,)]
@@ -152,7 +152,7 @@ def test_g16_a_docstring_is_inert():
     @graph
     def pipeline(out):
         """The body's own documentation."""
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     plan = pipeline._plan_for((np.zeros(4, np.float32),))
     assert [node.name for node in plan.nodes] == ["fill"]
@@ -163,7 +163,7 @@ def test_g16_print_names_the_builtin():
     @graph
     def pipeline(out):
         print("hi")
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32), match="python builtin")
 
@@ -173,7 +173,7 @@ def test_g16_a_host_assignment_names_the_host_work():
     @graph
     def pipeline(out):
         x = 1
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="host work the plan cannot carry")
@@ -193,7 +193,7 @@ def test_g16_a_receiver_member_store_names_the_member():
         @graph
         def run(self, out):
             self.factor = 7.0
-            fills_local[(4,)](out)
+            fills_local[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="receiver member"):
         Holder().run(np.zeros(4, np.float32))
@@ -204,7 +204,7 @@ def test_g16_a_star_args_parameter_refuses_at_decoration():
     with pytest.raises(ValueError, match=r"takes no \*outs"):
         @graph
         def pipeline(*outs):
-            fill[(4,)](outs[0])
+            fill[(1, 4)](outs[0])
 
 
 def test_g16_a_kwargs_parameter_refuses_at_decoration():
@@ -212,7 +212,7 @@ def test_g16_a_kwargs_parameter_refuses_at_decoration():
     with pytest.raises(ValueError, match=r"takes no \*\*kw"):
         @graph
         def pipeline(**kw):
-            fill[(4,)](kw["out"])
+            fill[(1, 4)](kw["out"])
 
 
 def test_g16_a_module_attribute_callee_names_the_scope():

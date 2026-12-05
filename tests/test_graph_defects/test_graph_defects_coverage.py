@@ -25,7 +25,7 @@ def test_g04_a_small_bracket_is_refused(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     out = np.zeros(8, np.float32)
     with pytest.raises(ValueError, match="would never be visited"):
@@ -44,7 +44,7 @@ def test_g04_a_larger_bracket_covers(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     out = np.zeros(2, np.float32)
     pipeline[backend](out)
@@ -62,7 +62,7 @@ def test_g04_the_plain_call_refuses_the_same_shape(gpu_backend):
 
     out = np.zeros(8, np.float32)
     with pytest.raises(ValueError, match="would never be visited"):
-        fill[backend][(4,)](out)
+        fill[backend][(1, 4)](out)
 
 
 def test_g04_refused_after_another_graph_compiled_the_kernel(gpu_backend):
@@ -83,11 +83,11 @@ def test_g04_refused_after_another_graph_compiled_the_kernel(gpu_backend):
 
     @graph
     def first(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     @graph
     def second(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     # The first graph compiles the kernel: the second graph's warm-up then
     # takes the already-compiled branch for its node.
@@ -103,7 +103,7 @@ def test_g04_refused_after_another_graph_compiled_the_kernel(gpu_backend):
 def test_g18_a_member_argument_can_be_the_loop_domain(gpu_backend):
     """A node whose loop domain IS a receiver-member argument covers, not KeyErrors.
 
-    `add_into[(4,)](self.data, other)` makes the member array the kernel's
+    `add_into[(1, 4)](self.data, other)` makes the member array the kernel's
     domain parameter. `bindings._extent_source` answers ("member", name) for
     that parameter and the launch derives the extent from the instance, but
     `coverage.self_value_of` resolved only `arg_params`, `_self_<attr>` names
@@ -124,7 +124,7 @@ def test_g18_a_member_argument_can_be_the_loop_domain(gpu_backend):
 
         @graph
         def run(self, other):
-            add_into[(4,)](self.data, other)   # the loop's domain IS the member
+            add_into[(1, 4)](self.data, other)   # the loop's domain IS the member
             return other
 
     holder: Holder = Holder(np.ones(4, np.float32))
@@ -153,9 +153,9 @@ def test_g04_refused_after_a_plain_call_compiled_the_kernel(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
-    fill[backend][(4,)](np.zeros(4, np.float32))
+    fill[backend][(1, 4)](np.zeros(4, np.float32))
     out = np.zeros(8, np.float32)
     with pytest.raises(ValueError, match="would never be visited"):
         pipeline[backend](out)
@@ -173,7 +173,7 @@ def test_g04_a_counted_domain_agrees_with_its_bracket(gpu_backend):
 
     @graph
     def pipeline(out, n):
-        fill_counted[(8,)](out, n)
+        fill_counted[(1, 8)](out, n)
 
     out = np.zeros(8, np.float32)
     pipeline[backend](out, np.int32(8))

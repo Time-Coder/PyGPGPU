@@ -39,13 +39,6 @@ def test_a_bare_none_bracket_means_automatic():
     assert local_size is None
 
 
-@pytest.mark.parametrize("item", [(None,), (4, None)])
-def test_the_other_automatic_spellings_still_parse(item):
-    """The spellings that already worked keep working, so the fix is not a rewrite."""
-    globals_size, local_size = _parse_work_item(item)
-    assert globals_size is None or isinstance(globals_size, tuple)
-
-
 # ---------------------------------------------------------------------------
 # ``name:ordinal`` on a numeric device selector
 # ---------------------------------------------------------------------------

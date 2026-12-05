@@ -40,8 +40,8 @@ def test_g17_a_zeros_creation_reads_zeros(gpu_backend):
     @graph
     def g(out):
         tmp = np.zeros(4, dtype=np.float32)
-        fill[(4,)](tmp)
-        copy[(4,)](tmp, out)
+        fill[(1, 4)](tmp)
+        copy[(1, 4)](tmp, out)
 
     out = np.full(4, 7.0, np.float32)
     g[backend](out)
@@ -55,7 +55,7 @@ def test_g17_the_answer_is_stable_across_repeated_calls(gpu_backend):
     @graph
     def g(out):
         tmp = np.zeros(4, dtype=np.float32)
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     out = np.full(4, 7.0, np.float32)
     for _round in range(4):
@@ -71,7 +71,7 @@ def test_g17_a_full_creation_carries_its_fill(gpu_backend):
     @graph
     def g(out):
         tmp = np.full(4, 2.5, dtype=np.float32)
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     out = np.zeros(4, np.float32)
     g[backend](out)
@@ -85,7 +85,7 @@ def test_g17_a_creation_fed_to_arithmetic_reads_its_fill(gpu_backend):
     @graph
     def g(out):
         tmp = np.full(4, 3.0, dtype=np.float32)
-        add_value[(4,)](tmp, 1.0, out)
+        add_value[(1, 4)](tmp, 1.0, out)
 
     out = np.zeros(4, np.float32)
     g[backend](out)

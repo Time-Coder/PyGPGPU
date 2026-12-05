@@ -1,11 +1,11 @@
 """A method graph's receiver joins the data flow: `self.<kernel>` and members.
 
 Two spellings carry the call's instance into the plan. A method-kernel
-NODE (`self.scale[(4,)](x, out)`) packs the scalar members into the struct
+NODE (`self.scale[(1, 4)](x, out)`) packs the scalar members into the struct
 the compiled kernel declares as its first device argument and trails the
 caller's params with one `_self_<attr>` parameter per ndarray member the
 body reads -- both bound to graph-lifetime buffers refreshed from the
-instance per call. A member ARGUMENT (`fill[(4,)](out, self.factor)`) is
+instance per call. A member ARGUMENT (`fill[(1, 4)](out, self.factor)`) is
 the other direction: the binder records the member NAME, the executors
 fill the scalar slot from the instance per launch, and an ndarray member
 binds its own buffer, refreshed the same way. Members are READ-ONLY
@@ -50,8 +50,8 @@ def test_a_receiver_flows_to_method_kernel_nodes(gpu_backend):
 
         @graph
         def run(self, x, mid, out):
-            self.scale[(4,)](x, mid)
-            self.add_bias[(4,)](mid, out)
+            self.scale[(1, 4)](x, mid)
+            self.add_bias[(1, 4)](mid, out)
 
     h: Pipeline = Pipeline(2.0, 10.0)
     x = np.arange(4, dtype=np.float32)
@@ -94,7 +94,7 @@ def test_a_receiver_member_array_flows(gpu_backend):
 
         @graph
         def run(self, out):
-            self.gather[(4,)](out)
+            self.gather[(1, 4)](out)
 
     h: WithTable = WithTable()
     out = np.zeros(4, dtype=np.float32)
@@ -122,7 +122,7 @@ def test_a_member_write_is_refused():
 
         @graph
         def run(self, out):
-            self.counter[(4,)](out)
+            self.counter[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="writes the receiver member"):
         Holder.run._plan_for((np.zeros(4, np.float32),), Holder())
@@ -140,7 +140,7 @@ def test_a_member_array_write_is_refused():
 
         @graph
         def run(self, out):
-            self.scatter[(4,)](out)
+            self.scatter[(1, 4)](out)
 
     holder: Holder = Holder()
     with pytest.raises(SyntaxError, match="writes the receiver member"):
@@ -161,7 +161,7 @@ def test_a_bare_method_kernel_name_still_refuses():
 
     @graph
     def pipeline(out):
-        method_kernel[(4,)](out)
+        method_kernel[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="method kernel"):
         pipeline._plan_for((np.zeros(4, np.float32),))
@@ -201,8 +201,8 @@ def test_a_receiver_member_argument_flows(gpu_backend):
             # kernel whose node carries the struct (`self.factor`,
             # `self.weight` in its body) -- the two member mechanisms in
             # one plan.
-            fill_v[(4,)](out, self.factor)
-            self.scale[(4,)](out, out)
+            fill_v[(1, 4)](out, self.factor)
+            self.scale[(1, 4)](out, out)
 
     h: Holder = Holder(2.0, 10.0)
     out = np.zeros(4, dtype=np.float32)
@@ -250,7 +250,7 @@ def test_an_array_member_argument_flows(gpu_backend):
 
         @graph
         def run(self, out):
-            gather[(4,)](out, self.table)
+            gather[(1, 4)](out, self.table)
 
     h: Holder = Holder(np.arange(4, dtype=np.float32))
     out = np.zeros(4, dtype=np.float32)
@@ -298,7 +298,7 @@ def test_an_array_member_argument_write_through_refuses():
 
         @graph
         def run(self, out):
-            scatter[(4,)](out, self.table)
+            scatter[(1, 4)](out, self.table)
 
     with pytest.raises(ValueError, match="writes through receiver member"):
         Holder.run._plan_for((np.arange(4, dtype=np.float32),), Holder())
@@ -330,7 +330,7 @@ def test_an_array_member_argument_extents_flow(gpu_backend):
             # The graph parameter is the OUTPUT only; the input arrives
             # through the member -- both instances carry 8 elements, the
             # bracket's frozen geometry.
-            scale_by[(8,)](out, self.table)
+            scale_by[(1, 8)](out, self.table)
 
     first: Holder = Holder(np.arange(8, dtype=np.float32))
     out = np.zeros(8, dtype=np.float32)
@@ -359,7 +359,7 @@ def test_a_foreign_attribute_argument_refuses():
 
     @graph
     def pipeline(out):
-        fill_v[(4,)](out, other.factor)
+        fill_v[(1, 4)](out, other.factor)
 
     with pytest.raises(SyntaxError, match="cannot evaluate"):
         pipeline._plan_for((np.zeros(4, np.float32),))
@@ -390,7 +390,7 @@ def test_a_receiver_nodes_oracle_runs_serially(gpu_backend, monkeypatch):
 
         @graph
         def run(self, x, out):
-            self.scale[(4,)](x, out)
+            self.scale[(1, 4)](x, out)
 
     from pygpgpu.kernel.decorator import PyKernel
 

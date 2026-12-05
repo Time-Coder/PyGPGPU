@@ -255,7 +255,7 @@ def test_a_block_launches_a_child_kernel()->None:
     """The device-side launch a block can perform: CUDA's dynamic parallelism.
 
     A body that launches a child delegates the work division to it, so it needs no magic
-    loop of its own -- the launch IS its work size. This is the same `child[(n,)](...)`
+    loop of its own -- the launch IS its work size. This is the same `child[(n, 1)](...)`
     spelling a `@kernel` body uses, which is what makes the block and the decorator one
     execution model rather than two.
 
@@ -267,7 +267,7 @@ def test_a_block_launches_a_child_kernel()->None:
     a:np.ndarray = np.arange(4, dtype=np.float32)
     out:np.ndarray = np.zeros(4, dtype=np.float32)
     with inline, kernel(default_device="cuda"):
-        _double_child[(out.shape[0],)](a, out)
+        _double_child[(out.shape[0], 1)](a, out)
     _close(out, a * 2.0)
 
 
@@ -283,7 +283,7 @@ def test_a_child_kernel_launched_from_a_block_gets_its_extent()->None:
     a:np.ndarray = np.arange(6, dtype=np.float32)
     out:np.ndarray = np.zeros(6, dtype=np.float32)
     with inline, kernel(default_device="cuda"):
-        _double_child[(out.shape[0],)](a, out)
+        _double_child[(out.shape[0], 1)](a, out)
     _close(out, a * 2.0)
 
 
@@ -293,7 +293,7 @@ def test_a_backend_without_device_side_launch_says_so()->None:
     out:np.ndarray = np.zeros(4, dtype=np.float32)
     with pytest.raises(SyntaxError, match="dynamic parallelism"):
         with inline, kernel(default_device="opencl"):
-            _double_child[(out.shape[0],)](a, out)
+            _double_child[(out.shape[0], 1)](a, out)
 
 
 # ---------------------------------------------------------------------------
@@ -301,13 +301,14 @@ def test_a_backend_without_device_side_launch_says_so()->None:
 # ---------------------------------------------------------------------------
 
 
-def test_threads_per_block_sets_the_group_width(backend)->None:
+def test_threads_per_block_alone_is_refused()->None:
+    """A launch states (blocks, threads) together: one alone does not say which launch."""
     a:np.ndarray = np.arange(8, dtype=np.float32)
     out:np.ndarray = np.zeros(8, dtype=np.float32)
-    with inline, kernel(default_device=backend, threads_per_block=4):
-        for i in range(out.shape[0]):
-            out[i] = a[i] + 1.0
-    _close(out, a + 1.0)
+    with pytest.raises(ValueError, match="state the launch together"):
+        with inline, kernel(default_device="python", threads_per_block=4):
+            for i in range(out.shape[0]):
+                out[i] = a[i] + 1.0
 
 
 def test_blocks_and_threads_together_set_the_launch(backend)->None:

@@ -29,8 +29,8 @@ def test_g11_a_launch_result_delivers_the_returned_array(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        fill[(4,)](out)
-        copy[(4,)](out, out)
+        fill[(1, 4)](out)
+        copy[(1, 4)](out, out)
         return out
 
     x = np.zeros(4, np.float32)
@@ -46,8 +46,8 @@ def test_g11_the_blocking_call_answers_the_same(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        fill[(4,)](out)
-        copy[(4,)](out, out)
+        fill[(1, 4)](out)
+        copy[(1, 4)](out, out)
         return out
 
     out = np.zeros(4, np.float32)
@@ -61,8 +61,8 @@ def test_g11_a_tuple_return_delivers_the_tuple(gpu_backend):
 
     @graph
     def pipeline(x, a, b):
-        fill[(4,)](a)
-        copy[(4,)](a, b)
+        fill[(1, 4)](a)
+        copy[(1, 4)](a, b)
         return a, b
 
     a = np.zeros(4, np.float32)
@@ -77,7 +77,7 @@ def test_g11_a_bare_return_delivers_none(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     out = np.zeros(4, np.float32)
     assert pipeline[backend].launch(out).result() is None

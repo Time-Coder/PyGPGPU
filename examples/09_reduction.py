@@ -19,9 +19,9 @@ A gid-style kernel (`get_global_id`) has no loop for the automatic work size to 
 the iteration domain from, so each one names it in the decorator: `@kernel(domain="x")`.
 That is part of the signature and emits no device code; it tells the launcher that
 `x`'s full shape is the domain. Without it, the call raises rather than
-silently launching a one-work-item grid. A bracketed launch such as
-`k[(total, local)](...)` also works, and the total must be a multiple of the per-group
-size.
+silently launching a one-work-item grid. A bracketed launch states the launch in CUDA's
+own terms -- `k[(blocks, threads)](...)`, so `k[(n // 256, 256)]` is n work items in
+256-wide groups.
 
 The output slot is `int32` because `atomic_add` only supports integer element
 types. Two ways to sum floats: scale the data to integers, or use the local-memory

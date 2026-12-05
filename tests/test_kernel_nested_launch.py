@@ -24,20 +24,20 @@ def child(out: np.ndarray):
 @kernel
 def parent(out: np.ndarray):
     """A work item launches ``child`` over the same span."""
-    child[(out.shape[0],)](out)
+    child[(out.shape[0], 1)](out)
 
 
 @kernel
 def parent_with_group(out: np.ndarray):
     """The bracket's second entry is the local work size."""
-    child[(out.shape[0], 4)](out)
+    child[(out.shape[0] // 4, 4)](out)
 
 
 @kernel
 def two_children(first: np.ndarray, second: np.ndarray):
     """Two launches of one kernel: the definition is shared, not duplicated."""
-    child[(first.shape[0],)](first)
-    child[(second.shape[0],)](second)
+    child[(first.shape[0], 1)](first)
+    child[(second.shape[0], 1)](second)
 
 
 def test_a_kernel_can_launch_a_kernel():
@@ -57,7 +57,7 @@ def magic_child(a: np.ndarray, out: np.ndarray):
 @kernel
 def magic_parent(a: np.ndarray, out: np.ndarray):
     """A magic-loop child launched from device code must forward its extent."""
-    magic_child[(out.shape[0],)](a, out)
+    magic_child[(out.shape[0], 1)](a, out)
 
 
 def test_a_magic_loop_child_gets_its_extent_forwarded():
@@ -86,14 +86,14 @@ def test_a_magic_loop_child_forwards_the_extent_of_a_renamed_argument():
 
     @kernel
     def renamed_parent(left, right):
-        renamed_child[(right.shape[0],)](left, right)
+        renamed_child[(right.shape[0], 1)](left, right)
 
     renamed_parent["cuda"](a, out)
     np.testing.assert_allclose(out, a + 1.0)
 
 
 def test_a_nested_launch_takes_a_work_size_and_a_group():
-    """`child[(n, local)]` splits the same span, exactly as a host launch would."""
+    """`child[(n // local, local)]` splits the same span, exactly as a host launch would."""
     out = np.zeros(8, dtype=np.int32)
     parent_with_group["cuda"](out)
     np.testing.assert_array_equal(out, np.arange(8, dtype=np.int32) * 2)
@@ -180,7 +180,7 @@ def test_a_bare_child_launch_and_a_bracketed_one_agree():
 
     @kernel
     def bracketed_parent(a: np.ndarray, out: np.ndarray):
-        sized_child[(out.shape[0],)](a, out)
+        sized_child[(out.shape[0], 1)](a, out)
 
     bare_parent["cuda"](a, derived)
     bracketed_parent["cuda"](a, written)
@@ -199,7 +199,7 @@ def test_a_device_selector_in_a_child_launch_is_ignored_with_a_warning():
 
     @kernel
     def parent_with_selector(out: np.ndarray):
-        child["cuda"][(out.shape[0],)](out)
+        child["cuda"][(out.shape[0], 1)](out)
 
     out = np.zeros(8, dtype=np.int32)
     with pytest.warns(NestedLaunchWarning, match="no effect on the child"):
@@ -413,7 +413,7 @@ def test_a_nested_launch_ignores_a_backend_selector_with_a_warning():
 
     @kernel
     def picks_a_backend(out: np.ndarray):
-        child["opencl"][(out.shape[0],)](out)
+        child["opencl"][(out.shape[0], 1)](out)
 
     out = np.zeros(8, dtype=np.int32)
     with pytest.warns(NestedLaunchWarning, match="cannot|no effect"):

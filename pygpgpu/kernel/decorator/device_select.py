@@ -51,7 +51,12 @@ def _parse_work_item(item:object)->Tuple[Optional[Tuple[int, ...]], Optional[Tup
     blocks per grid and how many threads per block -- because that is the spelling those
     readers already use, and OpenCL users who want a work group write ``local=`` in their
     own API rather than a bracket. So ``k[(4, 256)]`` is 4 blocks of 256 threads: 1024 work
-    items. ``k[(n,)]`` / ``k[n]`` is a plain item count with an automatic group size.
+    items. A bare item count with an automatic group size -- ``k[n]`` / ``k[(n,)]`` -- is
+    NOT a bracket: a bare number reads as one block, so the same launch is ``k[(1, n)]``
+    and the count-with-auto-group form is ``None`` (the automatic work size). The refusal
+    names both replacements, because the two shapes a bare count could mean are different
+    launches: ``k[(1, n)]`` is n threads in one block; ``None`` lets the launch derive a
+    work size from the domain. What the caller meant is theirs to say.
 
     What travels onwards is the *total work-item* form every backend already speaks
     (``global`` items split by a ``local`` group size), computed here as
@@ -62,12 +67,9 @@ def _parse_work_item(item:object)->Tuple[Optional[Tuple[int, ...]], Optional[Tup
     old spelling needed: a total size could fail to divide by the group size, while a block
     count multiplied by a thread count always divides (the quotient *is* the block count).
 
-    ``None`` still means "automatic". A one-element bracket is a bare item count, so it is
-    the same number under either spelling and needs no conversion.
+    ``None`` still means "automatic".
     """
-    def norm(v:object)->Optional[Tuple[int, ...]]:
-        if v is None:
-            return None
+    def norm(v:object)->Tuple[int, ...]:
         if isinstance(v, int):
             return (v,)
         if isinstance(v, tuple):
@@ -77,33 +79,25 @@ def _parse_work_item(item:object)->Tuple[Optional[Tuple[int, ...]], Optional[Tup
             return t
         raise TypeError(f"work size entry must be int or tuple of ints, got {type(v).__name__}")
 
-    def blocks_and_threads(blocks:Optional[Tuple[int, ...]],
-                           threads:Optional[Tuple[int, ...]]
-                           )->Tuple[Optional[Tuple[int, ...]], Optional[Tuple[int, ...]]]:
-        """``(blocks, threads)`` -> the ``(global, local)`` form the backends speak."""
-        if blocks is None or threads is None:
-            # One half alone: `threads` alone has no meaning (a group size with no grid),
-            # and `blocks` alone keeps the old "count with an automatic group" reading,
-            # which is the same number either way.
-            return blocks, threads
-        return blocks_to_global(blocks, threads)
-
     if item is None:
-        # The automatic work size, in the spelling the refusal below tells the caller to
-        # use. It used to reach that `raise` -- `norm` recognises None, but it is only
-        # called from the int and tuple branches, so the plain form was the one spelling of
-        # "automatic" that failed while `(None,)` and `(4, None)` both worked.
+        # The automatic work size, the one bracket-less spelling.
         return None, None
-    if isinstance(item, int):
-        return norm(item), None
-    if isinstance(item, tuple):
-        if len(item) == 1:
-            return norm(item[0]), None
-        if len(item) == 2:
-            return blocks_and_threads(norm(item[0]), norm(item[1]))
+    if isinstance(item, tuple) and len(item) == 2:
+        return blocks_to_global(norm(item[0]), norm(item[1]))
+    if isinstance(item, int) or (isinstance(item, tuple) and len(item) == 1):
+        raise ValueError(
+            f"a work-size bracket states a CUDA launch: (blocks, threads) -- a bare "
+            f"count {item!r} does not say which. The same launch is k[(1, count)] "
+            f"(one block of count threads), or pass None and let the launch derive "
+            f"a work size from the kernel's domain")
+    if isinstance(item, tuple) and len(item) not in (1, 2):
+        raise ValueError(
+            "a work-size bracket states a CUDA launch as (blocks, threads); for a "
+            "multi-axis launch spell ((bx, by), (tx, ty)) -- the two sides must name "
+            "the same rank")
     raise TypeError(
-        "work size bracket must be n, (blocks,), or (blocks, threads) -- a CUDA-style "
-        "launch; use None for an automatic size")
+        "work size bracket must be (blocks, threads) or ((blocks...), (threads...)) -- "
+        "a CUDA-style launch; use None for an automatic size")
 
 
 # Vendor spellings people reach for, mapped to a substring of the vendor string the

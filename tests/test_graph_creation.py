@@ -47,8 +47,8 @@ def test_a_body_creation_flows_between_nodes(gpu_backend):
     @graph
     def pipeline(x, out):
         tmp = np.zeros(4, dtype=np.float32)
-        fill_local[(4,)](tmp, 1.0)
-        scale_local[(4,)](tmp, out)
+        fill_local[(1, 4)](tmp, 1.0)
+        scale_local[(1, 4)](tmp, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -83,9 +83,9 @@ def test_a_runtime_branch_runs_the_taken_body_on_cuda(gpu_backend):
     @graph
     def pipeline(flag, out):
         if flag:
-            fill_local[(4,)](out, 1.0)
+            fill_local[(1, 4)](out, 1.0)
         else:
-            fill_local[(4,)](out, 2.0)
+            fill_local[(1, 4)](out, 2.0)
 
     if gpu_backend in ("hip", "opencl"):
         with pytest.raises(NotImplementedError, match="conditional graph nodes"):
@@ -136,8 +136,8 @@ def test_the_spine_after_a_conditional_is_ordered(gpu_backend):
     @graph
     def pipeline(flag, out):
         if flag:
-            fill_local[(4,)](out, 3.0)
-        scale_local[(4,)](out, out)
+            fill_local[(1, 4)](out, 3.0)
+        scale_local[(1, 4)](out, out)
 
     if gpu_backend in ("hip", "opencl"):
         with pytest.raises(NotImplementedError, match="conditional graph nodes"):
@@ -181,10 +181,10 @@ def test_a_created_buffer_between_free_limbs_is_audited(gpu_backend):
     @graph
     def unordered(out):
         tmp = np.zeros(4, dtype=np.float32)
-        fa = fill_local[(4,)].launch(tmp, 1.0)
-        fb = fill_local[(4,)].launch(tmp, 2.0)
+        fa = fill_local[(1, 4)].launch(tmp, 1.0)
+        fb = fill_local[(1, 4)].launch(tmp, 2.0)
         with fa, fb:
-            scale_local[(4,)](tmp, out)
+            scale_local[(1, 4)](tmp, out)
 
     with pytest.raises(SyntaxError, match="declares no dependence"):
         unordered["python"](np.zeros(4, dtype=np.float32))
@@ -201,7 +201,7 @@ def test_a_creation_refusals():
     def twice(out):
         tmp = np.zeros(4, dtype=np.float32)
         tmp = np.zeros(8, dtype=np.float32)
-        fill_v[(4,)](tmp, 1.0)
+        fill_v[(1, 4)](tmp, 1.0)
 
     with pytest.raises(SyntaxError, match="created twice"):
         _plan_of(twice, (np.zeros(4, np.float32),))
@@ -209,7 +209,7 @@ def test_a_creation_refusals():
     @graph
     def runtime_shape(out, n):
         tmp = np.zeros(n, dtype=np.float32)
-        fill_v[(4,)](tmp, 1.0)
+        fill_v[(1, 4)](tmp, 1.0)
 
     with pytest.raises(SyntaxError, match="build-time ints"):
         _plan_of(runtime_shape, (np.zeros(4, np.float32), np.float32(4)))
@@ -217,7 +217,7 @@ def test_a_creation_refusals():
     @graph
     def runtime_dtype(out):
         tmp = np.zeros(4, dtype=out.dtype)
-        fill_v[(4,)](tmp, 1.0)
+        fill_v[(1, 4)](tmp, 1.0)
 
     with pytest.raises(SyntaxError, match="numpy spelling"):
         _plan_of(runtime_dtype, (np.zeros(4, np.float32),))
@@ -225,7 +225,7 @@ def test_a_creation_refusals():
     @graph
     def shadow_param(tmp):
         tmp = np.zeros(4, dtype=np.float32)
-        fill_v[(4,)](tmp, 1.0)
+        fill_v[(1, 4)](tmp, 1.0)
 
     with pytest.raises(SyntaxError, match="must not shadow the graph parameter"):
         _plan_of(shadow_param, (np.zeros(4, np.float32),))

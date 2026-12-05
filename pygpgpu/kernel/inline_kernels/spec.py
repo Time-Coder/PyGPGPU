@@ -40,14 +40,21 @@ def _work_size(blocks_per_grid:object,
                                                   Optional[Tuple[int, ...]]]:
     """The head's work-size pair as the ``(global, local)`` form the launch speaks.
 
-    ``blocks_per_grid`` alone is a bare item count (the same reading a one-element bracket
-    has); with ``threads_per_block`` the two are CUDA's ``(blocks, threads)`` pair, converted
-    by the same `_parse_work_item` a bracket goes through, so there is one conversion rule.
+    The two are CUDA's ``(blocks, threads)`` pair, converted by the same
+    `_parse_work_item` a bracket goes through, so there is one conversion rule -- and the
+    same requirement: a bare count does not say which launch the caller means, so
+    ``blocks_per_grid`` without ``threads_per_block`` refuses. Spell both, or neither
+    (`None, None` -- the decorated spelling, whose domain or magic loop states the size).
     """
     from ..decorator.device_select import _parse_work_item  # noqa: PLC0415
 
-    if threads_per_block is None:
-        return _parse_work_item(blocks_per_grid)
+    if blocks_per_grid is None and threads_per_block is None:
+        return None, None
+    if blocks_per_grid is None or threads_per_block is None:
+        raise ValueError(
+            "blocks_per_grid and threads_per_block state the launch together as "
+            "(blocks, threads): give both, or give neither and let the block's magic "
+            "loop declare its domain")
     return _parse_work_item((blocks_per_grid, threads_per_block))
 
 
@@ -83,13 +90,13 @@ class _KernelSpec:
         self.type_map:Optional[Dict[str, object]] = type_map
         self.global_size:Optional[Tuple[int, ...]]
         self.local_size:Optional[Tuple[int, ...]]
-        self.global_size, self.local_size = _work_size(blocks_per_grid, threads_per_block)
         stated_size:bool = (blocks_per_grid is not None or threads_per_block is not None)
         if domain is not None and stated_size:
             raise SyntaxError(
                 "@kernel(domain=...) and blocks_per_grid=/threads_per_block= both state the "
                 "work size, so an inline kernel may carry one of them, not both: the domain "
                 "derives the size from an array's shape, the pair states it directly")
+        self.global_size, self.local_size = _work_size(blocks_per_grid, threads_per_block)
 
     # ----- the decorator half -----
 

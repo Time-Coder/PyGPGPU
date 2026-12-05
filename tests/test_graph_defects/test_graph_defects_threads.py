@@ -50,7 +50,7 @@ def test_g06_threads_on_one_graph_object_agree(gpu_backend, blocking):
 
     @graph
     def pipeline(out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     outs = [np.zeros(4, np.float32) for _ in range(8)]
     errors = _run_threads(pipeline, backend, outs, blocking)
@@ -66,7 +66,7 @@ def test_g06_threads_on_separate_executors_still_agree(gpu_backend):
 
     @graph
     def pipeline(out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     # Two graphs with different VALUE signatures on opencl instantiate
     # different executors; on cuda/hip the same executor serves both, and

@@ -40,21 +40,21 @@ def combine(a, b, out):
 def test_bare_calls_chain():
     @graph
     def pipeline(x, out):
-        fill[(4,)](out)
-        copy[(4,)](x, out)
+        fill[(1, 4)](out)
+        copy[(1, 4)](x, out)
 
     plan = _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
     assert [node.name for node in plan.nodes] == ["fill", "copy"]
     assert plan.nodes[0].parents == set()
     assert plan.nodes[1].parents == {0}
-    assert plan.nodes[0].work_sizes == (4,)
+    assert plan.nodes[0].work_sizes == (1, 4)
 
 
 def test_launch_limbs_are_free_until_declared():
     @graph
     def pipeline(out, tmp):
-        fa = fill[(4,)].launch(out)
-        fb = fill[(4,)].launch(tmp)
+        fa = fill[(1, 4)].launch(out)
+        fb = fill[(1, 4)].launch(tmp)
         with fa, fb:
             pass
 
@@ -66,13 +66,13 @@ def test_launch_limbs_are_free_until_declared():
 def test_diamond_with_scoped_joins():
     @graph
     def pipeline(x, out, t1, t2):
-        fa = copy[(4,)].launch(x, t1)
+        fa = copy[(1, 4)].launch(x, t1)
         with fa:
-            fb = copy[(4,)].launch(t1, t2)
+            fb = copy[(1, 4)].launch(t1, t2)
         with fa:
-            fc = copy[(4,)].launch(t1, out)
+            fc = copy[(1, 4)].launch(t1, out)
         with fb, fc:
-            fd = combine[(4,)].launch(t2, out, out)
+            fd = combine[(1, 4)].launch(t2, out, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(4)))
     assert [node.name for node in plan.nodes] == ["copy", "copy#2", "copy#3",
@@ -86,9 +86,9 @@ def test_diamond_with_scoped_joins():
 def test_statement_waits_are_persistent():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy[(4,)].launch(x, tmp)
+        fa = copy[(1, 4)].launch(x, tmp)
         fa.wait()
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
     assert plan.nodes[1].parents == {0}
@@ -97,9 +97,9 @@ def test_statement_waits_are_persistent():
 def test_result_statement_declares_the_same_edge():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy[(4,)].launch(x, tmp)
+        fa = copy[(1, 4)].launch(x, tmp)
         fa.result()
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
     assert plan.nodes[1].parents == {0}
@@ -109,7 +109,7 @@ def test_literal_for_unrolls():
     @graph
     def pipeline(out):
         for _ in range(3):
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     plan = _plan(pipeline, np.zeros(4, np.float32))
     assert [node.name for node in plan.nodes] == ["fill", "fill#2", "fill#3"]
@@ -120,7 +120,7 @@ def test_literal_for_unrolls():
 def test_arguments_map_to_graph_parameters():
     @graph
     def pipeline(a, b, out):
-        combine[(4,)](a, b, out)
+        combine[(1, 4)](a, b, out)
 
     plan = _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32),
                  np.zeros(4, np.float32))
@@ -131,9 +131,9 @@ def test_arguments_map_to_graph_parameters():
 def test_tokens_carry_their_names():
     @graph
     def pipeline(x, out, tmp):
-        first = copy[(4,)].launch(x, tmp)
+        first = copy[(1, 4)].launch(x, tmp)
         first.wait()
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
     assert plan.nodes[0].token == "first"
@@ -150,7 +150,7 @@ def test_a_runtime_loop_is_refused():
     def pipeline(out, n):
         while n > 0:
             n = n - 1
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="runtime condition"):
         _plan(pipeline, np.zeros(4, np.float32), np.int32(3))
@@ -166,7 +166,7 @@ def test_a_return_names_its_parameters():
     """
     @graph
     def pipeline(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         return out
 
     plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32),
@@ -177,8 +177,8 @@ def test_a_return_names_its_parameters():
 
     @graph
     def two(x, a, b):
-        copy[(4,)](x, a)
-        copy[(4,)](a, b)
+        copy[(1, 4)](x, a)
+        copy[(1, 4)](a, b)
         return a, b
 
     plan: GraphPlan = _plan(two, np.zeros(4, np.float32),
@@ -195,9 +195,9 @@ def test_a_return_stops_the_walk():
     """
     @graph
     def pipeline(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         return out
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -205,7 +205,7 @@ def test_a_return_stops_the_walk():
 
     @graph
     def bare(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         return
 
     plan: GraphPlan = _plan(bare, np.zeros(4, np.float32),
@@ -214,7 +214,7 @@ def test_a_return_stops_the_walk():
 
     @graph
     def bare_none(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         return None
 
     plan: GraphPlan = _plan(bare_none, np.zeros(4, np.float32),
@@ -227,7 +227,7 @@ def test_a_computed_return_is_refused():
 
     @graph
     def pipeline(x):
-        copy[(4,)](x, x)
+        copy[(1, 4)](x, x)
         return x + 1
 
     with pytest.raises(SyntaxError, match="names the graph parameters"):
@@ -238,7 +238,7 @@ def test_a_return_of_an_unknown_name_is_refused():
 
     @graph
     def pipeline(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         return mystery  # ty: ignore[unresolved-reference]
 
     with pytest.raises(SyntaxError, match="is not a parameter of this graph"):
@@ -258,7 +258,7 @@ def test_only_a_launch_may_be_assigned():
 def test_arguments_must_be_graph_parameters():
     @graph
     def pipeline(out):
-        combine[(4,)](out, out + out, out)
+        combine[(1, 4)](out, out + out, out)
 
     with pytest.raises(SyntaxError, match="named directly"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -267,7 +267,7 @@ def test_arguments_must_be_graph_parameters():
 def test_unknown_names_are_refused():
     @graph
     def pipeline(out):
-        combine[(4,)](mystery, out, out)  # ty: ignore[unresolved-reference]
+        combine[(1, 4)](mystery, out, out)  # ty: ignore[unresolved-reference]
 
     with pytest.raises(SyntaxError, match="is not a parameter of this graph"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -294,9 +294,9 @@ def test_an_unknown_method_is_refused():
 def test_a_with_binding_is_refused():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy[(4,)].launch(x, tmp)
+        fa = copy[(1, 4)].launch(x, tmp)
         with fa as t:
-            copy[(4,)](tmp, out)
+            copy[(1, 4)](tmp, out)
 
     with pytest.raises(SyntaxError, match="binds nothing"):
         _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
@@ -306,7 +306,7 @@ def test_entering_a_kernel_name_is_refused():
     @graph
     def pipeline(x, out):
         with copy:  # ty: ignore[invalid-context-manager]
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="is not a launch token"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
@@ -315,7 +315,7 @@ def test_entering_a_kernel_name_is_refused():
 def test_waiting_an_unbound_token_is_refused():
     @graph
     def pipeline(x, out):
-        copy[(4,)](x, out)
+        copy[(1, 4)](x, out)
         fa.wait()  # ty: ignore[unresolved-reference]
 
     with pytest.raises(SyntaxError, match="is not a launch token"):
@@ -325,9 +325,9 @@ def test_waiting_an_unbound_token_is_refused():
 def test_waiting_with_arguments_is_refused():
     @graph
     def pipeline(x, out, tmp):
-        fa = copy[(4,)].launch(x, tmp)
+        fa = copy[(1, 4)].launch(x, tmp)
         fa.wait(1.0)
-        copy[(4,)](tmp, out)
+        copy[(1, 4)](tmp, out)
 
     with pytest.raises(SyntaxError, match="take no arguments"):
         _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
@@ -362,7 +362,7 @@ def test_a_value_returning_kernel_is_refused():
     @graph
     def pipeline(x, out):
         answering(x)
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="claim-word read-back"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
@@ -392,7 +392,7 @@ def test_a_nested_launch_kernel_is_refused():
 
     @kernel
     def parent(x, out, tmp):
-        child[(4,)](x, tmp)
+        child[(1, 4)](x, tmp)
         for i in range(out.shape[0]):
             out[i] = tmp[i]
 
@@ -443,7 +443,7 @@ def test_a_loop_name_may_not_shadow_a_parameter():
     @graph
     def pipeline(out):
         for out in range(2):
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="shadows the graph parameter"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -452,7 +452,7 @@ def test_a_loop_name_may_not_shadow_a_parameter():
 def test_a_graph_takes_no_work_size_bracket():
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     with pytest.raises(ValueError, match="no work size of its own"):
         pipeline[(4, 256)]
@@ -461,7 +461,7 @@ def test_a_graph_takes_no_work_size_bracket():
 def test_metal_selector_is_refused():
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     with pytest.raises(ValueError, match="no graph API"):
         pipeline["metal"]
@@ -477,7 +477,7 @@ def test_an_array_default_is_refused():
 
     @graph
     def pipeline(out):
-        defaulted[(4,)](out)
+        defaulted[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="array default"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -486,7 +486,7 @@ def test_an_array_default_is_refused():
 def test_a_double_binding_is_refused():
     @graph
     def pipeline(a, out):
-        combine[(4,)](a, out, a=a, out=out)  # ty: ignore[parameter-already-assigned]
+        combine[(1, 4)](a, out, a=a, out=out)  # ty: ignore[parameter-already-assigned]
 
     with pytest.raises(SyntaxError, match="binds 'a' twice"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))

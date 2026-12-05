@@ -227,6 +227,7 @@ what was observed.
 | `zip(a, b)` | refused |
 | `range(obj.arr.shape[0])` over a member | refused ("must be `<array>.shape[0]`") |
 | `get_global_id(...)` | needs `@kernel(domain=...)` or a bracket |
+| `k[(4,)]` / `k[4]` (a bare count) | refused: a bracket states a CUDA launch `(blocks, threads)`, and a bare count does not say which launch -- the same launch is `k[(1, 4)]`, or `None` derives it from the domain |
 | Bracket smaller than the domain | refused |
 | Bracket larger than the domain | supported; the bounds guard skips the excess |
 | Several magic loops | supported, one launch per pass |
@@ -555,7 +556,7 @@ Three consequences the change has to carry:
 ### 8.4 A graph may call another graph, as an inlined subgraph
 
 Today: a graph body may only call kernels, and a `@graph` callee is refused at
-build whatever the spelling -- `inner(x, out)`, `inner[(4,)](x, out)` and
+build whatever the spelling -- `inner(x, out)`, `inner[(4, 256)](x, out)` and
 `inner.launch(x, out)` all answer "'inner' is not a @kernel function: a graph
 body may only call kernels" (the same message a plain python function gets,
 though [2.2](#22-callees) lists the two as separate rows), `inner["python"](x, out)`

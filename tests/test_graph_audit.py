@@ -44,8 +44,8 @@ def _plan(graph_obj, *values):
 def test_a_missing_edge_is_refused_with_the_fix():
     @graph
     def pipeline(tmp, out):
-        fa = writer[(4,)].launch(tmp)
-        reader[(4,)](tmp, out)
+        fa = writer[(1, 4)].launch(tmp)
+        reader[(1, 4)](tmp, out)
 
     with pytest.raises(SyntaxError) as caught:
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
@@ -58,8 +58,8 @@ def test_a_missing_edge_is_refused_with_the_fix():
 def test_a_writer_pair_without_order_is_refused():
     @graph
     def pipeline(out, tmp):
-        writer[(4,)].launch(out)
-        writer[(4,)].launch(out)
+        writer[(1, 4)].launch(out)
+        writer[(1, 4)].launch(out)
 
     with pytest.raises(SyntaxError) as caught:
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
@@ -69,8 +69,8 @@ def test_a_writer_pair_without_order_is_refused():
 def test_an_earlier_reader_of_a_later_writer_asks_for_a_reorder():
     @graph
     def pipeline(tmp, out):
-        reader[(4,)].launch(tmp, out)
-        writer[(4,)].launch(tmp)
+        reader[(1, 4)].launch(tmp, out)
+        writer[(1, 4)].launch(tmp)
 
     with pytest.raises(SyntaxError) as caught:
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
@@ -80,8 +80,8 @@ def test_an_earlier_reader_of_a_later_writer_asks_for_a_reorder():
 def test_two_readers_run_in_parallel():
     @graph
     def pipeline(x, out, t1):
-        reader[(4,)].launch(x, out)
-        reader[(4,)].launch(x, t1)
+        reader[(1, 4)].launch(x, out)
+        reader[(1, 4)].launch(x, t1)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
     assert plan.nodes[0].parents == set()
@@ -91,9 +91,9 @@ def test_two_readers_run_in_parallel():
 def test_a_scoped_join_passes_the_audit():
     @graph
     def pipeline(x, out, tmp):
-        fa = writer[(4,)].launch(tmp)
+        fa = writer[(1, 4)].launch(tmp)
         with fa:
-            reader[(4,)](tmp, out)
+            reader[(1, 4)](tmp, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(3)))
     assert plan.nodes[1].parents == {0}
@@ -102,10 +102,10 @@ def test_a_scoped_join_passes_the_audit():
 def test_a_scoped_edge_does_not_leak_past_the_block():
     @graph
     def pipeline(x, out, tmp, other):
-        fa = writer[(4,)].launch(tmp)
+        fa = writer[(1, 4)].launch(tmp)
         with fa:
-            reader[(4,)](tmp, out)
-        writer[(4,)].launch(other)
+            reader[(1, 4)](tmp, out)
+        writer[(1, 4)].launch(other)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(4)))
     # The spine inside the scope self-waits PERSISTENTLY, so the launch after
@@ -119,13 +119,13 @@ def test_a_scoped_edge_does_not_leak_past_the_block():
 def test_redundant_edges_are_reduced():
     @graph
     def pipeline(x, out, t1, t2):
-        fa = copy[(4,)].launch(x, t1)
+        fa = copy[(1, 4)].launch(x, t1)
         with fa:
-            fb = reader[(4,)].launch(t1, t2)
+            fb = reader[(1, 4)].launch(t1, t2)
         with fa:
-            fc = reader[(4,)].launch(t1, out)
+            fc = reader[(1, 4)].launch(t1, out)
         with fa, fb, fc:
-            fd = reader[(4,)].launch(t2, out)
+            fd = reader[(1, 4)].launch(t2, out)
 
     plan = _plan(pipeline, *(np.zeros(4, np.float32) for _ in range(4)))
     # fa's direct edge to fd is implied by fa -> fb -> fd: reduced away.
@@ -141,8 +141,8 @@ def copy(a, out):
 def test_scalar_arguments_are_not_audited():
     @graph
     def pipeline(out, tmp, v):
-        fill_value[(4,)].launch(out, v)
-        fill_value[(4,)].launch(tmp, v)
+        fill_value[(1, 4)].launch(out, v)
+        fill_value[(1, 4)].launch(tmp, v)
 
     # The two nodes share only the SCALAR `v`: scalars cannot alias, so the
     # audit says nothing and both limbs stay free.
@@ -154,8 +154,8 @@ def test_scalar_arguments_are_not_audited():
 def test_the_escape_rule_marks_a_helper_argument_written():
     @graph
     def pipeline(buf, out, tmp):
-        helper_user[(4,)].launch(buf, tmp)
-        helper_user[(4,)].launch(buf, out)
+        helper_user[(1, 4)].launch(buf, tmp)
+        helper_user[(1, 4)].launch(buf, out)
 
     # helper_user hands `buf` to a call, so BOTH nodes count as writers of it;
     # without a declared order the audit refuses even though the helper only

@@ -1,7 +1,7 @@
 """G-10: module constants are RE-READ every call, like @kernel's outer scope.
 
 A build-time scalar argument used to freeze the folded value into the plan:
-`fill[(4,)](out, SCALE)` answered the value `SCALE` carried at the FIRST call
+`fill[(1, 4)](out, SCALE)` answered the value `SCALE` carried at the FIRST call
 forever, while the python oracle -- running the body as written -- answered the
 changed one. The argument's own expression now travels with the plan, and every
 call re-folds it against the defining module's CURRENT globals through the same
@@ -34,7 +34,7 @@ def test_g10_a_module_constant_is_reread(gpu_backend):
 
     @graph
     def g(out):
-        fill[(4,)](out, SCALE)
+        fill[(1, 4)](out, SCALE)
 
     out = np.zeros(4, np.float32)
     g[backend](out)
@@ -54,7 +54,7 @@ def test_g10_arithmetic_over_a_constant_is_reread(gpu_backend):
 
     @graph
     def g(out):
-        fill[(4,)](out, WIDTH / 2)
+        fill[(1, 4)](out, WIDTH / 2)
 
     out = np.zeros(4, np.float32)
     g[backend](out)
@@ -68,12 +68,12 @@ def test_g10_arithmetic_over_a_constant_is_reread(gpu_backend):
 
 
 def test_g10_a_literal_stays_frozen(gpu_backend):
-    """`fill[(4,)](out, 2.0)` cannot change -- the snapshot is the answer."""
+    """`fill[(1, 4)](out, 2.0)` cannot change -- the snapshot is the answer."""
     backend: str = _device(gpu_backend)
 
     @graph
     def g(out):
-        fill[(4,)](out, 2.0)
+        fill[(1, 4)](out, 2.0)
 
     out = np.zeros(4, np.float32)
     g[backend](out)
@@ -90,7 +90,7 @@ def test_g10_the_python_backend_answers_the_same():
 
     @graph
     def g(out):
-        fill[(4,)](out, SCALE)
+        fill[(1, 4)](out, SCALE)
 
     g["python"](out)
     np.testing.assert_array_equal(out, np.full(4, 2.0, dtype=np.float32))
@@ -110,9 +110,9 @@ def test_g10_the_branch_folding_still_freezes_the_topology(gpu_backend):
     @graph
     def g(out):
         if DEBUG:
-            fill[(4,)](out, SCALE)
+            fill[(1, 4)](out, SCALE)
         else:
-            fill[(4,)](out, 0.5)
+            fill[(1, 4)](out, 0.5)
 
     out = np.zeros(4, np.float32)
     g[backend](out)

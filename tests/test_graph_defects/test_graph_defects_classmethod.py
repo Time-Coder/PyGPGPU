@@ -2,7 +2,7 @@
 
 The vet demanded the PyKernel itself for a receiver call, and a classmethod
 kernel reads through python's own `classmethod` descriptor -- a bound
-`MethodType` wrapping the kernel -- so `cls.k[(4,)](out)` refused with "'cls.k'
+`MethodType` wrapping the kernel -- so `cls.k[(1, 4)](out)` refused with "'cls.k'
 is not a @kernel method" in either decoration order. Both bound forms unwrap
 through `__func__`, and the classmethod graph now runs its kernel node.
 
@@ -30,7 +30,7 @@ class _ClassGraphs:
     @graph
     @classmethod
     def run(cls, out):
-        cls.k[(4,)](out)  # ty: ignore[missing-argument]
+        cls.k[(1, 4)](out)  # ty: ignore[missing-argument]
 
     @kernel
     @classmethod
@@ -41,7 +41,7 @@ class _ClassGraphs:
     @classmethod
     @graph
     def run_outer(cls, out):
-        cls.k_outer[(4,)](out)  # ty: ignore[missing-argument]
+        cls.k_outer[(1, 4)](out)  # ty: ignore[missing-argument]
 
 
 def test_g14_a_classmethod_graph_runs_its_kernel_node(gpu_backend):

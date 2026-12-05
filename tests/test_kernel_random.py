@@ -72,7 +72,7 @@ def two_draws(out: np.ndarray):
 
 def draw_one(kernel_object, backend: str, count: int = 8) -> np.ndarray:
     out = np.zeros(count, dtype=np.float32)
-    kernel_object[backend][(count,)](out)
+    kernel_object[backend][(count, 1)](out)
     return out
 
 
@@ -309,7 +309,7 @@ def test_a_helper_draws_from_its_callers_stream(gpu_backend):
         out[i] = helper_draw() + helper_draw()
 
     out = np.zeros(16, dtype=np.float32)
-    via_helper[gpu_backend][(16,)](out)
+    via_helper[gpu_backend][(16, 1)](out)
     assert np.all(out >= 0.0)
     assert np.all(out < 2.0)
 

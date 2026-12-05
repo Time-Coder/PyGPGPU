@@ -22,7 +22,7 @@ def test_g09_omitted_scalar_default_reaches_the_device(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill_defaulted[(4,)](out)
+        fill_defaulted[(1, 4)](out)
 
     out = np.zeros(4, np.float32)
     pipeline[backend](out)
@@ -33,7 +33,7 @@ def test_g09_python_backend_answers_the_same():
     """The oracle reads the same snapshot -- the two backends agree."""
     @graph
     def pipeline(out):
-        fill_defaulted[(4,)](out)
+        fill_defaulted[(1, 4)](out)
 
     out = np.zeros(4, np.float32)
     pipeline(out)
@@ -46,7 +46,7 @@ def test_g09_a_passed_value_overrides_the_default(gpu_backend):
 
     @graph
     def pipeline(out, v):
-        fill_defaulted[(4,)](out, v)
+        fill_defaulted[(1, 4)](out, v)
 
     out = np.zeros(4, np.float32)
     pipeline[backend](out, 5.0)
@@ -64,7 +64,7 @@ def test_g09_an_int_default_snapshots_too(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill_int[(4,)](out)
+        fill_int[(1, 4)](out)
 
     out = np.zeros(4, np.int32)
     pipeline[backend](out)

@@ -129,11 +129,11 @@ class _NestedLaunchMixin:
                 f"'{name}' is launched from device code, where the device is already running, "
                 f"so the selector {', '.join(repr(selector) for selector in selectors)} has no "
                 f"effect on the child and is ignored: a child launch takes only its work size, "
-                f"`{name}[(global, local)](...)`",
+                f"`{name}[(blocks, threads)](...)`",
                 NestedLaunchWarning, stacklevel=1)
         if len(work_entries) > 1:
             self._error(
-                f"a device-side launch takes at most one work size, (global[, local]): "
+                f"a device-side launch takes at most one work size, (blocks, threads): "
                 f"'{name}' was given {len(work_entries)}", node)
 
         call_args:str = ", ".join(self._visit_expression(a)[0] for a in node.args)
@@ -147,6 +147,11 @@ class _NestedLaunchMixin:
         if extents:
             call_args = ", ".join([call_args, *extents]) if call_args else ", ".join(extents)
 
+        # The geometry: CUDA's own launch takes (grid, block). A bracket states
+        # (blocks, threads) -- the same spelling the host bracket takes, with the grid
+        # being the block count by construction (`blocks_to_global`'s inverse). A
+        # bracket-less launch derives the child's TOTAL from its magic loop and runs one
+        # thread per block (`<<<total, 1>>>`), the honest reading of "one work item each".
         if not work_entries:
             # No work size was written, so it is derived from the child's own magic loop --
             # the same automatic size a host call gets. A bare call only reaches here when
@@ -157,33 +162,26 @@ class _NestedLaunchMixin:
                 self._error(
                     f"'{name}' is launched from device code and its bracket names a device "
                     f"instead of a work size, and the body declares no magic loop to derive "
-                    f"one from. Give the work size: `{name}[(global, local)](...)`. A device "
+                    f"one from. Give the work size: `{name}[(blocks, threads)](...)`. A device "
                     f"selector has no meaning in a child launch -- the device is already "
                     f"running", node)
-            global_code = self._derived_child_size(name, node, extents)
-            local_code, local_type = "", None
-            global_type = "int"
+            grid_code:str = self._derived_child_size(name, node, extents)
+            block_code:str = "1"
         else:
             work:ast.expr = work_entries[0]
-            if isinstance(work, ast.Tuple):
-                if len(work.elts) > 2:
-                    self._error(
-                        f"a device-side launch takes at most (global, local): '{name}' was "
-                        f"given {len(work.elts)} work sizes", work)
-                parts:List[Translated] = [self._visit_expression(e) for e in work.elts]
-                global_code, global_type = parts[0]
-                local_code, local_type = parts[1] if len(parts) > 1 else ("", None)
-            else:
-                global_code, global_type = self._visit_expression(work)
-                local_code, local_type = "", None
-        if not is_int(global_type):
-            self._error(f"the work size of '{name}' must be an integer", node)
-        if local_code and not is_int(local_type):
-            self._error(f"the local work size of '{name}' must be an integer", node)
-
-        block:str = local_code if local_code else "1"
-        grid:str = f"(({global_code}) / ({block}))"
-        self._emit(f"{c_name}<<<{grid}, {block}>>>({call_args});")
+            if not isinstance(work, ast.Tuple) or len(work.elts) != 2:
+                self._error(
+                    f"a device-side launch states its work size as (blocks, threads): "
+                    f"'{name}' was given {work_entries[0] and ast.dump(work_entries[0])} "
+                    f"-- spell both, `{name}[(blocks, threads)](...)`", node)
+            parts:List[Translated] = [self._visit_expression(e) for e in work.elts]
+            blocks_code, _blocks_type = parts[0]
+            local_code, local_type = parts[1]
+            if not is_int(local_type):
+                self._error(f"the thread count of '{name}' must be an integer", node)
+            grid_code = f"({blocks_code})"
+            block_code = f"({local_code})"
+        self._emit(f"{c_name}<<<{grid_code}, {block_code}>>>({call_args});")
 
 
     def _derived_child_size(self, name:str, node:ast.Call,
@@ -199,7 +197,7 @@ class _NestedLaunchMixin:
             self._error(
                 f"'{name}' is launched from device code without a work size, and its body "
                 f"declares no magic loop to derive one from. Write the size: "
-                f"`{name}[(global, local)](...)`", node)
+                f"`{name}[(blocks, threads)](...)`", node)
         return f"({extents[0]})"
 
 

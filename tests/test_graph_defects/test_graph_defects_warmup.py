@@ -49,7 +49,7 @@ def test_g01_warm_up_runs_no_kernel(gpu_backend):
 
     @graph
     def pipeline(a):
-        bump[(4,)](a)
+        bump[(1, 4)](a)
 
     a = np.zeros(4, np.float32)
     # The FIRST call: this is the one whose executor build used to run the
@@ -73,7 +73,7 @@ def test_g01_atomic_sum_is_counted_once(gpu_backend):
 
     @graph
     def pipeline(x, total):
-        acc[(4,)](x, total)
+        acc[(1, 4)](x, total)
 
     x = np.ones(4, np.float32)
     total = np.zeros(1, np.float32)
@@ -135,7 +135,7 @@ def test_g02_second_dtype_compiles_its_own_specialization(gpu_backend, first_dty
 
     @graph
     def pipeline(out):
-        fill2[(4,)](out)
+        fill2[(1, 4)](out)
 
     first = np.zeros(4, first_dtype)
     pipeline[backend](first)
@@ -151,8 +151,8 @@ def test_g02_dtype_mix_across_nodes(gpu_backend):
 
     @graph
     def pipeline(f, i):
-        fill2[(4,)](f)
-        fill_i[(4,)](i)
+        fill2[(1, 4)](f)
+        fill_i[(1, 4)](i)
 
     f = np.zeros(4, np.float64)
     i = np.zeros(4, np.int32)

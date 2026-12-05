@@ -10,6 +10,11 @@ Three entries reach the same bracket, and all three agree:
 * the low-level `oop` ``Kernel``: ``kernel[(4, 256)]`` is the same launch;
 * a kernel imported from ``.cl`` / ``.cu`` / ``.hip``: the same ``Kernel`` object.
 
+A BARE COUNT is not a bracket: ``k[n]`` / ``k[(n,)]`` refuse, because a bare number does
+not say whether the caller meant one block of n threads (`k[(1, n)]`) or "derive a work
+size from the domain" (`None`) -- two different launches, and guessing either is the
+wrong answer half the time. `None` is the one count-with-auto-group spelling.
+
 OpenCL's enqueue call speaks a *different* pair (total item count, one group's width), so
 ``utils.blocks_to_global`` converts once, at the bracket. Two things follow: the total
 always divides by the group width (the quotient *is* the block count), so there is no
@@ -34,10 +39,6 @@ def test_a_bracket_is_blocks_and_threads():
     total, threads = blocks_to_global((4,), (256,))
     assert total == (1024,)
     assert threads == (256,)
-
-
-def test_the_conversion_needs_no_divisibility():
-    """Any block count multiplied by a thread count divides exactly: the quotient is blocks."""
     for blocks, threads in [((3,), (7,)), ((3912,), (256,)), ((5, 7), (3, 11))]:
         total, group = blocks_to_global(blocks, threads)
         assert tuple(t // g for t, g in zip(total, group)) == tuple(blocks)
@@ -88,11 +89,22 @@ def test_a_kernel_bracket_reports_the_group_it_names(gpu_backend):
 
 
 def test_one_bracket_number_is_a_bare_item_count():
-    """`k[(n,)]` / `k[n]` stay a plain count with an automatic group size."""
-    from pygpgpu.kernel.decorator import _parse_work_item
+    """`k[(n,)]` / `k[n]` are refused: a bracket states a CUDA launch."""
+    import pytest
 
-    assert _parse_work_item((64,)) == ((64,), None)
-    assert _parse_work_item(64) == ((64,), None)
+    from pygpgpu.kernel.decorator.device_select import _parse_work_item
+
+    with pytest.raises(ValueError, match="states a CUDA launch"):
+        _parse_work_item((64,))
+    with pytest.raises(ValueError, match="states a CUDA launch"):
+        _parse_work_item(64)
+
+
+def test_the_automatic_work_size_is_the_only_count_with_a_group():
+    """`None` is the one spelling that lets the launch derive the work size."""
+    from pygpgpu.kernel.decorator.device_select import _parse_work_item
+
+    assert _parse_work_item(None) == (None, None)
 
 
 def test_a_bracket_states_the_launch_in_cuda_terms():

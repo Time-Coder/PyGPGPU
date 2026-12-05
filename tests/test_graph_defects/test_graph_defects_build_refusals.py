@@ -35,7 +35,7 @@ def test_g07_side_effect_free_refusal(gpu_backend):
 
     @graph
     def pipeline(out):
-        writes_global[(4,)](out)
+        writes_global[(1, 4)](out)
 
     out = np.zeros(4, np.float32)
     # The refusal carries no side effect: whatever error the call raises,
@@ -63,7 +63,7 @@ def test_g08_global_write_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        bumps_counter[(4,)](out)
+        bumps_counter[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="carries code above its dispatch loop")
@@ -84,7 +84,7 @@ def test_g08_reading_a_module_global_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        fills_scaled[(4,)](out)
+        fills_scaled[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="reads the module global 'G_SCALE'")
@@ -101,7 +101,7 @@ def test_g08_closure_cell_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        fills_held[(4,)](out)
+        fills_held[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32), match="enclosing scope")
 
@@ -117,7 +117,7 @@ def test_g08_code_above_the_loop_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        fills_local[(4,)](out)
+        fills_local[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="carries code above its dispatch loop")
@@ -134,7 +134,7 @@ def test_g08_a_creation_above_the_loop_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        fills_created[(4,)](out)
+        fills_created[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="carries code above its dispatch loop")
@@ -154,7 +154,7 @@ def test_g08_an_object_argument_is_refused_at_build():
 
     @graph
     def pipeline(out, box):
-        reads_box[(4,)](out, box)
+        reads_box[(1, 4)](out, box)
 
     _build_raises(pipeline, np.zeros(4, np.float32), Box(),
                   match="python object cannot be a node argument")
@@ -178,8 +178,8 @@ def test_g08_a_creation_feeding_a_node_still_builds():
     @graph
     def pipeline(out):
         tmp = np.zeros(4, dtype=np.float32)
-        fill[(4,)](tmp)
-        copy[(4,)](tmp, out)
+        fill[(1, 4)](tmp)
+        copy[(1, 4)](tmp, out)
 
     plan = pipeline._plan_for((np.zeros(4, np.float32), np.zeros(4, np.float32)))
     assert [node.name for node in plan.nodes] == ["fill", "copy"]
@@ -196,7 +196,7 @@ def test_g08_a_gid_style_body_still_builds(gpu_backend):
 
     @graph
     def pipeline(out):
-        fills_gid[(4,)](out)
+        fills_gid[(1, 4)](out)
 
     out = np.zeros(4, np.float32)
     pipeline[backend](out)
@@ -220,7 +220,7 @@ def test_g03_a_tail_is_refused_at_build():
 
     @graph
     def pipeline(out):
-        fills_then_tails[(4,)](out)
+        fills_then_tails[(1, 4)](out)
 
     _build_raises(pipeline, np.zeros(4, np.float32),
                   match="carries code after its dispatch loop")
@@ -267,7 +267,7 @@ def test_g12_a_bracketed_launch_still_builds():
     """The supported free-limb spelling is untouched."""
     @graph
     def pipeline(out):
-        fa = fill[(4,)].launch(out)
+        fa = fill[(1, 4)].launch(out)
         with fa:
             pass
 

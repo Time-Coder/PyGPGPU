@@ -46,8 +46,8 @@ def test_a_branch_is_refused():
     @graph
     def pipeline(x, out, flag):
         if not flag:
-            fill[(4,)](out)
-        copy[(4,)](x, out)
+            fill[(1, 4)](out)
+        copy[(1, 4)](x, out)
 
     with pytest.raises(SyntaxError, match="bare graph parameter"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32),
@@ -56,7 +56,7 @@ def test_a_branch_is_refused():
     @graph
     def unknown(x, out, flag):
         if mystery:  # ty: ignore[unresolved-reference]
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="not a parameter of this graph"):
         _plan(unknown, np.zeros(4, np.float32), np.zeros(4, np.float32),
@@ -79,9 +79,9 @@ def test_a_runtime_branch_records_both_bodies():
     @graph
     def both(flag, out):
         if flag:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
         else:
-            fill_two[(4,)](out)
+            fill_two[(1, 4)](out)
 
     plan: GraphPlan = _plan(both, np.int32(1), np.zeros(4, np.float32))
     conditional: object = plan.nodes[0]
@@ -98,7 +98,7 @@ def test_a_runtime_if_without_else_carries_one_body():
     @graph
     def single(flag, out):
         if flag:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     plan: GraphPlan = _plan(single, np.int32(1), np.zeros(4, np.float32))
     assert len(plan.nodes[0].bodies) == 1
@@ -109,9 +109,9 @@ def test_a_runtime_elif_is_refused():
     @graph
     def chained(flag, out):
         if flag:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
         elif True:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="runtime `elif`"):
         _plan(chained, np.int32(1), np.zeros(4, np.float32))
@@ -123,7 +123,7 @@ def test_a_nested_runtime_if_is_refused():
     def nested(flag, out):
         if flag:
             if flag:
-                fill[(4,)](out)
+                fill[(1, 4)](out)
 
     with pytest.raises(SyntaxError, match="cannot nest inside a conditional body"):
         _plan(nested, np.int32(1), np.zeros(4, np.float32))
@@ -138,7 +138,7 @@ def test_a_token_cannot_escape_its_branch():
     @graph
     def escape(flag, out):
         if flag:
-            fa = fill[(4,)].launch(out)
+            fa = fill[(1, 4)].launch(out)
         fa.wait()
 
     with pytest.raises(SyntaxError, match="is not a launch token"):
@@ -150,7 +150,7 @@ def test_a_return_inside_a_branch_is_refused():
     @graph
     def answering(flag, out):
         if flag:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
             return out
 
     with pytest.raises(SyntaxError, match="return inside a runtime"):
@@ -167,9 +167,9 @@ def test_a_literal_branch_folds_at_build():
     @graph
     def takes_if(x, out):
         if True:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
         else:
-            copy[(4,)](x, out)
+            copy[(1, 4)](x, out)
 
     plan: GraphPlan = _plan(takes_if, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -178,9 +178,9 @@ def test_a_literal_branch_folds_at_build():
     @graph
     def takes_else(x, out):
         if False:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
         else:
-            copy[(4,)](x, out)
+            copy[(1, 4)](x, out)
 
     plan: GraphPlan = _plan(takes_else, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -189,7 +189,7 @@ def test_a_literal_branch_folds_at_build():
     @graph
     def not_form(x, out):
         if not False:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     plan: GraphPlan = _plan(not_form, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -198,7 +198,7 @@ def test_a_literal_branch_folds_at_build():
     @graph
     def compare_form(x, out):
         if 2 > 1:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     plan: GraphPlan = _plan(compare_form, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -207,7 +207,7 @@ def test_a_literal_branch_folds_at_build():
     @graph
     def constant_form(x, out):
         if _CONSTANT_TRUE:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
 
     plan: GraphPlan = _plan(constant_form, np.zeros(4, np.float32),
                             np.zeros(4, np.float32))
@@ -217,7 +217,7 @@ def test_a_literal_branch_folds_at_build():
 def test_a_literal_scalar_argument_snapshots_into_the_plan():
     """A build-time scalar argument is the plan's own fact, not a parameter.
 
-    `fill[(4,)](out, 2.0)` freezes 2.0 with the plan the way the bracket
+    `fill[(1, 4)](out, 2.0)` freezes 2.0 with the plan the way the bracket
     freezes (4,): the executors fill the slot from the snapshot, and the
     value is neither a graph parameter nor a per-call value.
     """
@@ -228,7 +228,7 @@ def test_a_literal_scalar_argument_snapshots_into_the_plan():
 
     @graph
     def pipeline(out):
-        with_value[(4,)](out, 2.0)
+        with_value[(1, 4)](out, 2.0)
 
     plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32))
     assert plan.nodes[0].arg_consts == {"v": 2.0}
@@ -245,7 +245,7 @@ def test_an_outer_scalar_argument_snapshots_into_the_plan():
 
     @graph
     def pipeline(out):
-        with_value[(4,)](out, _CONSTANT_SCALE)
+        with_value[(1, 4)](out, _CONSTANT_SCALE)
 
     plan: GraphPlan = _plan(pipeline, np.zeros(4, np.float32))
     assert plan.nodes[0].arg_consts == {"v": 3.5}
@@ -261,7 +261,7 @@ def test_an_outer_array_argument_is_refused():
 
     @graph
     def pipeline(out):
-        copy[(4,)](_CONSTANT_ARRAY, out)
+        copy[(1, 4)](_CONSTANT_ARRAY, out)
 
     with pytest.raises(SyntaxError, match="outer-scope array"):
         _plan(pipeline, np.zeros(4, np.float32))
@@ -277,7 +277,7 @@ def test_a_runtime_scalar_expression_argument_is_refused():
 
     @graph
     def pipeline(out, x):
-        with_value[(4,)](out, x * 2)
+        with_value[(1, 4)](out, x * 2)
 
     with pytest.raises(SyntaxError, match="cannot evaluate"):
         _plan(pipeline, np.zeros(4, np.float32), np.float32(1.0))

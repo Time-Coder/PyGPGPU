@@ -33,7 +33,7 @@ def test_g05_a_gnp_argument_answers_the_kernel(gpu_backend):
 
     @graph
     def pipeline(out):
-        fill2[(4,)](out)
+        fill2[(1, 4)](out)
 
     a = gnp.zeros(4, dtype=np.float32)
     pipeline[backend](a)
@@ -52,7 +52,7 @@ def test_g05_a_gnp_argument_flows_between_calls(gpu_backend):
 
     @graph
     def pipeline(out):
-        add_one[(4,)](out)
+        add_one[(1, 4)](out)
 
     a = gnp.full(4, 10.0, dtype=np.float32)
     pipeline[backend](a)

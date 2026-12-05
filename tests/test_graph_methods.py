@@ -25,22 +25,22 @@ class _MethodGraphs:
 
     @graph
     def instance(self, out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     @graph
     @classmethod
     def by_cls_inner(cls, out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     @classmethod
     @graph
     def by_cls_outer(cls, out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     @graph
     @staticmethod
     def by_static(out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
 
 def test_a_method_graph_binds_its_receiver(gpu_backend):

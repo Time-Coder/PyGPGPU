@@ -45,9 +45,9 @@ def _values(*shapes):
 def test_a_chain_runs_in_python_order():
     @graph
     def pipeline(x, out):
-        fill[(4,)](out)
-        add[(4,)](out, out)
-        add[(4,)](out, out)
+        fill[(1, 4)](out)
+        add[(1, 4)](out, out)
+        add[(1, 4)](out, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -58,11 +58,11 @@ def test_a_chain_runs_in_python_order():
 def test_a_join_orders_the_limbs():
     @graph
     def pipeline(x, w, out, t1, t2):
-        fa = scale[(4,)].launch(x, w, t1)
-        fb = fill[(4,)].launch(t2)
+        fa = scale[(1, 4)].launch(x, w, t1)
+        fb = fill[(1, 4)].launch(t2)
         with fa, fb:
-            add[(4,)](t1, out)
-            add[(4,)](out, out)
+            add[(1, 4)](t1, out)
+            add[(1, 4)](out, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -75,8 +75,8 @@ def test_a_join_orders_the_limbs():
 def test_the_audit_refuses_on_the_python_path_too():
     @graph
     def pipeline(tmp, out):
-        fa = fill[(4,)].launch(tmp)
-        add[(4,)](tmp, out)
+        fa = fill[(1, 4)].launch(tmp)
+        add[(1, 4)](tmp, out)
 
     # fill writes tmp, add reads it, and the launch statement is a free limb:
     # the audit refuses the SHAPE before the python run executes anything.
@@ -87,7 +87,7 @@ def test_the_audit_refuses_on_the_python_path_too():
 def test_launch_answers_a_future():
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -100,7 +100,7 @@ def test_launch_answers_a_future():
 def test_a_launch_future_is_awaitable():
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -123,7 +123,7 @@ def boom(out):
 def test_a_failed_launch_travels_on_the_future():
     @graph
     def pipeline(out):
-        boom[(4,)](out)
+        boom[(1, 4)](out)
 
     future = pipeline["python"].launch(np.zeros(4, np.float32))
     with pytest.raises(IndexError):
@@ -133,7 +133,7 @@ def test_a_failed_launch_travels_on_the_future():
 def test_with_a_future_blocks_until_it_settles():
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -146,7 +146,7 @@ def test_with_a_future_blocks_until_it_settles():
 def test_wait_blocks_until_it_settles():
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -158,7 +158,7 @@ def test_wait_blocks_until_it_settles():
 def test_a_bare_graph_call_probes_for_a_device_backend():
     @graph
     def pipeline(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     from pygpgpu import list_devices
 
@@ -182,9 +182,9 @@ def test_the_device_graph_runs_and_answers(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        fill[(4,)](out)
-        add[(4,)](out, out)
-        add[(4,)](out, out)
+        fill[(1, 4)](out)
+        add[(1, 4)](out, out)
+        add[(1, 4)](out, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -203,7 +203,7 @@ def test_the_device_graph_launch_answers_a_future(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -227,7 +227,7 @@ def test_a_blocking_graph_call_waits_for_the_reads(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
 
     for _ in range(3):
         x = np.arange(4, dtype=np.float32) + 1.0
@@ -250,10 +250,10 @@ def test_a_parallel_limb_runs_on_the_device(gpu_backend):
 
     @graph
     def pipeline(x, w, out, t1, t2):
-        fa = times_two[(4,)].launch(x, t1)
-        fb = times_two[(4,)].launch(w, t2)
+        fa = times_two[(1, 4)].launch(x, t1)
+        fb = times_two[(1, 4)].launch(w, t2)
         with fa, fb:
-            scale[(4,)](t1, t2, out)
+            scale[(1, 4)](t1, t2, out)
 
     x = np.arange(4, dtype=np.float32)
     w = np.full(4, 10.0, dtype=np.float32)
@@ -273,11 +273,11 @@ def test_a_new_shape_instantiates_a_new_graph(gpu_backend):
 
     @graph
     def fill_four(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
 
     @graph
     def fill_eight(out):
-        fill[(8,)](out)
+        fill[(1, 8)](out)
 
     out = np.zeros(4, dtype=np.float32)
     fill_four[gpu_backend](out)
@@ -296,9 +296,9 @@ def test_a_literal_branch_folds_on_the_device(gpu_backend):
     @graph
     def takes_else(x, out):
         if False:
-            fill[(4,)](out)
+            fill[(1, 4)](out)
         else:
-            add[(4,)](x, out)
+            add[(1, 4)](x, out)
 
     x = np.arange(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
@@ -320,7 +320,7 @@ def test_a_return_answers_the_callers_own_object(gpu_backend):
 
     @graph
     def pipeline(x, out):
-        add[(4,)](x, out)
+        add[(1, 4)](x, out)
         return out
 
     x = np.arange(4, dtype=np.float32)
@@ -331,8 +331,8 @@ def test_a_return_answers_the_callers_own_object(gpu_backend):
 
     @graph
     def two(x, a, b):
-        add[(4,)](x, a)
-        add[(4,)](a, b)
+        add[(1, 4)](x, a)
+        add[(1, 4)](a, b)
         return a, b
 
     a = np.zeros(4, dtype=np.float32)
@@ -345,7 +345,7 @@ def test_a_return_answers_the_callers_own_object(gpu_backend):
     # A bare return answers None, the value python's own bare return gives.
     @graph
     def bare(out):
-        fill[(4,)](out)
+        fill[(1, 4)](out)
         return
 
     assert bare[gpu_backend](np.zeros(4, dtype=np.float32)) is None
@@ -368,7 +368,7 @@ def test_a_constant_scalar_argument_reaches_the_device(gpu_backend):
 
     @graph
     def pipeline(x, w, out):
-        combine_scaled[(4,)](x, w, out, 0.5)
+        combine_scaled[(1, 4)](x, w, out, 0.5)
 
     x = np.arange(4, dtype=np.float32)
     w = np.ones(4, dtype=np.float32)
@@ -394,7 +394,7 @@ def test_values_update_without_reinstantiating(gpu_backend):
 
     @graph
     def pipeline(out, v):
-        fill_value[(4,)](out, v)
+        fill_value[(1, 4)](out, v)
 
     out = np.zeros(4, dtype=np.float32)
     pipeline[gpu_backend](out, np.float32(2.5))

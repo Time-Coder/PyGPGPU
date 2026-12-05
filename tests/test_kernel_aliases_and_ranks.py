@@ -185,7 +185,7 @@ def test_a_flat_bracket_launches_the_whole_domain(gpu_backend):
     """
     image = np.zeros((4, 5, 3), dtype=np.float32)
     out = np.zeros((4, 5, 3), dtype=np.float32)
-    writes_every_channel[gpu_backend][(4 * 5 * 3,)](image, out)
+    writes_every_channel[gpu_backend][(4 * 5 * 3, 1)](image, out)
     np.testing.assert_array_equal(out, np.ones((4, 5, 3), dtype=np.float32))
 
 
@@ -201,7 +201,7 @@ def test_a_bracket_of_the_right_rank_in_the_right_order_runs(gpu_backend):
     """A matching bracket is honoured, and axes are fastest-first (the loop's reverse)."""
     image = np.zeros((4, 5, 3), dtype=np.float32)
     out = np.zeros((4, 5, 3), dtype=np.float32)
-    writes_every_channel[gpu_backend][((3, 5, 4), None)](image, out)
+    writes_every_channel[gpu_backend][((3, 5, 4), (1, 1, 1))](image, out)
     np.testing.assert_array_equal(out, np.ones((4, 5, 3), dtype=np.float32))
 
 
@@ -214,7 +214,7 @@ def test_a_bracket_with_the_axes_reversed_still_covers_the_domain(gpu_backend):
     """
     image = np.zeros((4, 5, 3), dtype=np.float32)
     out = np.zeros((4, 5, 3), dtype=np.float32)
-    writes_every_channel[gpu_backend][((4, 5, 3), None)](image, out)
+    writes_every_channel[gpu_backend][((4, 5, 3), (1, 1, 1))](image, out)
     np.testing.assert_array_equal(out, np.ones((4, 5, 3), dtype=np.float32))
 
 
@@ -223,7 +223,7 @@ def test_a_bracket_that_stops_short_is_refused(gpu_backend):
     image = np.zeros((4, 5, 3), dtype=np.float32)
     out = np.zeros((4, 5, 3), dtype=np.float32)
     with pytest.raises(ValueError) as caught:
-        writes_every_channel[gpu_backend][(30,)](image, out)
+        writes_every_channel[gpu_backend][(30, 1)](image, out)
     message: str = str(caught.value)
     assert "launches 30 work items" in message, message
     assert "traverses" in message, message
@@ -233,7 +233,7 @@ def test_an_oversized_bracket_still_runs(gpu_backend):
     """A grid larger than the domain is wasteful, not wrong: the bounds guard skips the rest."""
     image = np.zeros((4, 5, 3), dtype=np.float32)
     out = np.zeros((4, 5, 3), dtype=np.float32)
-    writes_every_channel[gpu_backend][((8, 8, 8), None)](image, out)
+    writes_every_channel[gpu_backend][((8, 8, 8), (1, 1, 1))](image, out)
     np.testing.assert_array_equal(out, np.ones((4, 5, 3), dtype=np.float32))
 
 
@@ -285,7 +285,7 @@ def test_a_high_rank_traversal_takes_a_flat_bracket(gpu_backend):
     shape = (2, 2, 2, 2, 2, 2)
     src = np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
     dst = np.zeros(shape, dtype=np.float32)
-    copies_six_axes_flat[gpu_backend][(64,)](src, dst)
+    copies_six_axes_flat[gpu_backend][(64, 1)](src, dst)
     np.testing.assert_array_equal(dst, src)
 
 
@@ -298,7 +298,7 @@ def gid_style_over_a_bracket(out: np.ndarray):
 def test_a_gid_style_body_keeps_its_flat_bracket(gpu_backend):
     """The rank check must not touch a body that declares no magic loop."""
     out = np.zeros(64, dtype=np.float32)
-    gid_style_over_a_bracket[gpu_backend][(64,)](out)
+    gid_style_over_a_bracket[gpu_backend][(64, 1)](out)
     np.testing.assert_array_equal(out, np.ones(64, dtype=np.float32))
 
 
