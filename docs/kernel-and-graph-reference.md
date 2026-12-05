@@ -53,7 +53,6 @@ document -- only a limit no code can lift stays recorded.
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
-| K-27 | S3 | narrowing | `255 * color.r` stored into uint8: python raises `OverflowError`, the device clamps. Decided: fix the python backend |
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
@@ -385,7 +384,7 @@ what was observed.
 | `and`/`or` returning an operand, chained comparisons | supported |
 | `//` and `%` with python's floor semantics (int and float) | supported |
 | `round()` half to even, `int()` truncation, int overflow wrap | match python |
-| A float stored into a narrower integer slot (`255 * v` into uint8) | the device clamps; the python backend raises `OverflowError` ([K-27](#k-27)) |
+| A float stored into a narrower integer slot (`255 * v` into uint8) | truncates toward zero and wraps modulo the width, on every backend and the oracle |
 | A float stored into an int array, on the PoCL CPU device | fails to link, reported as an execution error ([K-21](#k-21)) |
 | `abs`, `min`, `max`, NaN comparisons | match python |
 | `assert` | supported: a failing item raises `AssertionError` on the host |
@@ -579,35 +578,6 @@ widens the user-visible rule: "give the variable a value above the loop" does
 not make a device match python either, so the message must say what does --
 assign in an `else`, or compute the value without a conditional.
 
-<a id="k-27"></a>
-### K-27 (S3) A float that exceeds an integer slot: python raises, the device clamps
-
-```python
-@kernel
-def palette_store(a, image):          # image is uint8
-    for i in range(a.shape[0]):
-        color = float3(a[i] * 1.0, a[i] * 2.0, a[i] * 3.0)
-        image[i, 0] = 255 * color.r
-        image[i, 1] = 255 * color.g
-        image[i, 2] = 255 * color.b
-```
-
-This is the README Mandelbrot's last three lines. For `a = [0.1, 0.5]`:
-
-| Backend | Result |
-|---|---|
-| python | `OverflowError: Python integer 382 out of bounds for uint8` |
-| every device | `[[25, 51, 76], [127, 255, 126]]` |
-
-The device is the useful answer here (it clamps through the float-to-integer
-cast, as the README's image relies on) and the python backend is the one that
-refuses, so the ORACLE cannot run a documented example: the Mandelbrot of the
-README cannot be checked on `["python"]`. DECIDED: the fix is on the PYTHON
-BACKEND -- it must store the way the device does (clamp through the cast), not
-the device changing to raise. The same split
-measured for `300.0` and `-1.0` stored into uint8 and for `1e30` into int64,
-where python raises and every device answers a value.
-
 <a id="k-28"></a>
 ### K-28 (S4) `for ... else` refuses, naming a shared location
 
@@ -660,8 +630,7 @@ The float spelling is fine (`total = 0.0` answers `8999999488.0` everywhere), an
 so is a scalar ARGUMENT that needs 64 bits (`np.int64(5_000_000_000)` answers
 `5000000001` on every backend). A `total` that exceeds int32 with an int32 `out`
 is expected to wrap; the python backend raises `OverflowError: Python int too
-large to convert to C long` there while the devices answer `410065408`, which is
-the same class as K-27 in the other direction.
+large to convert to C long` there while the devices answer `410065408`.
 
 Naming the width in the body does not help, and makes it worse:
 

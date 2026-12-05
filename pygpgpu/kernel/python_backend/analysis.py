@@ -140,6 +140,48 @@ class _RecordArrayView(np.ndarray):
         return element
 
 
+class _IntegerStoreView(np.ndarray):
+    """An integer array whose store of a FLOAT truncates and WRAPS like the device's cast.
+
+    The device stores a float into an integer slot through a C conversion, and what it does
+    is truncate toward zero and then reduce modulo the destination's width: 382.5 into a
+    uint8 answers 126, 300.0 answers 44 and -1.0 answers 255. Numpy instead raised
+    `OverflowError: Python integer 382 out of bounds for uint8`, so the ORACLE could not run
+    the README Mandelbrot's `image[i, 0] = 255 * color.r` (K-27).
+
+    Only a float value is touched: an integer source keeps numpy's own behaviour, which is
+    the same modular wrap the device's integer store performs. A non-finite value answers 0,
+    which is as defined as C's undefined conversion can be made -- and the backends disagree
+    with each other past the intermediate's range anyway (see K-21).
+    """
+
+    def __setitem__(self, key: object, value: object) -> None:
+        if isinstance(value, (float, np.floating)) and self.dtype.kind in "iu":
+            bits: int = self.dtype.itemsize * 8
+            modulus: int = 1 << bits
+            number = float(value)
+            if number != number or number in (float("inf"), float("-inf")):
+                super().__setitem__(key, 0)
+                return
+            # Truncate toward zero, as C does, then reduce modulo the width: an unsigned
+            # destination keeps the low bits, a signed one reads them as two's complement.
+            wrapped: int = int(number) % modulus
+            if self.dtype.kind == "i" and wrapped >= (modulus >> 1):
+                wrapped -= modulus
+            super().__setitem__(key, wrapped)
+            return
+        super().__setitem__(key, value)
+
+
+def wrap_integer_store(value: object) -> object:
+    """An integer-dtype array as the body should see it: a float store clamps (K-27)."""
+    if not isinstance(value, np.ndarray):
+        return value
+    if value.dtype.kind not in "iu" or value.ndim == 0:
+        return value
+    return value.view(_IntegerStoreView)
+
+
 def wrap_record_array(value: object) -> object:
     """A record-dtype array as the body should see it: elements that answer `.field`.
 
@@ -179,7 +221,8 @@ def as_host_array(value: object) -> object:
     if structs.union_needs_proxy(value):
         return structs.UnionProxy(value)
     wrapped: object = wrap_vector_array(value)
-    return wrap_record_array(wrapped)
+    wrapped = wrap_record_array(wrapped)
+    return wrap_integer_store(wrapped)
 
 
 
