@@ -44,7 +44,7 @@ def _work_size(blocks_per_grid:object,
     has); with ``threads_per_block`` the two are CUDA's ``(blocks, threads)`` pair, converted
     by the same `_parse_work_item` a bracket goes through, so there is one conversion rule.
     """
-    from ..decorator.devices import _parse_work_item  # noqa: PLC0415
+    from ..decorator.device_select import _parse_work_item  # noqa: PLC0415
 
     if threads_per_block is None:
         return _parse_work_item(blocks_per_grid)

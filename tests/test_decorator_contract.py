@@ -18,7 +18,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from pygpgpu.kernel.decorator.devices import _parse_work_item, _resolve_device
+from pygpgpu.kernel.decorator.device_select import _parse_work_item
+from pygpgpu.kernel.decorator.devices import _resolve_device
 from pygpgpu.kernel.decorator.slots import _return_value
 
 

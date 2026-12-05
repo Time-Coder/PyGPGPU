@@ -210,6 +210,7 @@ from .walk import (
 from .emit import _EmitMixin
 from .naming import _NamingMixin
 from .phases import _PhasesMixin
+from .carried import _CarriedScalarsMixin
 from .magic_loop import _MagicLoopMixin
 from .host_regions import _HostRegionsMixin
 from .outer_vars import _OuterVarsMixin
@@ -257,7 +258,7 @@ from .tail_recursion_setup import convert_tail_recursion
 from . import tail_recursion
 
 
-class FunctionTranslator(_InitMixin, _EmitMixin, _NamingMixin, _PhasesMixin, _MagicLoopMixin, _HostRegionsMixin, _PerItemStateMixin, _OuterVarsMixin, _StatementsMixin, _ReturnsMixin, _AssignMixin, _AugassignMixin, _MemberAtomicMixin, _TargetsMixin, _TuplesMixin, _PrintEmitMixin, _ExpressionsMixin, _OperatorsMixin, _SubscriptsMixin, _ImagesMixin, _AttributesMixin, _DescriptorMixin, _ComplexValuesMixin, _QuaternionsMixin, _MagicMethodsMixin, _VectorOpsMixin, _FloorsMixin, _ShiftsMixin, _StructuresMixin, _CallsMixin, _MethodOnValueMixin, _BuiltinEmitMixin, _RandomEmitMixin, _NumpyEmitMixin, _DeviceCallMixin, _DeviceCallSiteMixin, _NativeRecursionMixin, _RenderMixin, _BuiltinPythonMixin, _NdIndexMixin, _PrivateArrayMixin, _NestedLaunchMixin):
+class FunctionTranslator(_InitMixin, _EmitMixin, _NamingMixin, _PhasesMixin, _CarriedScalarsMixin, _MagicLoopMixin, _HostRegionsMixin, _PerItemStateMixin, _OuterVarsMixin, _StatementsMixin, _ReturnsMixin, _AssignMixin, _AugassignMixin, _MemberAtomicMixin, _TargetsMixin, _TuplesMixin, _PrintEmitMixin, _ExpressionsMixin, _OperatorsMixin, _SubscriptsMixin, _ImagesMixin, _AttributesMixin, _DescriptorMixin, _ComplexValuesMixin, _QuaternionsMixin, _MagicMethodsMixin, _VectorOpsMixin, _FloorsMixin, _ShiftsMixin, _StructuresMixin, _CallsMixin, _MethodOnValueMixin, _BuiltinEmitMixin, _RandomEmitMixin, _NumpyEmitMixin, _DeviceCallMixin, _DeviceCallSiteMixin, _NativeRecursionMixin, _RenderMixin, _BuiltinPythonMixin, _NdIndexMixin, _PrivateArrayMixin, _NestedLaunchMixin):
         PRIVATE_ARRAY_MAX_UNROLL = 64
 
 

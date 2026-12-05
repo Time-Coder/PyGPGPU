@@ -164,8 +164,8 @@ def test_the_legal_shapes_still_run(backend, kernel_object, expected):
 def shape_e(a):
     out = np.zeros((4,), dtype=np.float32)
     for i in range(out.shape[0]):
-        out[i] = v
-        v = 1.0
+        out[i] = v  # noqa: F821 -- the read-before-assignment IS the shape this pins
+        v = 1.0  # noqa: F841 -- the assignment the read runs ahead of
     return out
 
 

@@ -22,7 +22,6 @@ because they are two different functions.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from pygpgpu import float3, kernel
 

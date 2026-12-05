@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from ._typing import _KernelBase, _P
 from .binding import _bind_arguments, _native_argument_errors
-from .devices import _parse_selector, _parse_work_item
+from .device_select import _parse_selector, _parse_work_item
 if TYPE_CHECKING:
     from . import PyKernel
 import ast

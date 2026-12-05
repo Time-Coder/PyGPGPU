@@ -46,16 +46,17 @@ from ..objects import (ObjectBinding, _complex_member_value,  # noqa: PLC2701 (s
                     _is_complex_member_class, convert_object_arguments)
 from .. import source_paths
 from .binding import _native_argument_errors
+from .device_select import (
+    _BACKEND_ALIASES,
+    _VENDOR_ALIASES,
+    _parse_work_item,
+)
 from .devices import (
     DEFAULT_BACKEND_ORDER,
     DefaultDeviceEntries,
-    _BACKEND_ALIASES,
-    _VENDOR_ALIASES,
     _backend_devices,
-    _parse_work_item,
     _default_backend,
     _default_target,
-    _device_match_keys,
     _entry_usable,
     _parse_selector,
     _probe_backend,
