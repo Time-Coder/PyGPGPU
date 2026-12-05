@@ -22,7 +22,9 @@ element's own modulus, then the sign folded back in -- each step a defined opera
 """
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
+
+from .predicates import is_float
 
 
 # The unsigned integer element types a store must wrap, and the signed type wide enough to
@@ -61,13 +63,22 @@ class _StoreWrapMixin:
     mixins bring -- a stub declared here would win the MRO and fail at runtime.
     """
 
-    def _wrap_for_store(self, element_type:object, code:str)->str:
+    def _wrap_for_store(self, element_type:object, code:str, source_type:Optional[object]=None)->str:
         """`code` cast so a store into an element of `element_type` wraps like numpy.
 
         The cast is always emitted for an integer destination: it is idempotent when the
         value already fits, and it is the only thing that makes the two sides agree on the
         cases that do not. A float destination is untouched -- casting a `double` into a
         `float` element is ordinary narrowing and both sides agree.
+
+        `source_type` is the value's own device type, when the caller has it. It matters for
+        one shape (K-21): a store into a 32/64-bit integer element used to ALWAYS hop
+        through `(long long)`, which is a no-op for an integer source but a float-to-64-bit-
+        integer conversion for a float one -- the call that needs the compiler runtime's
+        `__fixsfti`, which PoCL's Windows build does not carry. Every float-to-int store
+        then failed to LINK, reported as an unrelated event-wait error. A float source now
+        takes the direct cast: the C conversion truncates toward zero and the destination
+        width performs the same reduction the hop did.
         """
         if not isinstance(element_type, str) or element_type not in WRAPPING_STORE_TYPES:
             return code
@@ -122,7 +133,12 @@ class _StoreWrapMixin:
                     wrapped = f"(({device_type})({positive}))"
             else:
                 signed:str = SIGNED_FOR_UNSIGNED.get(element_type, "long long")
-                wrapped = (f"(({device_type})((long long)({code})))"
-                           if bits >= 32 else
-                           f"(({device_type})(({signed})({code})))")
+                if bits >= 32 and is_float(source_type):
+                    # A float source takes the direct cast: the `(long long)` hop is the
+                    # float-to-64-bit conversion PoCL's runtime lacks (K-21, see the docstring).
+                    wrapped = f"(({device_type})({code}))"
+                else:
+                    wrapped = (f"(({device_type})((long long)({code})))"
+                               if bits >= 32 else
+                               f"(({device_type})(({signed})({code})))")
         return f"({wrapped})"

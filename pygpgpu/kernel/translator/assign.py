@@ -423,7 +423,7 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
                 index_code, _ = self._visit_subscript_index(target, tail=True)
                 self._record_element_write(target.value)
                 code = self._complex_store(base_t, t, code)
-                code = self._wrap_for_store(base_t, code)
+                code = self._wrap_for_store(base_t, code, t)
                 tail_var:str = self._tail_expression(self._array_name(target.value),
                                                      len(target.slice.elts))
                 counter:str = f"_tail_spread{self._next_temp()}"
@@ -435,7 +435,7 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
                 return
             index_code, _ = self._visit_subscript_index(target)
             code = self._complex_store(base_t, t, code)
-            code = self._wrap_for_store(base_t, code)
+            code = self._wrap_for_store(base_t, code, t)
             self._emit(f"{base_code}[{index_code}] = {code};")
         elif isinstance(target, ast.Attribute):
             # A CUDA swizzle store (`c.xy = uv`) has no lvalue in CUDA C, so it is the

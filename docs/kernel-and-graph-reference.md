@@ -50,7 +50,6 @@ document -- only a limit no code can lift stays recorded.
 | G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
-| K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
@@ -383,7 +382,7 @@ what was observed.
 | `//` and `%` with python's floor semantics (int and float) | supported |
 | `round()` half to even, `int()` truncation, int overflow wrap | match python |
 | A float stored into a narrower integer slot (`255 * v` into uint8) | truncates toward zero and wraps modulo the width, on every backend and the oracle |
-| A float stored into an int array, on the PoCL CPU device | fails to link, reported as an execution error ([K-21](#k-21)) |
+| A float stored into an int array, on the PoCL CPU device | supported: a float source takes the direct cast, with no 64-bit hop |
 | `abs`, `min`, `max`, NaN comparisons | match python |
 | `assert` | supported: a failing item raises `AssertionError` on the host |
 | `print()` | supported on cuda/opencl, refused on hip |
@@ -443,44 +442,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-21"></a>
-### K-21 (S3) Any float-to-int store fails to link on PoCL, reported as an execution error
-
-```python
-@kernel
-def f2i(a, out):
-    for i in range(out.shape[0]):
-        out[i] = a[i] + 0.0        # float32 in, int32 out
-
-f2i["opencl:2"](np.array([1.9, -1.9, 3.0], dtype=np.float32),
-                np.zeros(3, dtype=np.int32))
-```
-
-| Backend | Result |
-|---|---|
-| python, cuda, hip, NVIDIA OpenCL, AMD OpenCL | `[1, -1, 3]` |
-| opencl:2 (PoCL CPU, the only CPU device here) | `RuntimeError: CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST(-14): ...` |
-
-The message names an event wait, and a cold cache shows the real failure printed
-first and then swallowed: pocl's native link fails with
-`lld-link: error: undefined symbol: __fixsfti`, referenced from
-`_pocl_kernel_f2i_..._workgroup`. `__fixsfti` is the compiler runtime's
-float-to-int conversion helper; pocl's Windows build does not carry it.
-
-Suspected cause, from the generated source: an integer store is always emitted
-as a double cast, `out[i] = (int)(long long)(expr)`. For `int + int` the inner
-cast is a no-op; for `float + float` into an int it is a float-to-64-bit-integer
-conversion, which is the call that needs the helper. So this is not a corner
-case: it is `out_int[i] = <anything float>`, one of the most ordinary lines a
-user writes, and it makes the OpenCL CPU path unusable for it. Three things
-compound it: `clBuildProgram` returns success (pocl defers the native link), so
-`Program._build` raises nothing; the failure surfaces at the enqueue as an
-unrelated status; and no test runs a float-to-int store on PoCL. The same cast
-with a float64 source that exceeds the int64 range is undefined in C and was
-measured answering `9223372036854775807` on cuda, `2032559808512` on hip and
-`5076964154930102272` on both OpenCL runtimes, where the python backend raises
-`OverflowError`.
 
 <a id="k-25"></a>
 ### K-25 (S3) A local assigned in one branch and read unconditionally
