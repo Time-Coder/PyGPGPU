@@ -165,6 +165,9 @@ class _AugassignMixin:
         self._per_item_suppressed_read = (
             node.target.id if isinstance(node.target, ast.Name) else "")
         try:
+            if isinstance(node.target, ast.Name):
+                # `i += 1` on the loop's own index is the same rebind `i = i + 1` is (K-30).
+                self._refuse_index_rebind(node.target.id, node)
             self._visit_augassign_inner(node)
         finally:
             self._per_item_suppressed_read = previous_suppressed

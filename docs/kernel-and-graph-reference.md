@@ -56,7 +56,6 @@ document -- only a limit no code can lift stays recorded.
 | K-27 | S3 | narrowing | `255 * color.r` stored into uint8: python raises `OverflowError`, the device clamps. Decided: fix the python backend |
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
-| K-30 | S3 | loop index | Rebinding the magic loop's own index reaches the device compiler: `expression must be a modifiable lvalue` |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
 | K-33 | S3 | structures | `np.array([Pair(...), ...], dtype=Pair)` builds a (3, 2) array, not a struct array: every device refuses it, python raises |
 | K-34 | S3 | records | `rec[i].i` on a numpy record array works on every device and raises `AttributeError` on the python backend |
@@ -688,37 +687,6 @@ and scalar ARGUMENTS, and neither the literal `np.int64(0)` nor a growing
 accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
 things verified correct -- that row covers `a[i] * 2` stored back into an int32
 array, not a wider destination.
-
-<a id="k-30"></a>
-### K-30 (S3) Rebinding the magic loop's own index reaches the device compiler
-
-```python
-@kernel
-def rebind_index(a, out):
-    for i in range(out.shape[0]):
-        out[i] = a[i]
-        i = i + 1                # python: rebinding the loop variable does not steer the loop
-        out[i] = -1.0
-```
-
-The python backend raises `IndexError: index 3 is out of bounds for axis 0 with
-size 3` (the rebind only moves the local). Every device reports a COMPILER
-error with the generated file named and no position in the user's source:
-
-```
-cuda:    g_f5_f13.cu:13: error: expression must be a modifiable lvalue
-hip:     RuntimeError: HIP compilation failed for gfx1036: ...
-opencl:  CompileError: Device('NVIDIA ...') reports: ...
-```
-
-Suspected cause: the magic loop's index is emitted as `const int i =
-get_global_id(0);`, so an assignment to it is a C error rather than a
-translation-time refusal. Reading the index is the normal case and works
-(`out[i] = a[i] + i` matches python on every backend), and aliasing it to another
-name works too (`j = i; out[j] = ...`); only assigning to the index itself
-breaks. The refusal vocabulary already has the right message for a neighbouring
-case ("the magic loop variable read after the loop" is refused with the reason);
-this one has none.
 
 <a id="k-32"></a>
 ### K-32 (S3) The python backend's shared buffer is per work item

@@ -30,10 +30,38 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
     backends need a spelling of their own, and it is large enough to be its own subject.
     """
 
+    def _refuse_index_rebind(self, name:str, node:ast.AST)->None:
+        """Refuse an assignment to the magic loop's own index (K-30).
+
+        The index is emitted as `const int i = <the work item's position>`, so an assignment
+        to it reached the DEVICE compiler -- "expression must be a modifiable lvalue" -- with
+        the generated file named and no position in the user's source.
+
+        The refusal is the honest answer: python rebinds the loop variable as an ordinary
+        local, so `i = i + 1` moves the local and every later read sees the new value, and the
+        reproducer's own `out[i] = -1.0` then addresses an element past the end (python raises
+        `IndexError`). A device cannot raise, and letting the index be mutable would let one
+        work item write a NEIGHBOUR's element -- the cross-element write `out[i + 1] = out[i]`
+        is already refused for exactly that reason (K-04). Aliasing the index to another name
+        (`j = i`) stays legal, which is the spelling that works.
+        """
+        if name not in self.work_item_indices:
+            return
+        self._error(
+            f"'{name}' is the magic loop's own index and cannot be assigned: it names this "
+            f"work item's position, and the loop does not steer on a rebind -- python moves "
+            f"the local, so a later `{name}[...]` addresses whatever the new value names "
+            f"(past the end in the common case, where python raises IndexError and a device "
+            f"cannot). A mutable index would also let one work item write a neighbour's "
+            f"element. Copy it to a local instead: `j = {name}`", node)
+
     def _visit_assign(self, node:ast.Assign)->None:
         if len(node.targets) != 1:
             self._error("chained assignment is not supported", node)
         target:ast.expr = node.targets[0]
+
+        if isinstance(target, ast.Name):
+            self._refuse_index_rebind(target.id, node)
 
         # `weights = [1.0, 2.0, 3.0]` feeding `enumerate(weights)` is a compile-time table:
         # the loop reads the elements from the literal itself (see
