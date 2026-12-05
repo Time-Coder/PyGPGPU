@@ -14,11 +14,11 @@ from __future__ import annotations
 import ast
 import inspect
 import re
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..structs import dtype_for as structs_dtype_for
 from .notation import PTR, Translated
-from .predicates import infer_ctype
+from .predicates import infer_ctype, is_ptr
 from .vectors import is_vec
 
 
@@ -27,13 +27,14 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
                              self_param:str, receiver_as_argument:bool,
                              class_constants:Optional[Dict[str, object]],
                              leading_skips:int
-                             ) -> "Tuple[List[str], List[object], Dict[str, object], int]":
+                             ) -> "Tuple[List[str], List[object], Dict[str, object], int, Set[str]]":
     """Assemble one call site's argument codes and the callee's parameter types.
 
-    Returns `(call_codes, param_types, self_types, receiver_offset)`: the C
-    argument codes in the callee's own parameter order, the types the callee's
-    translator pairs its tree's parameters with, the forwarded `_self_`
-    attributes, and the receiver offset the shape codes need.
+    Returns `(call_codes, param_types, self_types, receiver_offset, private_pointer_names)`:
+    the C argument codes in the callee's own parameter order, the types the callee's
+    translator pairs its tree's parameters with, the forwarded `_self_` attributes, the
+    receiver offset the shape codes need, and the callee parameter NAMES whose pointer is a
+    `__private` local of this caller (a structure value passed by address).
 
     A helper that is a method of the kernel's own class keeps the same
     receiver: its self.xxx references become extra `_self_xxx` parameters
@@ -57,6 +58,9 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
     """
     caller_types:Dict[str, object] = caller.self_attr_types
     self_types:Dict[str, object] = dict(caller_types)
+    # The argument slots that carry a structure VALUE by address (a local of the caller's,
+    # `__private` on OpenCL) rather than a kernel argument's `__global` pointer.
+    private_value_slots:Set[int] = set()
     # How many of the callee's own parameters the call does not spell: a method's
     # receiver is inserted ahead of the arguments unless the call passes it as one.
     receiver_offset:int = 1 if (self_param and not receiver_as_argument) else 0
@@ -79,6 +83,11 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
                 caller._emit(f"{value_t} {temporary} = {code};")
                 code = temporary
             args[index] = (f"&({code})", (PTR, value_t))
+            # A structure VALUE the call passes by address is a local of the caller's: on
+            # OpenCL it lives in `__private`, so the callee's parameter must not claim
+            # `__global` for it. Recorded by the callee's own parameter NAME below, once the
+            # positional order is known (see `_private_pointer_names`).
+            private_value_slots.add(index)
     call_codes:List[str] = [c for c, _ in args]
     # The receiver is a method's first parameter, exactly as in the signature the
     # callee builds (see FunctionTranslator.__init__), so it is passed first. The
@@ -118,7 +127,31 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
     _bind_omitted_defaults(name, raw_func, args, call_codes, param_types, node,
                            caller.type_map, supplied_count=supplied,
                            code_head=supplied)
-    return call_codes, param_types, self_types, receiver_offset
+    # Map the by-address VALUE slots onto the callee's own parameter names, which is what
+    # its signature declares (see `FunctionTranslator.private_pointer_params`). The callee's
+    # declared parameters line up with the slots after the leading skips and the receiver.
+    try:
+        declared_parameters:List[str] = [
+            parameter.name for parameter in inspect.signature(raw_func).parameters.values()
+            if parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)]
+    except (TypeError, ValueError):
+        declared_parameters = []
+    private_pointer_names:Set[str] = set()
+    for slot in private_value_slots:
+        position:int = leading_skips + receiver_offset + slot
+        if 0 <= position < len(declared_parameters):
+            private_pointer_names.add(declared_parameters[position])
+    # A value method's receiver (`ray.hit_sphere(...)` on a local `ray`) is its `self`
+    # parameter, and a receiver that is a local of the caller is `__private` exactly as a
+    # by-address value is: the callee binds that parameter from `self_param`, not from
+    # `param_types`, so it has to be named here too.
+    if (receiver_as_argument and args
+            and isinstance(args[0][1], tuple) and is_ptr(args[0][1])
+            and structs_dtype_for(args[0][1][1]) is not None
+            and not (self_param and caller.self_struct_members)):
+        first_name:str = declared_parameters[0] if declared_parameters else "self"
+        private_pointer_names.add(first_name)
+    return call_codes, param_types, self_types, receiver_offset, private_pointer_names
 
 
 def _bind_omitted_defaults(name:str, raw_func:Callable, args:List[Translated],

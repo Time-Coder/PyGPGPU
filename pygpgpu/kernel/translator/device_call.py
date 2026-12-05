@@ -3,7 +3,7 @@ import re
 import ast
 import os
 import types
-from typing import (Callable, Dict, List, Optional, Tuple)
+from typing import (Callable, Dict, FrozenSet, List, Optional, Tuple)
 from .notation import (
     Translated,
 )
@@ -51,7 +51,7 @@ class _DeviceCallMixin:
         # The call-site argument assembly -- the receiver/`_self_` forwarding, the
         # structure-argument addresses, the omitted-default accounting (K-17) --
         # lives in `call_defaults.py`, whose subject this is.
-        call_codes, param_types, self_types, receiver_offset = \
+        call_codes, param_types, self_types, receiver_offset, private_pointer_names = \
             _assemble_call_arguments(self, name, raw_func, args, node,
                                      self_param, receiver_as_argument,
                                      class_constants, leading_skips)
@@ -61,8 +61,11 @@ class _DeviceCallMixin:
         # functions. Only a raising helper has a base at all, and a non-raising one keys
         # exactly as it always did.
         exception_base:int = len(self.raise_sites)
-        sig_key:Tuple[Callable, Tuple[object, ...], int, int] = (
-            raw_func, tuple(param_types), exception_base, leading_skips)
+        # The pointer spaces travel in the key: a callee declared for a `__global` argument
+        # and one declared for a `__private` value are two functions on OpenCL (K-22).
+        sig_key:Tuple[Callable, Tuple[object, ...], int, int, FrozenSet[str]] = (
+            raw_func, tuple(param_types), exception_base, leading_skips,
+            frozenset(private_pointer_names))
         entry:Optional[Dict[str, object]] = self.device_cache.get(sig_key)
         if entry is not None:
             if entry["status"] == "in_progress":
@@ -177,6 +180,7 @@ class _DeviceCallMixin:
                 # `_python_complex_kind`). Without this the helper silently answered the
                 # default while its caller was mapped to a double.
                 type_map=self.type_map,
+                private_pointer_params=private_pointer_names,
                 leading_skips=leading_skips)
             # A helper that raises writes `base + local id` into the slot, so it has to know
             # where its sites land in *this* caller's table **before** it translates -- the

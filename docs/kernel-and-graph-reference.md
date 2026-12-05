@@ -51,7 +51,6 @@ document -- only a limit no code can lift stays recorded.
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
-| K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
@@ -366,7 +365,7 @@ what was observed.
 | python int / float / bool / complex scalars | supported; out-of-range ints refused, floats overflow to inf as python's float32 does |
 | A one-element array where a scalar is used | refused |
 | Objects with attributes, `__slots__` objects | supported; attribute writes are written back |
-| A method of an object ARGUMENT (`obj.method(x[i])`) | supported; does NOT compile on AMD OpenCL ([K-22](#k-22)) |
+| A method of an object ARGUMENT (`obj.method(x[i])`) | supported on every backend, AMD OpenCL included |
 | A `@property` on an object argument | supported |
 | A list member of an object argument | supported |
 | `dict` | refused on devices, accepted by python |
@@ -482,38 +481,6 @@ with a float64 source that exceeds the int64 range is undefined in C and was
 measured answering `9223372036854775807` on cuda, `2032559808512` on hip and
 `5076964154930102272` on both OpenCL runtimes, where the python backend raises
 `OverflowError`.
-
-<a id="k-22"></a>
-### K-22 (S3) `obj.method(x[i])` does not compile on AMD OpenCL
-
-```python
-class WithMethod:
-    def __init__(self, k): self.k = k
-    def hit(self, v): return v * self.k
-
-@kernel
-def call_method(obj, x):
-    out = np.zeros_like(x)
-    for i in range(out.shape[0]):
-        out[i] = obj.hit(x[i]) + 1.0
-    return out
-```
-
-This is the README's `scene.hit(x[i])` shape. python, cuda, hip and NVIDIA
-OpenCL answer `[5.0, 5.0, 5.0]`; AMD OpenCL (`opencl:1`) refuses:
-
-```
-error: passing 'const __global WithMethod_985f236f72 *__private' to parameter of type
-       'const __private WithMethod_985f236f72 *'
-  23 |     out[i] = (WithMethod_hit_d6d3c01b(obj, x[i]) + 1.0f);
-  10 | float WithMethod_hit_d6d3c01b(const WithMethod_985f236f72* self, float v)
-```
-
-Suspected cause: the synthesized method takes its receiver as a plain
-`const Structure*`, which in OpenCL C defaults to the `__private` address space,
-while the object argument is a `__global` pointer -- and OpenCL enforces the
-spaces, unlike CUDA. `self.method(...)` on a RECEIVER compiles (it spells the
-space), so only a method of an object ARGUMENT is affected.
 
 <a id="k-25"></a>
 ### K-25 (S3) A local assigned in one branch and read unconditionally

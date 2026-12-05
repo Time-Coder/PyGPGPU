@@ -76,7 +76,20 @@ class _RenderMixin:
                                   if isinstance(t[1], str) else False)
                 const:str = ("const " if is_struct and name not in self.member_writes
                              else "")
-                params.append(f"{const}{self._device_type(t[1])}* {device_name(name)}")
+                # A structure pointer names the address space it lives in (K-22). The kernel
+                # signature spells it (`__global` on OpenCL, `device` on Metal, nothing on
+                # CUDA), but a device FUNCTION's parameters defaulted to OpenCL C's
+                # `__private`, while the argument a caller passes is the kernel's own
+                # `__global` pointer: `obj.method(x[i])` on an object ARGUMENT then failed on
+                # AMD's OpenCL ("passing 'const __global T *__private' to parameter of type
+                # 'const __private T *'"). NVIDIA's runtime accepted the mismatch, so only one
+                # device refused. A structure VALUE the caller built in its own body is the
+                # exception -- it IS `__private`, and claiming `__global` for it refuses the
+                # call the other way ("changes address space of pointer"), so the call site
+                # names those parameters (see `call_defaults._assemble_call_arguments`).
+                space:str = ("" if name in self.private_pointer_params
+                             else self._buffer_qualifier())
+                params.append(f"{const}{space}{self._device_type(t[1])}* {device_name(name)}")
             elif isinstance(t, str) and structs_dtype_for(t) is not None:
                 # A structure value that reached a device parameter by value (a helper's
                 # receiver before the pointer rule, or a caller's own spelling) travels as

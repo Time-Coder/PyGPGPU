@@ -36,7 +36,8 @@ class _InitMixin:
                      argument_values:Optional[List[object]]=None,
                      object_array_members:Optional[Dict[str, List[Tuple[str, str]]]]=None,
                      class_constants:Optional[Dict[str, object]]=None,
-                     leading_skips:int=0):
+                     leading_skips:int=0,
+                     private_pointer_params:Optional[Set[str]]=None):
             self.func:Callable = func
             self.filename:str = getattr(getattr(func, "__code__", None), "co_filename", "<kernel>")
             self.backend:str = backend
@@ -57,6 +58,13 @@ class _InitMixin:
             self.resolve_global:Callable[[str], Any] = resolve_global
             self.device_cache:Dict[object, object] = device_cache
             self.is_kernel:bool = is_kernel
+            # The parameter NAMES whose pointer is a local of the CALLER's -- a structure value
+            # the call passed by address -- rather than a kernel argument's `__global` buffer.
+            # OpenCL C defaults a function parameter's pointer to `__private`, and a callee that
+            # claimed `__global` for one of these then refused the call ("changes address space
+            # of pointer"); a callee that claimed nothing refused the `__global` argument
+            # (`obj.method(x[i])`, K-22). The call site knows which is which and passes the set.
+            self.private_pointer_params:Set[str] = set(private_pointer_params or ())
             # The argument types the kernel was specialized for; kept so a phase translator can
             # be built with the same signature (see _translate_phase_kernels).
             self.param_types:List[object] = list(param_types)
