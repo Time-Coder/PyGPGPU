@@ -123,10 +123,17 @@ class _OperatorsMixin:
                 t = "float"
             return f"(({t})pow(({t})({left}), ({t})({right})))", t
 
-        if name in ("LShift", "RShift", "BitOr", "BitAnd", "BitXor"):
+        if name in ("LShift", "RShift"):
             if not (is_int(lt) and is_int(rt)):
                 self._error(f"operator {name} requires integer operands", node)
-            symbol:str = {"LShift": "<<", "RShift": ">>", "BitOr": "|", "BitAnd": "&", "BitXor": "^"}[name]
+            # A count at or past the width is undefined in C and answers differently per
+            # compiler, so it goes through the width-safe helper (see `_emit_shift`).
+            return self._emit_shift(name, left, lt, right, rt, node)
+
+        if name in ("BitOr", "BitAnd", "BitXor"):
+            if not (is_int(lt) and is_int(rt)):
+                self._error(f"operator {name} requires integer operands", node)
+            symbol:str = {"BitOr": "|", "BitAnd": "&", "BitXor": "^"}[name]
             return f"({left} {symbol} {right})", promote(lt, rt)
 
         if name == "Mod":

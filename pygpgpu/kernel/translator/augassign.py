@@ -385,8 +385,13 @@ class _AugassignMixin:
                 self._error("integer **= changes type (use float operands or pow())", node)
             self._emit(f"{target_code} = ({target_t})pow(({target_t})({target_code}), "
                        f"({target_t})({value_code}));")
-        elif name in ("LShift", "RShift", "BitOr", "BitAnd", "BitXor", "Add", "Sub", "Mult"):
-            symbol:str = {"LShift": "<<", "RShift": ">>", "BitOr": "|", "BitAnd": "&", "BitXor": "^",
+        elif name in ("LShift", "RShift"):
+            # A count at or past the width is undefined in C, so the augmented spelling goes
+            # through the same width-safe helper the binary operator emits (see `_emit_shift`).
+            code, _ = self._emit_shift(name, target_code, target_t, value_code, value_t, node)
+            self._emit(f"{target_code} = {code};")
+        elif name in ("BitOr", "BitAnd", "BitXor", "Add", "Sub", "Mult"):
+            symbol:str = {"BitOr": "|", "BitAnd": "&", "BitXor": "^",
                           "Add": "+", "Sub": "-", "Mult": "*"}[name]
             self._emit(f"{target_code} {symbol}= {value_code};")
         elif name == "Mod":

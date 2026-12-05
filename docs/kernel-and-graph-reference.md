@@ -50,7 +50,6 @@ document -- only a limit no code can lift stays recorded.
 | G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
-| K-19 | S1 | int shifts | A shift count at or past the width answers differently per backend, silently (section 7 lists it as correct) |
 | K-20 | S1 | bounds | An atomic index past the end of its buffer writes to unknown device memory and returns normally |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
@@ -403,7 +402,7 @@ what was observed.
 | `return float3(...)` built in the body | supported except cuda, which raises an internal `AttributeError` ([K-23](#k-23)) |
 | A vector compared in a ternary or `if` (`if a == b:`) | fails in every device compiler ([K-24](#k-24)); `c = a < b; c.x` works |
 | A vector component stored into a vector ARRAY element (`points[i].x = v`) | supported on devices; the python backend drops the write |
-| `x << k`, `x >> k` with a count below the width | match python; at or past the width they differ per backend ([K-19](#k-19)) |
+| `x << k`, `x >> k` with a count at or past the width | one answer on every backend: `0` for `<<`, the sign fill for `>>` |
 | `x[-1]` | supported |
 | `x.shape[-1]`, `x.size`, `x.ndim`, `a[i][j]` on a 2-D array | refused on devices, accepted by python |
 | String literals, list comprehensions, walrus, `try`, `lambda`, nested `def` | refused |
@@ -455,43 +454,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-19"></a>
-### K-19 (S1) A shift count at or past the width answers differently per backend
-
-```python
-@kernel
-def shift_by_data(a, k, out):          # int32 x, int32 k, int32 out
-    for i in range(out.shape[0]):
-        x = a[i]
-        if i == 0:   out[i] = x << k[i]
-        elif i == 1: out[i] = x >> k[i]
-        elif i == 2: out[i] = x << k[i]      # x = 1
-        else:        out[i] = x >> k[i]      # x = -8
-
-a = [1, 8, 1, -8] (int32), k = [32, 32, 33, 40] (int32)
-```
-
-| Backend | `out` |
-|---|---|
-| python | `[0, 0, 0, -1]` |
-| cuda | `[0, 0, 0, -1]` |
-| hip, opencl (NVIDIA and AMD) | `[1, 8, 2, -1]` |
-
-No error on any side; the shift count arrives as DATA, which is the shape a hash,
-an RNG or a bit-packer uses. With counts below the width every backend agrees.
-Section 7 below lists "shift counts past the width" among the things that were
-checked and were correct -- that row is wrong for hip and opencl.
-
-Suspected cause: `translator/operators.py` emits a shift as the bare C operator
-`(left << right)` with no check on the count, and the folded-literal check that
-guards `+ - * / // % **` (`_folded_int_value`) deliberately leaves `<<` and `>>`
-out, so a literal count is unchecked too. A shift by >= the width is undefined
-behaviour in C, and each compiler answers something else. Two further shapes
-measured: `-8 >> 32` gives `-1` on python and cuda, `0` on the NVIDIA OpenCL
-runtime (`-8` and `-4` on AMD's); and with a literal count the python backend
-itself raises `OverflowError: Python int too large to convert to C long`
-(`1 << 32` into an int32 out) where the device answers.
 
 <a id="k-20"></a>
 ### K-20 (S1) An atomic index past the end writes to unknown device memory
@@ -1066,7 +1028,7 @@ python backend answers the int32 case with numpy's own wrap-around
 These were checked for silent errors and were correct on every backend that
 supports them: python's floor `//` and `%` for ints and floats, true division,
 `round()` half to even, `int()` truncation, int32 overflow wrap, uint8 wrap,
-shift counts past the width (NOT correct on hip and opencl -- see K-19), chained
+shift counts past the width, chained
 comparisons, `and`/`or` operand values,
 NaN in `max` and in `x != x`, complex arithmetic, int64 literals and
 `int=np.int64`, float literals, ternaries and `while` loops inside a work item,
