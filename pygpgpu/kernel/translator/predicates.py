@@ -171,7 +171,10 @@ def infer_ctype(value:object, type_map:Optional[Dict[str, str]]=None)->DeviceTyp
                 # hash; the dtype itself stays the element's.
                 return (PTR, structs.register(value.dtype, len(value)))
             if structs.is_declared_structure(value.dtype):
-                # An array of a caller's `ctypes.Structure`: structured, whatever layout.
+                # An array of a caller's `ctypes.Structure`: structured, whatever layout. A
+                # rank above one is the shape `np.array([Pair(...)], dtype=Pair)` builds, and
+                # the launch refuses it before this point with the construction named (see
+                # `decorator/shape_check._refuse_misbuilt_struct_array`, K-33).
                 return (PTR, structs.register(value.dtype))
             vec_name = _vector_dtype_name(value.dtype)
             if vec_name is not None:

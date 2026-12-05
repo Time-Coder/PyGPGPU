@@ -57,7 +57,6 @@ document -- only a limit no code can lift stays recorded.
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
-| K-33 | S3 | structures | `np.array([Pair(...), ...], dtype=Pair)` builds a (3, 2) array, not a struct array: every device refuses it, python raises |
 | K-34 | S3 | records | `rec[i].i` on a numpy record array works on every device and raises `AttributeError` on the python backend |
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
@@ -718,29 +717,6 @@ existing tests do not see it. The oracle is wrong for the tree-reduction shape
 the reduction example is built on: with a `atomic_max` over 4 groups of 64 the
 python backend answered 27 (group 0's local maximum) where every device
 answered 36.
-
-<a id="k-33"></a>
-### K-33 (S3) `np.array([Pair(...), ...], dtype=Pair)` is not a struct array
-
-```python
-class Pair(ctypes.Structure):
-    _fields_ = [("i", ctypes.c_int), ("f", ctypes.c_float)]
-
-rows = np.array([Pair(1, 1.5), Pair(2, 2.5), Pair(3, 3.5)], dtype=Pair)
-# rows.shape == (3, 2)   <-- numpy flattened the constructor arguments
-```
-
-`np.array([...], dtype=Pair)` treats each `Pair(i, f)` as a SEQUENCE and builds a
-`(3, 2)` array of the two members, so `rows[0]` is `array([(1, 1.0), (1, 1.5)])`
--- the second element is the PAIR again, not a field. Every device then refuses
-`rows[i].i` with "too few indices for 'rows': python would select a sub-array
-from its shape (3, 2), which a work item cannot represent. Index every
-dimension", and the python backend raises
-`ValueError: setting an array element with a sequence.` on the same line. The
-documented spelling that works is `np.zeros(n, dtype=Pair)` filled element by
-element (example 14 uses it), so the shape a user gets from the OBVIOUS
-constructor is one nothing accepts -- and the two sides fail with different
-errors, neither of which mentions that the array was built wrong.
 
 <a id="k-34"></a>
 ### K-34 (S3) `rec[i].i` on a numpy record array: the device works, the oracle raises
