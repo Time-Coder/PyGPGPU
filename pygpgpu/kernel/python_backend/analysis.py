@@ -12,7 +12,8 @@ from .magic import (
     _enumerate_holder,
 )
 import ast
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+import numpy as np
 from pygf import wrap_vector_array
 from ..device_builtins import INDEX_BUILTINS
 
@@ -78,6 +79,82 @@ def analyse(func: Callable, self_param: str = "", domain: str = "") -> PythonAna
 
 
 
+class _RecordElement:
+    """One element of a record array, answering the ATTRIBUTE spelling as well.
+
+    `rec[i]` on a numpy record array answers an `np.void`, which supports the subscript
+    spelling (`rec[i]["i"]`) but has no attribute access at all -- so `rec[i].i` raised
+    `AttributeError: 'numpy.void' object has no attribute 'i'` on the interpreter while every
+    device backend answered the value (K-34). A record array is one of the two shapes the
+    package documents for structures, and the attribute spelling is what a reader of numpy's
+    own docs reaches for.
+
+    The element is a view into the array, so a field store through it reaches the caller's
+    data exactly as the device's store does.
+    """
+
+    __slots__ = ("_array", "_key", "_element")
+
+    def __init__(self, array: "np.ndarray[Any, Any]", key: object,
+                 element: "np.void[Any]") -> None:
+        object.__setattr__(self, "_array", array)
+        object.__setattr__(self, "_key", key)
+        object.__setattr__(self, "_element", element)
+
+    def __getattr__(self, name: str) -> object:
+        names = self._array.dtype.names
+        if names is not None and name in names:
+            return self._element[name]
+        raise AttributeError(
+            f"'{type(self._element).__name__}' object has no attribute '{name}'")
+
+    def __setattr__(self, name: str, value: object) -> None:
+        names = self._array.dtype.names
+        if names is not None and name in names:
+            # The element is a VIEW into the array, so assigning a field writes through to
+            # the caller's data. Storing through `self._array[self._key]` instead would hand
+            # back another wrapped element and recurse.
+            self._element[name] = value
+            return
+        object.__setattr__(self, name, value)
+
+    def __getitem__(self, key: object) -> object:
+        return self._element[key]
+
+    def __setitem__(self, key: object, value: object) -> None:
+        # The subscript store (`rec[i]["i"] = v`) has to reach the array too, or the two
+        # spellings would disagree about whether a write lands.
+        self._element[key] = value
+
+    def __repr__(self) -> str:
+        return repr(self._element)
+
+
+class _RecordArrayView(np.ndarray):
+    """A record array whose elements answer the attribute spelling (see `_RecordElement`)."""
+
+    def __getitem__(self, key: object) -> object:
+        element = super().__getitem__(key)
+        if isinstance(element, np.void):
+            return _RecordElement(self, key, element)
+        return element
+
+
+def wrap_record_array(value: object) -> object:
+    """A record-dtype array as the body should see it: elements that answer `.field`.
+
+    A plain numpy record dtype has no element class to recover (unlike a `ctypes.Structure`
+    dtype, whose elements are already live instances), so the array is viewed as a subclass
+    that wraps each element. A view keeps every ndarray behaviour and writes through to the
+    caller's own memory, so the interpreter's answer stays the oracle's.
+    """
+    if not isinstance(value, np.ndarray):
+        return value
+    if value.dtype.names is None or value.ndim == 0:
+        return value
+    return value.view(_RecordArrayView)
+
+
 def as_host_array(value: object) -> object:
     """The value as the body should see it: records and vectors, not their carriers.
 
@@ -93,12 +170,16 @@ def as_host_array(value: object) -> object:
     (see `structs._add_subscript_access`). The instance is wrapped in a proxy that
     answers the subscript itself and forwards everything else -- reads and writes --
     to the real union, which keeps the attribute spelling working too.
+
+    A plain numpy record array is viewed so its elements answer `.field` as well as
+    `["field"]` (see `wrap_record_array`, K-34).
     """
     from .. import structs
 
     if structs.union_needs_proxy(value):
         return structs.UnionProxy(value)
-    return wrap_vector_array(value)
+    wrapped: object = wrap_vector_array(value)
+    return wrap_record_array(wrapped)
 
 
 

@@ -57,7 +57,6 @@ document -- only a limit no code can lift stays recorded.
 | K-28 | S4 | control flow | `for ... else` refuses as "one location shared by every work item" |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
-| K-34 | S3 | records | `rec[i].i` on a numpy record array works on every device and raises `AttributeError` on the python backend |
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
 | K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
@@ -717,31 +716,6 @@ existing tests do not see it. The oracle is wrong for the tree-reduction shape
 the reduction example is built on: with a `atomic_max` over 4 groups of 64 the
 python backend answered 27 (group 0's local maximum) where every device
 answered 36.
-
-<a id="k-34"></a>
-### K-34 (S3) `rec[i].i` on a numpy record array: the device works, the oracle raises
-
-```python
-rec = np.zeros(3, dtype=[("i", np.int32), ("f", np.float32)])
-rec["i"] = [1, 2, 3]; rec["f"] = [1.5, 2.5, 3.5]
-
-@kernel
-def read_record_attr(rec, out):
-    for i in range(out.shape[0]):
-        out[i] = rec[i].i + rec[i].f
-```
-
-| Backend | Result |
-|---|---|
-| every device | `[2.5, 4.5, 6.5]` |
-| python | `AttributeError: 'numpy.void' object has no attribute 'i'` |
-
-The subscript spelling (`rec[i]["i"]`) agrees everywhere, so only the attribute
-one splits. This is the same family as K-27 (the device is right, the oracle
-refuses a documented spelling) and as the vector-array component store
-(`points[i].x = v` is dropped by the python backend and works on a device). A
-record array is one of the two shapes the package documents for structures, and
-the attribute spelling is what a reader of `numpy`'s own docs reaches for.
 
 <a id="k-35"></a>
 ### K-35 (S4) `print("...%d..." % (...))` is refused as an unsupported constant
