@@ -12,7 +12,7 @@ row was observed on real devices, not inferred from the code:
 | python | the interpreter backend | the oracle every device must agree with |
 
 Measured at commit `8e47a79`; the fixes were verified at `7752a49`. The
-rows added since (`G-18`..`G-20`, `K-18`..`K-28`) were measured at `5cef6c5`. Each
+rows added since (`G-18`..`G-20`, `K-18`..`K-38`) were measured at `5cef6c5`. Each
 defect has an ID (`G-` for `@graph`, `K-` for `@kernel`), a severity, a
 minimal reproducer, what python does, what the device does, and the suspected
 cause where the code makes it clear. Severity:
@@ -50,7 +50,6 @@ document -- only a limit no code can lift stays recorded.
 | G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
-| K-18 | S1 | opencl threads | 8 threads on one kernel, AMD OpenCL: wrong numbers or an untouched output, the call returning normally |
 | K-19 | S1 | int shifts | A shift count at or past the width answers differently per backend, silently (section 7 lists it as correct) |
 | K-20 | S1 | bounds | An atomic index past the end of its buffer writes to unknown device memory and returns normally |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
@@ -434,7 +433,7 @@ what was observed.
 | A work-size bracket of `0`, negative, or past 2**31 | refused with the reason named |
 | A bracket smaller than the loop's domain | refused; a larger one runs |
 | An unknown BACKEND spelling (`k["cuuda"]`) | refused, but read as a device name of the default backend ([K-26](#k-26)) |
-| One kernel called from 8 threads | correct on cuda, hip, NVIDIA OpenCL and python; WRONG on AMD OpenCL ([K-18](#k-18)) |
+| One kernel called from 8 threads | correct on every backend and every device: each thread's output is its own |
 | One kernel called with six dtypes in turn | correct |
 | AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
 | `inline` blocks: capture, re-capture per execution, `return` via `inline as` | correct |
@@ -457,63 +456,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-18"></a>
-### K-18 (S1) Eight threads on one kernel: AMD OpenCL answers wrong numbers, or none
-
-```python
-@kernel
-def saxpy(x, y, out, alpha):
-    for i in range(out.shape[0]):
-        out[i] = x[i] * alpha + y[i]
-
-# 8 threads, each with its OWN arrays, released together by a Barrier:
-saxpy["opencl:1"](x_t, y_t, out_t, float(t + 1))      # x_t = arange(1000) + t*1000
-```
-
-Measured on AMD gfx1036 through OpenCL, 8 threads, plain blocking calls: 15 of 20
-trials had at least one thread wrong, with every thread holding its own private
-arrays and nothing shared but the kernel object. Two shapes, both with the call
-returning normally:
-
-| Shape | What the thread got | What it means |
-|---|---|---|
-| untouched output | `[nan, nan, nan]` (the initial fill) | the call returned before the read-back landed |
-| cross-talk | thread 0 got `[5.0, 5.0, 5.0]` where `5 = 0*5+5` | its own `x` (0) with ANOTHER thread's alpha and `y` |
-
-cuda, hip, NVIDIA OpenCL and the python backend: 0 of 20 wrong. On the same AMD
-device 2 and 4 threads are clean and 16 threads are wrong in 12 of 12 trials; the
-size of the arrays does not matter (4 to 1,000,000 elements) and a kernel with
-no scalar argument is affected the same way. `launch()` + `result()` is
-affected too, but far less often: 1 to 3 of 20 trials, against 15 of 20 for the
-blocking call.
-
-Instrumented, the cause is in the OpenCL read-back path, and it is a RACE between
-a buffer's release and the next caller's upload of the same pooled buffer
-(`opencl/oop/kernel/_kernel_launch.py`, `_after_call`):
-
-- `Kernel._call` holds `_arg_lock` across bind-and-enqueue, and that part is
-  correct: every launch was handed its own thread's arguments, and every upload
-  was read from the right array (both verified by tracing).
-- `__call__` then waits `queue.wait(); Event.wait(all_events)` and returns, but a
-  pooled buffer's `unuse()` is run from the COMPLETION CALLBACK, which OpenCL
-  does not order against either wait (the fact the same method already works
-  around for the copy). On NVIDIA the launch event is already complete when
-  `_after_call` runs (96 of 96 times), so every release runs inline on the
-  calling thread, before the call returns. On AMD the event is still pending in
-  most launches (88 of 96 with the blocking call; 301 of 320 across three
-  `launch()` runs), so the releases are queued on the driver's callback thread
-  (284 of 319 releases ran on a thread other than the caller).
-- The recorded timeline of one wrong trial: thread 1 queues the read of its
-  output buffer `cb230`, the buffer is released 0.25 ms later from the driver
-  thread, and thread 4 then uploads ITS `y` array into `cb230` -- while thread
-  1's read is still queued on another queue. Thread 1 reads a mix (cross-talk),
-  or nothing of its own (untouched output).
-
-So the synchronous contract ("by the time `__call__` answers, the bytes are in
-the caller's objects") holds for the copy but not for the buffer's return to the
-pool. AGENTS.md records the same callback-ordering fact for the copy and for
-`use`/`unuse`; the release is not covered by it.
 
 <a id="k-19"></a>
 ### K-19 (S1) A shift count at or past the width answers differently per backend
@@ -1205,7 +1147,7 @@ partial writes keeping the rest of an array, read-only inputs left untouched,
 recursion, method kernels re-reading members, multi-pass bodies and their
 `launch()` chain, gap and tail host code, one kernel over many dtypes and
 shapes, explicit brackets larger than the domain, `launch()`/`await`, 8
-threads on one plain kernel (NOT on AMD OpenCL -- K-18), `gnp` arrays in plain
+threads on one plain kernel (every backend and device), `gnp` arrays in plain
 calls, AD (gradients,
 accumulation, branches, `abs` at 0, python backend), and `inline` blocks.
 

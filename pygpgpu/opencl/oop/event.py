@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .clobject import CLObject
 from ctypes import pointer, c_void_p
+import threading
 from typing import Dict, Optional, Callable, List, TYPE_CHECKING, Union, Set
 from typing_extensions import override
 
@@ -48,6 +49,11 @@ class Event(CLObject):
         self.on_submitted_callbacks:List[Callable[[Event], None]] = []
         self.on_completed_callbacks:List[Callable[[Event, ErrorCode], None]] = []
         self.on_started_callbacks:List[Callable[[Event], None]] = []
+        # Guards the completed-callback list. Two threads can reach the same completion --
+        # the driver's callback thread and the launching thread, which drains what is left
+        # after its wait so the synchronous contract holds (see `drain_completed`) -- and
+        # the list has to be handed to exactly one of them.
+        self._completed_lock:threading.Lock = threading.Lock()
 
         CL.clSetEventCallback(self.id, cl_command_execution_status.CL_SUBMITTED, Event._pfn_notify, self._user_data)
         CL.clSetEventCallback(self.id, cl_command_execution_status.CL_RUNNING, Event._pfn_notify, self._user_data)
@@ -113,6 +119,41 @@ class Event(CLObject):
                     event.on_completed_callbacks.append(on_completed)
 
         return future
+
+    def _run_completed(self, error_code:Union[cl_command_execution_status, ErrorCode])->None:
+        """Run every completion callback still pending, exactly once, on this thread.
+
+        Whoever takes the list runs it; the other thread finds it empty. That matters
+        because a callback that ran twice was how a read-back copied a pooled buffer a
+        LATER launch had already claimed and uploaded: the driver's callback thread ran
+        the copy and released the buffer, the pool handed it to another thread, and the
+        launching thread's own drain then copied the other launch's bytes into the
+        caller's array (a wrong answer on a call that returned normally).
+
+        The loop re-checks the list because a callback may append to it while it runs --
+        a read-back that triggers another release -- and every registered callback still
+        has to run exactly once per completion.
+        """
+        while True:
+            with self._completed_lock:
+                pending:List[Callable[[Event, ErrorCode], None]] = self.on_completed_callbacks
+                if not pending:
+                    return
+                self.on_completed_callbacks = []
+            for on_completed in pending:
+                on_completed(self, error_code)
+
+    def drain_completed(self)->None:
+        """Run the completion callbacks still pending, on the CALLING thread.
+
+        The driver's callbacks are not ordered against `clFinish` or `clWaitForEvents`:
+        both answer when the COMMANDS complete, while the python callbacks can still be
+        queued on the driver's thread. A launching thread calls this after its waits so
+        the synchronous contract is real -- by the time the call answers, every copy has
+        landed AND every pooled buffer this launch claimed has been returned to the pool
+        here, not on a driver thread the next caller cannot see.
+        """
+        self._run_completed(self.status)
 
     @property
     def context(self)->Context:
@@ -182,13 +223,10 @@ class Event(CLObject):
             else:
                 error_code = status
 
-            # Snapshot before iterating: a callback that runs here may append to this
-            # very list (a read-back triggering another release), and a driver callback
-            # for another completion of this event can be appending concurrently.
-            # Mutating a list while iterating it skips entries; the snapshot makes
-            # every registered callback run exactly once per completion.
-            for on_completed in list(self.on_completed_callbacks):
-                on_completed(self, error_code)
+            # Every callback runs exactly once whichever thread gets here first: the
+            # driver's, or the launching thread's own drain after its wait (see
+            # `_run_completed`).
+            self._run_completed(error_code)
 
         if (status == cl_command_execution_status.CL_COMPLETE or isinstance(status, ErrorCode)) and self in Event.__retained_events:
             Event.__retained_events.remove(self)

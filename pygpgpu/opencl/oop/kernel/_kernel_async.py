@@ -25,7 +25,7 @@ class _KernelAsyncMixin:
             return future
 
         try:
-            events = self._call(args, kwargs, queue)
+            events, _launch_event = self._call(args, kwargs, queue)
         except BaseException as error:
             self._release_queue(queue, async_launch=True)
             future.set_exception(error)
@@ -47,7 +47,7 @@ class _KernelAsyncMixin:
             return
 
         try:
-            events = self._call(args, kwargs, queue)
+            events, _launch_event = self._call(args, kwargs, queue)
         except BaseException as error:
             self._release_queue(queue, async_launch=True)
             _set_error(future, error)

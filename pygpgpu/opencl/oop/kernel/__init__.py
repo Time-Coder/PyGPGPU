@@ -155,8 +155,10 @@ class Kernel(_KernelArgsMixin, _KernelLaunchMixin, _KernelAsyncMixin, CLObject):
         context = self._program.context
         device = self._pending_device() or context.devices[0]
         queue = context.get_sync_queue(device)
+        events:List[Event] = []
+        launch_event:Optional[Event] = None
         try:
-            all_events = self._call(args, kwargs, queue)
+            events, launch_event = self._call(args, kwargs, queue)
             # `_call` answers the *read-back* events, and a pass whose arguments are all
             # deferred (`gnp` arrays, which include the arrays a multi-pass boundary keeps on
             # the device) produces none -- so waiting on that list alone returned while the
@@ -166,21 +168,26 @@ class Kernel(_KernelArgsMixin, _KernelLaunchMixin, _KernelAsyncMixin, CLObject):
             # the queue covers the launch and every read-back enqueued behind it, which is
             # what CUDA's `stream.sync()` gives the other backends.
             queue.wait()
-            Event.wait(all_events)
-            # The read-back copies run as driver-thread callbacks, and OpenCL's
-            # completion callbacks are NOT ordered against clFinish or
-            # clWaitForEvents: both return when the COMMANDS complete, while the
-            # python callbacks can still be queued on the driver's thread. A copy
-            # that lands after the wait hands the caller a buffer whose kernel
-            # writes have not been moved home yet (a stale member on a struct the
-            # body wrote). Running every pending copy on THIS thread after the
-            # waits makes the synchronous contract real: by the time `__call__`
-            # answers, the bytes are in the caller's objects.
-            for event in all_events:
-                for callback in list(event.on_completed_callbacks):
-                    callback(event, event.status)
-                event.on_completed_callbacks.clear()
+            Event.wait(events)
         finally:
+            # The read-back copies AND the pooled buffers' releases run as driver-thread
+            # callbacks, and OpenCL's completion callbacks are NOT ordered against
+            # clFinish or clWaitForEvents: both return when the COMMANDS complete, while the
+            # python callbacks can still be queued on the driver's thread. A copy that lands
+            # after the wait hands the caller a buffer whose kernel writes have not been
+            # moved home yet (a stale member on a struct the body wrote), and a RELEASE that
+            # lands after the call returns hands the pool a buffer the next caller may claim
+            # and upload while this launch's read is still queued -- the race that answered
+            # another thread's numbers on AMD's runtime (K-18). Draining every event this
+            # launch registered callbacks on, here, makes the synchronous contract real: by
+            # the time `__call__` answers, the bytes are in the caller's objects and the
+            # buffers are back in the pool. It runs even when the wait raised, so a failed
+            # launch's claims are not left to a driver thread either -- the callbacks only
+            # copy on a successful status, so an errored event releases and copies nothing.
+            for event in events:
+                event.drain_completed()
+            if launch_event is not None:
+                launch_event.drain_completed()
             # Every read-back event has completed, so the queue is idle.
             self._release_queue(queue, async_launch=False)
 
@@ -190,7 +197,7 @@ class Kernel(_KernelArgsMixin, _KernelLaunchMixin, _KernelAsyncMixin, CLObject):
         return self._launch_async(args, kwargs)
 
 
-    def _call(self, args, kwargs, cmd_queue:Optional[CommandQueue]=None)->List[Event]:
+    def _call(self, args, kwargs, cmd_queue:Optional[CommandQueue]=None)->Tuple[List[Event], Event]:
         # `clSetKernelArg` writes the argument values *onto the kernel handle itself*, and
         # this handle is shared by every thread that launches this kernel -- the bracket
         # state is per thread (`_call_state`), but the handle is not. Two threads that set
@@ -215,7 +222,10 @@ class Kernel(_KernelArgsMixin, _KernelLaunchMixin, _KernelAsyncMixin, CLObject):
                 raise
 
         try:
-            return self._after_call(cmd_queue, launch_event, bound)
+            # The launch event travels with the read-back events: an argument that needs no
+            # read-back returns its pooled buffer from a callback registered on it, and the
+            # blocking call drains that too before it answers (see `__call__`).
+            return self._after_call(cmd_queue, launch_event, bound), launch_event
         except BaseException:
             # An argument whose callbacks were not scheduled still holds its claim;
             # a claim whose callback already ran makes this release a no-op

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from ctypes import c_int, c_size_t, c_void_p, cast, pointer, POINTER
+from ctypes import c_int, c_void_p, pointer
 from typing import Dict, Union, TYPE_CHECKING
 from abc import ABC, abstractmethod
+import itertools
 import weakref
 
 from ..driver import CUInfo
@@ -23,27 +24,34 @@ class CUObject(ABC):
     # ctypes.py_object(self) there would work, but py_object holds a strong
     # reference, so the object formed a reference cycle with itself and could
     # only be reclaimed by the cyclic collector -- a stream stayed alive long
-    # after its last use, which is what made streams pile up. Storing id(self)
-    # instead and resolving it through this weak registry keeps the address
+    # after its last use, which is what made streams pile up. Storing a registry
+    # key instead and resolving it through this weak registry keeps the identity
     # stable for the driver while leaving the reference weak, so the object dies
     # as soon as nothing else holds it.
+    #
+    # The key is a NEVER-REUSED counter, not `id(self)`: `id()` is an address, and
+    # CPython hands the same address to a new object once the old one is collected,
+    # so a callback still queued for a dead stream resolved to whatever object had
+    # been created at that address since and ran ITS callbacks (the OpenCL twin of
+    # this was measured answering another launch's bytes, K-18). The number also
+    # travels BY VALUE, because a pointer into the object would be freed with it.
     _callback_targets:weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+    _callback_counter = itertools.count(1)
 
     def _callback_data(self) -> c_void_p:
         """The void* to hand a driver callback; resolves back via _from_callback."""
-        ident = id(self)
+        ident:int = next(CUObject._callback_counter)
         CUObject._callback_targets[ident] = self
-        # The driver only carries the pointer, so its value is what matters; a
-        # one-element buffer gives it a real address to point at.
-        self._callback_ident = c_size_t(ident)
-        return cast(pointer(self._callback_ident), c_void_p)
+        return c_void_p(ident)
 
     @classmethod
     def _from_callback(cls, user_data:c_void_p):
         """Resolve the object a callback was registered for, or None if it is gone."""
         try:
-            ident = cast(user_data, POINTER(c_size_t)).contents.value
+            ident = user_data.value if isinstance(user_data, c_void_p) else int(user_data)
         except Exception:
+            return None
+        if ident is None:
             return None
         return cls._callback_targets.get(ident)
 

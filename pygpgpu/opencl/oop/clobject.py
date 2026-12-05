@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from ctypes import c_void_p, sizeof, _SimpleCData, Structure, c_size_t, cast, pointer, POINTER, c_char
+from ctypes import c_void_p, sizeof, _SimpleCData, Structure, c_size_t, pointer, c_char
 from typing import Dict
 from typing_extensions import get_args, get_origin
 from abc import ABC, abstractmethod
+import itertools
 import weakref
 
 from ..driver import IntEnum, IntFlag, cl_bool, cl_uint, CLInfo
@@ -15,24 +16,40 @@ class CLObject(ABC):
     # without the object referencing itself. Storing a ctypes.py_object(self) in
     # the driver's user_data works, but py_object holds a strong reference, so the
     # object formed a cycle with itself and was only reclaimed by the cyclic
-    # collector -- delaying clReleaseEvent well past its last use. id(self) plus
-    # this weak registry keeps the address stable for the driver while leaving the
-    # reference weak.
+    # collector -- delaying clReleaseEvent well past its last use. A registry key
+    # plus this weak registry keeps the identity stable for the driver while
+    # leaving the reference weak.
+    #
+    # The key is a NEVER-REUSED counter, not `id(self)`. `id()` is an address, and
+    # CPython hands the same address to a new object as soon as the old one is
+    # collected: a driver callback still queued for a collected event then resolved
+    # to whatever object had been created at that address since, and ran ITS pending
+    # callbacks -- a read-back copy and a pooled-buffer release that had not happened
+    # yet, which is how one launch's bytes landed in another caller's array (K-18).
+    # A counter cannot collide, so a stale callback resolves to None and does nothing.
     _callback_targets:weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+    _callback_counter = itertools.count(1)
 
     def _callback_data(self) -> c_void_p:
-        """The void* to hand a driver callback; resolves back via _from_callback."""
-        ident = id(self)
+        """The void* to hand a driver callback; resolves back via _from_callback.
+
+        The number travels BY VALUE. A pointer into this object would be freed with
+        it, and a callback still queued for the dead object could read a later
+        object's number out of the reused memory -- the same confusion a reused
+        `id()` caused.
+        """
+        ident:int = next(CLObject._callback_counter)
         CLObject._callback_targets[ident] = self
-        self._callback_ident = c_size_t(ident)
-        return cast(pointer(self._callback_ident), c_void_p)
+        return c_void_p(ident)
 
     @classmethod
     def _from_callback(cls, user_data:c_void_p):
         """Resolve the object a callback was registered for, or None if it is gone."""
         try:
-            ident = cast(user_data, POINTER(c_size_t)).contents.value
+            ident = user_data.value if isinstance(user_data, c_void_p) else int(user_data)
         except Exception:
+            return None
+        if ident is None:
             return None
         return cls._callback_targets.get(ident)
 

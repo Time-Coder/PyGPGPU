@@ -120,3 +120,65 @@ def test_constructing_with_a_null_id_does_not_raise():
     """
     handle = _CudaHandle(c_void_p(None))
     assert hash(handle) == 0
+
+
+@pytest.mark.parametrize("wrapper", [_CudaHandle, _HipHandle, _ClHandle],
+                         ids=["cuda", "hip", "opencl"])
+def test_a_callback_key_is_never_reused(wrapper):
+    """Two objects never share a callback key, however their addresses fall.
+
+    The key used to be `id(self)`. `id()` is an address, and CPython hands the same
+    address to a new object as soon as the old one is collected, so a driver callback
+    still queued for a collected object resolved to whatever object had been created at
+    that address since -- and ran ITS pending callbacks. On OpenCL that meant one
+    launch's read-back copy and pooled-buffer release running early, so another thread
+    uploaded into the buffer while the first launch's read was still queued and the
+    first caller read the second caller's bytes (K-18). A counter cannot collide.
+    """
+    first = wrapper.__new__(wrapper)
+    second = wrapper.__new__(wrapper)
+
+    key_one = first._callback_data()
+    key_two = second._callback_data()
+
+    assert key_one.value != key_two.value
+    assert wrapper._from_callback(key_one) is first
+    assert wrapper._from_callback(key_two) is second
+
+
+@pytest.mark.parametrize("wrapper", [_CudaHandle, _HipHandle, _ClHandle],
+                         ids=["cuda", "hip", "opencl"])
+def test_a_collected_object_answers_nothing_to_a_late_callback(wrapper):
+    """The shape the defect had: a callback still queued for an object that is gone.
+
+    The registry is weak, so the collected object's entry disappears; the key it was
+    registered under can never name another object, so the late callback resolves to
+    None and does nothing instead of running a stranger's callbacks.
+    """
+    handle = wrapper.__new__(wrapper)
+    key = handle._callback_data()
+    assert wrapper._from_callback(key) is handle
+
+    del handle
+
+    assert wrapper._from_callback(key) is None
+
+
+@pytest.mark.parametrize("wrapper", [_CudaHandle, _HipHandle, _ClHandle],
+                         ids=["cuda", "hip", "opencl"])
+def test_the_callback_key_travels_by_value(wrapper):
+    """The driver carries `user_data` back verbatim, so the key must not live in the object.
+
+    A pointer INTO the object would be freed with it, and a callback still queued for the
+    dead object could read a later object's number out of the reused memory -- the same
+    confusion a reused `id()` caused.
+    """
+    handle = wrapper.__new__(wrapper)
+    key = handle._callback_data()
+
+    assert isinstance(key, c_void_p)
+    # `__getattr__` on these wrappers resolves driver info keys, so a plain `hasattr`
+    # would answer for a name the object never had; the instance dict is the question.
+    assert "_callback_ident" not in vars(handle), (
+        "the key must be the value itself, not a buffer the object owns")
+    assert wrapper._from_callback(c_void_p(key.value)) is handle
