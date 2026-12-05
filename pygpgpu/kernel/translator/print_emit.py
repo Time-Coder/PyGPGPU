@@ -21,11 +21,14 @@ from .predicates import (
     is_int,
     is_ptr,
 )
+from .print_conversion import _PrintConversionMixin
 from .print_fstring import _PrintFStringMixin
 from .print_metal import _PrintRecordMixin
+from .print_percent import _PrintPercentFormatMixin
 
 
-class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
+class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin, _PrintPercentFormatMixin,
+                      _PrintConversionMixin):
 
     def _is_print_call(self, node:ast.expr)->bool:
         """True for a statement-level call of the builtin ``print``.
@@ -136,21 +139,31 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
         """Split one print() argument into pieces.
 
         A piece is one of:
-          ("text", literal, None)   fixed text, copied into the format string
-          ("int", code, type)       an integer, printed by a printf conversion
-          ("bool", code, "bool")    a bool, printed as True/False
-          ("real", code, type)      a float or double, printed like python's repr
-          ("vec", code, type)       a vector, printed like its python repr
-          ("conversion", code, conv) a value printed through an explicit printf conversion
-                                    (an f-string's numeric format spec)
+          ("text", literal, None)     fixed text, copied into the format string
+          ("int", code, type)         an integer, printed by a printf conversion
+          ("bool", code, "bool")      a bool, printed as True/False
+          ("real", code, type)        a float or double, printed like python's repr
+          ("vec", code, type)         a vector, printed like its python repr
+          ("conversion", code, (conversion, type))
+                                      a value printed through an explicit printf conversion
+                                      (an f-string's numeric format spec, or one `%`-format
+                                      string conversion); the length comes from the type,
+                                      see `print_conversion.py`
 
         An f-string is exactly a list of those pieces already: its literal runs are fixed
         text and each `{expression}` is one value, so it is expanded here rather than
-        refused. A conversion or a format spec (`{x!r}`, `{x:>4}`) is not, because python's
-        formatting machinery has no device counterpart -- the value is printed its own way.
+        refused. A `%`-format string is the same list under a different spelling, and so is
+        expanded (see `print_percent.py`). A conversion or a format spec (`{x!r}`, `{x:>4}`)
+        is not, because python's formatting machinery has no device counterpart -- the value
+        is printed its own way.
         """
         if isinstance(node, ast.JoinedStr):
             return self._print_fstring(node)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) \
+                and isinstance(node.left, ast.Constant) \
+                and isinstance(node.left.value, str):
+            # `"...%d..." % (a, b)`: printf's own spelling, which the device already has.
+            return self._print_percent_format(node)
         if isinstance(node, ast.Constant) and node.value is None:
             return [("text", "None", None)]
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -161,7 +174,12 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
         code, t = self._visit_expression(node)
         if spec:
             conversion:str = self._printf_conversion(spec, t, node)
-            return [("conversion", code, conversion)]
+            # The type rides with the conversion: its length is the value's own width, and
+            # `_expand_print_conversion` derives it (see print_conversion.py). A non-negative
+            # literal is known to carry no sign, which lifts the `%x` sign split.
+            nonneg:bool = isinstance(node, ast.Constant) and isinstance(node.value, int) \
+                and node.value >= 0
+            return [("conversion", code, (conversion, t, nonneg))]
         if is_vec(t):
             return [("vec", code, t)]
         if is_ptr(t):
@@ -186,7 +204,9 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
 
         Leaves are ordered so that the leaf index is the mixed-radix number formed by the
         selectors taken in order, which is what _emit_print_leaves relies on: each bool
-        contributes a radix-2 digit, each real a digit of its own budget.
+        contributes a radix-2 digit, each real a digit of its own budget, and an explicit
+        conversion contributes one leaf per shape its value can print as (a sign under
+        `%x`, a non-finite real).
         """
         for kind, code, extra in pieces:
             if kind == "text":
@@ -196,11 +216,13 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
                 argument:str = self._int_argument(code, extra)
                 leaves[:] = [(fmt + conversion, args + [argument]) for fmt, args in leaves]
             elif kind == "conversion":
-                # An explicit printf conversion from an f-string's format spec: the text is
-                # fixed (the conversion was built at translation time), so every leaf takes
-                # the same one and no selector is involved.
-                argument = self._conversion_argument(code, extra)
-                leaves[:] = [(fmt + extra, args + [argument]) for fmt, args in leaves]
+                # An explicit printf conversion from an f-string's format spec or a `%`-
+                # format string: the conversion text is fixed at translation time, but the
+                # value's type decides its length, and a signed `%x` or a real under the
+                # `%f` family splits into several leaves (see `_expand_print_conversion`).
+                conversion, value_type, nonneg = extra
+                self._expand_print_conversion(code, conversion, value_type, bool(nonneg),
+                                              leaves, selectors)
             elif kind == "bool":
                 # Python prints a bool as True/False, and no printf conversion produces
                 # that text from a computed value, so the line is split into the two
@@ -442,19 +464,6 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin):
         """The C expression the printf conversion for an integer type expects."""
         cast:str = PRINT_INT_CASTS[self.printf_backend].get(t, "int")
         return f"({cast})({code})"
-
-
-    def _conversion_argument(self, code:str, conversion:str)->str:
-        """The C argument an explicit printf conversion expects.
-
-        A `d` conversion needs the integer cast the other integer print paths use; every
-        real conversion takes a `double`, which is what printf's `%f`/`%e`/`%g` family
-        reads, so the value is widened exactly once here.
-        """
-        type_letter:str = conversion[-1]
-        if type_letter == "d":
-            return f"((long long)({code}))"
-        return f"((double)({code}))"
 
 
     def _c_string_text(self, text:str)->str:

@@ -51,7 +51,6 @@ document -- only a limit no code can lift stays recorded.
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
-| K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
 | K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
@@ -383,7 +382,7 @@ what was observed.
 | A float stored into an int array, on the PoCL CPU device | supported: a float source takes the direct cast, with no 64-bit hop |
 | `abs`, `min`, `max`, NaN comparisons | match python |
 | `assert` | supported: a failing item raises `AssertionError` on the host |
-| `print()` | supported on cuda/opencl, refused on hip |
+| `print()` | supported on cuda/opencl, refused on hip; positional arguments, an f-string with numeric format specs, and a `%`-format string (`"%d %.2f" % (i, v)`) all print python's own text, including a negative value's sign under `%x` and a non-finite real's `inf`/`nan` (the spelling is the runtime's on AMD's OpenCL, so both are leaves). AMD's printf alone ignores the space sign flag and doubles a literal `%%` in an argument-less printf |
 | Value `return` in the loop, after the loop (launch-wide value), tuples | supported |
 | `return float3(...)` built in the body | supported on every backend |
 | A vector compared in a ternary or `if` (`if a == b:`) | refused at translation, naming the component read or a component-wise test; `c = a < b; c.x` works |
@@ -490,29 +489,6 @@ and scalar ARGUMENTS, and neither the literal `np.int64(0)` nor a growing
 accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
 things verified correct -- that row covers `a[i] * 2` stored back into an int32
 array, not a wider destination.
-
-<a id="k-35"></a>
-### K-35 (S4) `print("...%d..." % (...))` is refused as an unsupported constant
-
-```python
-@kernel
-def print_formats(a):
-    for i in range(a.shape[0]):
-        print("i=%d f=%.2f e=%.3e g=%g s=%s b=%s x=%x" % (
-            i, a[i], a[i], a[i], "str", True, i))
-```
-
-`SyntaxError: unsupported constant: 'i=%d f=%.2f e=%.3e g=%g s=%s b=%s x=%x'`.
-The f-string spelling of the same line works on cuda and opencl
-(`print(f"i={i} v={a[i]:.3f} pad={a[i]:>8.2f}")` printed
-`i=0 v=1.500 pad=    1.50`), and so does `print("helper saw", v)` with plain
-positional arguments -- including inside a HELPER, and with a bool expression.
-So the `%`-format line is the one print spelling that is refused, and the message
-names the STRING as unsupported rather than the operation: a reader cannot tell
-that an f-string would work, or that the line is a print at all. The
-`print()`-with-many-arguments refusal has the same shape for a different reason
-("would need 576 printf calls for this one line, above the 512 a kernel allows"),
-which does name its cause.
 
 <a id="k-36"></a>
 ### K-36 (S4) `cuda_libraries` needs DLLs the install table says are not required
