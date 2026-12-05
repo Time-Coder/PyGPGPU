@@ -40,19 +40,58 @@ class _OraclePathMixin:
         The synthetic function's parameter list in `_run_python`'s call order
         -- the plan must be built first, because the kernels and the
         creations are its facts. The receiver name leads (the body's own
-        first parameter spelling), bound from the call's instance.
+        first parameter spelling), bound from the call's instance. A receiver
+        KERNEL is not in the list: the body reaches it through the receiver
+        (`self.<kernel>` is an attribute read on the receiver parameter, and
+        "self.scale" is not an identifier), so the receiver value itself
+        carries the bracket -- see `_python_receiver`.
         """
         names: List[str] = ([self._receiver_name] if self._receiver_name else [])
-        names += list(self._params) + [name for name in self._kernel_map
-                                       if name not in self._params]
+        names += list(self._params)
+        names += [name for name in self._kernel_map
+                  if name not in self._params and "." not in name]
         if self._plan is not None:
             names.extend(created.name for created in self._plan.created)
         return names
 
     def _python_kernels(self) -> List[object]:
-        """Every kernel the body names, as its `["python"]` bracket, in name order."""
+        """Every kernel the body names directly, as its `["python"]` bracket, in name order.
+
+        A receiver kernel (`self.<kernel>`, a dotted key) is not here: the
+        body never reads that key as a name, so the bracket travels on the
+        receiver value instead (`_python_receiver`).
+        """
         return [self._kernel_map[name]["python"] for name in self._kernel_map
-                if name not in self._params]
+                if name not in self._params and "." not in name]
+
+    def _python_receiver(self, instance: object) -> object:
+        """The receiver the oracle body sees: a method kernel reaches its `["python"]` bracket.
+
+        The body spells `self.<kernel>` -- an attribute read on the receiver
+        parameter -- and the real instance answers with the bound device
+        form, so a receiver node's oracle launch went through the instance,
+        probed for a device and ran on it: the same run the oracle is
+        supposed to be the serial reference FOR, and on a machine without a
+        graph device a refusal (G-20). The proxy answers the method kernels
+        the plan recorded with their `["python"]` brackets and reads every
+        other attribute off the instance, which is what a member read
+        (`self.factor`, `self.data`) wants.
+        """
+        if instance is None or self._receiver_name is None:
+            return instance
+        kernels: Dict[str, object] = {}
+        for name, kernel_object in self._kernel_map.items():
+            if "." not in name:
+                continue
+            attribute:str = name.split(".", 1)[1]
+            # The bound form is what `self.<kernel>` reads on the real instance,
+            # and the bracket rides on it: the raw kernel's own bracket would
+            # ask the body to pass the receiver explicitly, which it does not.
+            bound: object = kernel_object.__get__(instance)["python"]
+            kernels[attribute] = bound
+        if not kernels:
+            return instance
+        return _OracleReceiver(instance, kernels)
 
     def _python_creations(self) -> List[object]:
         """A fresh numpy array per body creation, filled as the spelling asks.
@@ -86,7 +125,8 @@ class _OraclePathMixin:
         """
         if self._body_code_obj is None:
             self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
-        receiver_values: List[object] = ([instance] if instance is not None else [])
+        receiver_values: List[object] = ([self._python_receiver(instance)]
+                                         if instance is not None else [])
         return run_body(self.raw_func, self._body_code_obj, self._kernel_names(),
                         tuple(receiver_values + list(bound)),
                         self._python_kernels(), self._python_creations())
@@ -95,7 +135,32 @@ class _OraclePathMixin:
                        instance: object = None) -> Future:
         if self._body_code_obj is None:
             self._body_code_obj = compile_body(self.raw_func, self._kernel_names())
-        receiver_values: List[object] = ([instance] if instance is not None else [])
+        receiver_values: List[object] = ([self._python_receiver(instance)]
+                                         if instance is not None else [])
         return launch_body(self.raw_func, self._body_code_obj,
                            self._kernel_names(), tuple(receiver_values + list(bound)),
                            self._python_kernels(), self._python_creations())
+
+
+class _OracleReceiver:
+    """The receiver an oracle body sees: the plan's method kernels as python brackets.
+
+    Attribute reads that are not a kernel go to the real instance, which is
+    what every member read (`self.factor`, `self.data`) wants; a kernel name
+    answers its `["python"]` bracket, so `self.scale[(4,)](x, out)` runs the
+    interpreter exactly as a non-method graph's `scale[(4,)](x, out)` does.
+    The two fields are set through `object.__setattr__` so they resolve
+    normally and `__getattr__` is only ever asked for a body name.
+    """
+
+    _instance: object
+    _kernels: Dict[str, object]
+
+    def __init__(self, instance: object, kernels: Dict[str, object]) -> None:
+        object.__setattr__(self, "_instance", instance)
+        object.__setattr__(self, "_kernels", kernels)
+
+    def __getattr__(self, name: str) -> object:
+        if name in self._kernels:
+            return self._kernels[name]
+        return getattr(self._instance, name)

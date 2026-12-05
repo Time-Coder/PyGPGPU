@@ -100,6 +100,43 @@ def test_g04_refused_after_another_graph_compiled_the_kernel(gpu_backend):
     np.testing.assert_array_equal(out, np.zeros(8, dtype=np.float32))
 
 
+def test_g18_a_member_argument_can_be_the_loop_domain(gpu_backend):
+    """A node whose loop domain IS a receiver-member argument covers, not KeyErrors.
+
+    `add_into[(4,)](self.data, other)` makes the member array the kernel's
+    domain parameter. `bindings._extent_source` answers ("member", name) for
+    that parameter and the launch derives the extent from the instance, but
+    `coverage.self_value_of` resolved only `arg_params`, `_self_<attr>` names
+    and `arg_created` -- so the warm-up's own coverage check died with a bare
+    `KeyError: "the node's domain names 'a', which no argument maps"` before
+    any executor existed, on every device backend (G-18).
+    """
+    backend: str = _device(gpu_backend)
+
+    @kernel
+    def add_into(a, b):
+        for i in range(a.shape[0]):
+            b[i] = b[i] + a[i]
+
+    class Holder:
+        def __init__(self, data):
+            self.data = data
+
+        @graph
+        def run(self, other):
+            add_into[(4,)](self.data, other)   # the loop's domain IS the member
+            return other
+
+    holder: Holder = Holder(np.ones(4, np.float32))
+    result = holder.run[backend](np.full(4, 2.0, np.float32))
+    np.testing.assert_array_equal(result, np.full(4, 3.0, dtype=np.float32))
+
+    # The oracle answers the same, through the same plan.
+    oracle: object = Holder(np.ones(4, np.float32)).run["python"](
+        np.full(4, 2.0, np.float32))
+    np.testing.assert_array_equal(oracle, np.full(4, 3.0, dtype=np.float32))
+
+
 def test_g04_refused_after_a_plain_call_compiled_the_kernel(gpu_backend):
     """A kernel a PLAIN CALL already compiled still refuses a small bracket.
 

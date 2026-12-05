@@ -363,3 +363,57 @@ def test_a_foreign_attribute_argument_refuses():
 
     with pytest.raises(SyntaxError, match="cannot evaluate"):
         pipeline._plan_for((np.zeros(4, np.float32),))
+
+
+def test_a_receiver_nodes_oracle_runs_serially(gpu_backend, monkeypatch):
+    """`h.run["python"]` on a method graph runs the interpreter, never the device.
+
+    The body spells `self.<kernel>` -- an attribute read on the receiver
+    parameter -- and the real instance answers with the bound device form, so
+    the oracle's launch went through the instance, probed for a device and
+    ran on it: the same run the oracle is the serial reference FOR, and on a
+    machine without a graph device a refusal (G-20). The oracle's receiver is
+    now a proxy whose kernel attributes are the kernels' `["python"]`
+    brackets, so the recorded `_invoke` backends name python only.
+    """
+    if gpu_backend not in ("cuda", "hip", "opencl"):
+        pytest.skip("the oracle is checked against the device it must differ from")
+
+    class Scaler:
+        def __init__(self) -> None:
+            self.factor = 2.0
+
+        @kernel
+        def scale(self, x, out):
+            for i in range(out.shape[0]):
+                out[i] = self.factor * x[i]
+
+        @graph
+        def run(self, x, out):
+            self.scale[(4,)](x, out)
+
+    from pygpgpu.kernel.decorator import PyKernel
+
+    seen: list = []
+    original = PyKernel._invoke
+
+    def recording(self, instance, args, backend_sel, device_sel, *rest, **kwargs):
+        seen.append(backend_sel)
+        return original(self, instance, args, backend_sel, device_sel, *rest, **kwargs)
+
+    monkeypatch.setattr(PyKernel, "_invoke", recording)
+
+    h: Scaler = Scaler()
+    x = np.arange(4, dtype=np.float32)
+    out = np.zeros(4, dtype=np.float32)
+    h.run["python"](x, out)
+    assert seen == ["python"], (
+        f"the oracle invoked a non-python backend: {seen}")
+    np.testing.assert_array_equal(out, x * 2.0)
+
+    # The device path answers the same numbers (its node kernels launch
+    # through the executor's own handles, not through `_invoke`, so `seen`
+    # says nothing about this call).
+    device_out = np.zeros(4, dtype=np.float32)
+    h.run[gpu_backend](x, device_out)
+    np.testing.assert_array_equal(device_out, x * 2.0)

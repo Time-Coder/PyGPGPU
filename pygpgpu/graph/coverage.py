@@ -67,6 +67,15 @@ def self_value_of(node: object, name: str, values: Tuple[object, ...],
         return values[node.arg_params[name]]  # ty: ignore[unresolved-attribute]
     if name.startswith("_self_") and instance is not None:
         return getattr(instance, name[len("_self_"):])
+    if name in node.arg_members:  # ty: ignore[unresolved-attribute]
+        # A receiver member fed as an ARGUMENT: the launch binds the graph's
+        # own buffer for it and reads the member off the instance, the same
+        # derivation `bindings._extent_source` bakes in -- it answers
+        # ("member", name) for exactly this parameter. The lookup used to
+        # fall through to the KeyError below, so a node whose loop domain IS
+        # a member argument died in the warm-up, before any executor
+        # existed, with a bare KeyError naming no fix (G-18).
+        return getattr(instance, node.arg_members[name])  # ty: ignore[unresolved-attribute]
     if name in node.arg_created:  # ty: ignore[unresolved-attribute]
         # A body creation: the plan freezes its shape, but the extent reads
         # the first call's fresh array -- its shape IS the plan's frozen one

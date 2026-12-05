@@ -26,11 +26,11 @@ import numpy as np
 
 from ...graph.plan import GraphPlan
 from ...cuda.oop.graph_base import ReceiverState, _pad_struct
+from .graph_scalar_fill import fill_scalar_slots
 from ...graph.bindings import (_array_extents_from_values,
-                               const_slot_value,
                                creation_initial_value,
-                               _extent_of, _extent_of_shape, _extent_source,
-                               _fill_scalar, _fits_layout,
+                               _extent_source,
+                               _fits_layout,
                                _member_arrays_of, _node_arg_dtypes,
                                _scalar_slot,
                                graph_index_of)
@@ -409,47 +409,13 @@ def _bind_node(node: object, binding: _NodeBinding, handle: cl_kernel,
         else:
             source_array: "Optional[object]" = _extent_source(node, name)
             slot: object = _scalar_slot(arg_info.base_type_str)
-            if name in node.arg_consts:
-                # A build-time scalar the call site passed directly
-                # (`fill[(4,)](out, 2.0)`): baked with the recording. The
-                # value is the CURRENT one (G-10): the recording happens at
-                # instantiation, and a changed module constant answers the
-                # changed value -- a new executor, keyed on the frozen
-                # signature this value feeds, one more recording.
-                _fill_scalar(slot, const_slot_value(node, name,
-                                                    node.arg_consts[name],
-                                                    plan))
-            elif name in node.arg_members:
-                # A receiver member (`self.factor` scalar, or an ndarray
-                # member's SHAPE EXTENT): the scalar VALUE bakes into the
-                # recording (this backend's frozen-argument executor; the
-                # decorator's cache key carries the member values, see
-                # `_frozen_member_signature`), and an extent derives from
-                # the first call's array -- the instance is frozen with it.
-                member_value: object = getattr(instance, node.arg_members[name])
-                if isinstance(member_value, np.ndarray):
-                    _fill_scalar(slot, _extent_of(name, member_value))
-                else:
-                    _fill_scalar(slot, member_value)
-            elif source_array is not None and isinstance(source_array, tuple) \
-                    and source_array[0] == "created":
-                # A shape/stride extent of a BODY CREATION: the plan's own
-                # frozen shape (the buffer is the recording's, so its shape
-                # is a fact of the plan, not of the call).
-                created: object = created_by_name[source_array[1]]
-                _fill_scalar(slot,
-                             _extent_of_shape(name, tuple(created.shape)))
-            elif source_array is None:
-                # A body scalar: the graph parameter the call passed it as.
-                _fill_scalar(slot, first_values[node.arg_params[name]])
-            else:
-                # A shape/stride extent: derived from its source array's
-                # first-call shape (the plain launch path bakes the same
-                # derivation).
-                array_value: object = first_values[source_array[1]]
-                _fill_scalar(slot, _extent_of(name, array_value))
+            source_array = fill_scalar_slots(
+                node, plan,
+                lambda slot_value, index=index: CL.clSetKernelArg(
+                    handle, index, sizeof(type(slot_value)), pointer(slot_value)),
+                name, slot, source_array,
+                first_values, created_by_name, instance)
             binding.scalar_order.append((name, slot, source_array))
-            CL.clSetKernelArg(handle, index, sizeof(type(slot)), pointer(slot))
 
 
 def _device_kernel(node: object, context: Context, array_params: set,

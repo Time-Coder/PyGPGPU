@@ -47,9 +47,7 @@ document -- only a limit no code can lift stays recorded.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-18 | S3 | graph receiver | A node whose loop domain is a member array fails with an internal `KeyError`; python answers |
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
-| G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
@@ -195,40 +193,6 @@ them, the way a plain `@kernel` call does.
 
 ## 3. `@graph`: defects
 
-<a id="g-18"></a>
-### G-18 (S3) A node whose loop domain is a receiver-member array fails with an internal `KeyError`
-
-```python
-@kernel
-def add_into(a, b):
-    for i in range(a.shape[0]):
-        b[i] = b[i] + a[i]
-
-class Holder:
-    def __init__(self, data):
-        self.data = data
-
-    @graph
-    def run(self, other):
-        add_into[(4,)](self.data, other)   # the loop's domain IS the member
-        return other
-
-Holder(np.ones(4, np.float32)).run(np.full(4, 2.0, np.float32))
-# python backend: [3. 3. 3. 3.]
-# cuda / hip / opencl: KeyError: "the node's domain names 'a', which no argument maps"
-```
-
-Reproduced on cuda, hip and opencl. The plan builds and the node's kernel
-compiles; the failure is the graph's own bracket-vs-domain coverage check, which
-runs in the warm-up (`graph/warmup.py`) before the executor exists.
-`coverage.self_value_of` resolves the domain parameter through `node.arg_params`,
-a `_self_<attr>` name and `node.arg_created`, but not through `node.arg_members`
--- while `bindings._extent_source` does answer `("member", name)` for the same
-parameter, so the launch side knows the member and the coverage side does not. A
-member array that is NOT the loop's domain is unaffected
-(`tests/test_graph_receiver.py` covers that spelling). A bare `KeyError` raised
-by a check of our own is an internal error, not a message.
-
 <a id="g-19"></a>
 ### G-19 (S4) `k["cuda"][(n,)](...)` refuses as "one work-size bracket"
 
@@ -246,63 +210,6 @@ classifying it, where `@kernel`'s nested launch peels every bracket and separate
 a string selector from a work size (`translator/nested_launch.py`). The message is
 the same one a genuinely doubled work-size bracket gets, so the two spellings are
 indistinguishable.
-
-<a id="g-20"></a>
-### G-20 (S3) A receiver node's python path launches on a device instead of running serially
-
-```python
-class Holder:
-    def __init__(self):
-        self.factor = 2.0
-
-    @kernel
-    def scale(self, x, out):
-        for i in range(out.shape[0]):
-            out[i] = self.factor * x[i]
-
-    @graph
-    def run(self, x, out):
-        self.scale[(4,)](x, out)
-
-h.run["python"](x, out)      # the oracle, selected explicitly
-```
-
-Measured on a machine with a device: the call answers the right numbers
-(`[2. 2. 2. 2.]`, the same as `h.run["cuda"]`), but it is NOT the serial
-interpreter run -- the output carries a real launch:
-
-```
-copy data to device for argument 'self'
-launch CUDA Kernel('Holder_scale_8863ca8a') on Device('NVIDIA GeForce RTX 4070 Laptop GPU')
-copy data to host for argument 'out'
-```
-
-So for a receiver node the oracle is the same device run a second time, and the
-reference the device is checked against disappears: a translation bug on the
-device side can never show up as a disagreement. On a machine with no graph
-device the same call raises instead (`backend=None` -> `devices._default_target`
--> `RuntimeError(_no_runtime_message())`; read from the code path, not measured
-here), which makes the one path that must never need a device unusable there.
-The numbers agree wherever it runs, so this is not a wrong answer -- it is an
-oracle that is not the oracle.
-
-Suspected cause: `vet._receiver_kernel_of` files a method kernel under the
-string key `"self.scale"`, `_kernel_names` turns every kernel-map key into a
-parameter NAME of the synthetic function, and the body spells `self.scale` -- an
-ATTRIBUTE access on the receiver, which never reads that name. The `["python"]`
-bracket the oracle binds is therefore never called; the real call goes through
-the instance (`PyKernel.__get__` -> `_BoundKernelMethod` -> `[(4,)]` ->
-`_KernelCall` with `backend=None`), and a bracket-less backend is a bare call
-that probes for a device. The synthetic function also carries a dead parameter
-named `self.scale`, which is not a valid identifier.
-
-Why it went unnoticed: `tests/test_graph_receiver.py` does assert that the
-oracle agrees with the device, but inside a test that skips unless
-`gpu_backend` is cuda, hip or opencl -- so it only runs where a device exists,
-and there the call lands on that device anyway.
-
-Scope: receiver-flow nodes only (`self.<kernel>` / `cls.<kernel>`). A
-module-level kernel name binds to its `["python"]` bracket and runs serially.
 
 ## 4. `@kernel`: what a body may contain
 
@@ -561,9 +468,7 @@ re-decide either, so it is ignored with a warning rather than honoured or
 refused. [8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
 is about how the top-level call resolves its device,
 [8.3](#83-a-device-selector-in-the-body-is-ignored-with-a-warning-and-a-work-size-becomes-optional)
-is about a body bracket that must not override it, and
-[G-20](#g-20) is this rule's one violation today -- the oracle's receiver node
-re-decides by probing and lands on a device the caller never asked for. One
+is about a body bracket that must not override it. One
 graph call runs on ONE device: the executor cache is keyed per
 `backend|device|signature`, so a node has no way to ask for another one, and a
 node kernel's own `@kernel(default_device=...)` is bypassed -- the graph passes
@@ -699,8 +604,8 @@ What the change has to carry:
    (`_Recording.parents` is a set of node indexes today, so a block is a new
    fact for it to carry).
 5. **The oracle** binds the subgraph's name to its own `["python"]` form and
-   builds and audits its plan too -- and inherits [G-20](#g-20)'s rule: a
-   subgraph node must not re-decide the device.
+   builds and audits its plan too -- a subgraph node must not re-decide the
+   device (the rule a receiver node's oracle now follows, G-20 fixed).
 6. **Recursion and cycles refuse.** A graph that calls itself, or A -> B -> A,
    would recurse at build; the node-edge rule ("edges only point at earlier
    nodes, so the spelling cannot build a cycle") does not cover a subgraph cycle.
