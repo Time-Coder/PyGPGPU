@@ -8,7 +8,7 @@ from ..cuobject import CUObject
 from ..event import Event
 from ...driver import CUDA, CUctx_flags, CUcontext, CUfunc_cache, CUlimit, CUstream_flags
 from .context_stream import STREAM_POOL_SIZE as STREAM_POOL_SIZE, _ContextStreamMixin
-from .context_image import TEXTURE_RETRY_ATTEMPTS as TEXTURE_RETRY_ATTEMPTS, _ContextImageMixin
+from .context_image import IMAGE_CREATION_ATTEMPTS as IMAGE_CREATION_ATTEMPTS, _ContextImageMixin
 
 
 if TYPE_CHECKING:

@@ -51,7 +51,6 @@ document -- only a limit no code can lift stays recorded.
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
-| K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
 ## 2. `@graph`: what a body may contain
@@ -489,36 +488,6 @@ accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
 things verified correct -- that row covers `a[i] * 2` stored back into an int32
 array, not a wider destination.
 
-<a id="k-37"></a>
-### K-37 (S3) On cuda an Image beside a plain array or a scalar raises a bare driver error
-
-```python
-@kernel
-def brighten(src, k, out):          # src is an Image, k a scalar, out a plain array
-    for i, j in np.ndindex(src.shape[0], src.shape[1]):
-        out[i, j] = src[i, j] * k
-
-brighten["cuda:0"](Image(data), np.float32(2.0), np.zeros((4, 4), dtype=np.float32))
-# RuntimeError: CUDA_ERROR_INVALID_VALUE(1): one or more of the parameters passed to
-#               the API call is not within an acceptable range of values.
-```
-
-| Spelling on cuda | Result |
-|---|---|
-| two Images (`invert(src, dst)`) | correct, `0.000e+00` against numpy |
-| an Image + a plain array (`read_only_image(src, out)`) | `CUDA_ERROR_INVALID_VALUE` |
-| an Image + a scalar + a plain array | `CUDA_ERROR_INVALID_VALUE` |
-| an Image + a scalar + an Image | `CUDA_ERROR_INVALID_VALUE` |
-
-opencl answers all four correctly (`0.000e+00`), and the python backend runs the
-body. The error names no argument, no line and no image fact, and the same
-`CUDA_ERROR_INVALID_VALUE` is what a bad launch geometry or a wrong texture
-descriptor would say, so a reader has nothing to act on. hip refuses images by
-name with a proper message ("the hip backend does not support images (read):
-HIP reuses CUDA code generation, which has no texture object type"), which is
-the shape the cuda path is missing. The second call after the failure is still
-`CUDA_ERROR_INVALID_VALUE`, so the context survives it.
-
 ## 6. Answers to the ten questions
 
 1. **Host pre/post code in a node kernel.** Not supported. A statement above
@@ -570,7 +539,10 @@ recursion, method kernels re-reading members, multi-pass bodies and their
 `launch()` chain, gap and tail host code, one kernel over many dtypes and
 shapes, explicit brackets larger than the domain, `launch()`/`await`, 8
 threads on one plain kernel (every backend and device), `gnp` arrays in plain
-calls, AD (gradients,
+calls, an `Image` beside plain arrays and scalars on cuda/opencl in one process,
+fresh images per launch and repeated launches over the same image (the binding
+retries the array/surface/texture trio on fresh arrays, which is what the
+driver's intermittent refusal asks for -- K-37), AD (gradients,
 accumulation, branches, `abs` at 0, python backend), and `inline` blocks.
 
 ## 8. Decided changes (not implemented yet)

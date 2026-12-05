@@ -46,9 +46,17 @@ from .shape import (
     _spatial_shape,
 )
 
-from typing import Any, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
+import gc
+
 import numpy as np
 from numpy.typing import DTypeLike
+
+if TYPE_CHECKING:
+    # Only an annotation needs these names; the device objects are imported lazily,
+    # inside the bind, so importing this module needs no CUDA runtime.
+    from pygpgpu.cuda.oop.surface import SurfaceObject
+    from pygpgpu.cuda.oop.texture import TextureObject
 
 
 
@@ -353,17 +361,17 @@ class Image:
             context = Devices[0].default_context
 
         # One array backs both views, and it carries the surface flag so a surface
-        # object can bind to it.
-        array = Array(self.width, self.height, self.depth, self.dtype,
-                      self.channels, surface=True)
-        if self._data is not None:
-            array.set_data(self._data)
-
-        # The surface is created first: on the tested driver, binding a surface to an
-        # array that already has a texture over it fails, while a texture over an
-        # array that already has a surface is accepted.
-        surface = SurfaceObject(array)
-
+        # object can bind to it. The whole trio is retried with a FRESH array on
+        # every attempt, because on the tested NVIDIA driver the creation of a
+        # surface or a texture over a newly allocated array is refused intermittently
+        # (CUDA_ERROR_INVALID_VALUE; a refused array stays refused, and the driver
+        # drops the refusals once it accepts one). An image bound after the context
+        # has launched kernels hits this so often that a single-shot bind made every
+        # image created after a first launch unusable -- the bare driver error was
+        # all a reader saw (K-37). `Context.create_texture` retries a texture-only
+        # bind the same way; the trio needs its own because a surface binds one
+        # specific array, so a replacement texture means a replacement surface and
+        # array, and the two must come out of the same attempt.
         filter_mode = {
             ImageFilter.POINT: CUfilter_mode.CU_TR_FILTER_MODE_POINT,
             ImageFilter.LINEAR: CUfilter_mode.CU_TR_FILTER_MODE_LINEAR,
@@ -374,10 +382,40 @@ class Image:
             ImageAddress.MIRROR: CUaddress_mode.CU_TR_ADDRESS_MODE_MIRROR,
         }[self._address]
 
-        # Texel-space coordinates, so the device sees the numbers the host path uses.
-        texture = context.create_texture(array, normalized=False,
-                                         filter_mode=filter_mode,
-                                         address_mode=address_mode)
+        from ..cuda.oop.context import IMAGE_CREATION_ATTEMPTS
+
+        last_error:str = ""
+        array:Array
+        surface:SurfaceObject
+        texture:TextureObject
+        for _attempt in range(IMAGE_CREATION_ATTEMPTS):
+            try:
+                array = Array(self.width, self.height, self.depth, self.dtype,
+                              self.channels, surface=True)
+                if self._data is not None:
+                    array.set_data(self._data)
+                # The surface is created first: on the tested driver, binding a surface
+                # to an array that already has a texture over it fails, while a texture
+                # over an array that already has a surface is accepted.
+                surface = SurfaceObject(array)
+                # Texel-space coordinates, so the device sees the numbers the host
+                # path uses.
+                texture = context.create_texture(array, normalized=False,
+                                                 filter_mode=filter_mode,
+                                                 address_mode=address_mode)
+                break
+            except BaseException as error:
+                # The error is kept as TEXT: holding the exception would hold its
+                # traceback, the frame, and the refused attempt's array with it -- and
+                # a refused attempt's objects must be gone before the next one starts
+                # (the driver's refusals depend on what the context still holds).
+                last_error = f"{type(error).__name__}: {error}"
+                gc.collect()
+        else:
+            raise RuntimeError(
+                f"the driver refused to create this image's device objects in "
+                f"{IMAGE_CREATION_ATTEMPTS} attempts (each on a fresh array); last "
+                f"error: {last_error}")
 
         binding = (array, texture, surface)
         self._bindings["cuda"] = binding

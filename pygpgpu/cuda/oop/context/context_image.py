@@ -12,10 +12,13 @@ if TYPE_CHECKING:
     from ..texture import TextureObject
 
 
-# How many times create_texture rebuilds an image before giving up. The driver
-# rejects texture creation intermittently, and a refused array stays refused, so
-# each attempt allocates a replacement rather than retrying the same handle.
-TEXTURE_RETRY_ATTEMPTS:int = 40
+# How many times an image-object creation is retried with a FRESH array before giving
+# up. The driver refuses the creation of a texture or a surface over a newly allocated
+# array intermittently, a refused array stays refused, and the driver drops the
+# refusals once it accepts one -- so each attempt allocates a replacement rather than
+# retrying the same handle. `Context.create_texture` retries a texture-only bind with
+# it, and `Image.bind_cuda` retries the whole array/surface/texture trio (K-37).
+IMAGE_CREATION_ATTEMPTS:int = 40
 
 if TYPE_CHECKING:
     import numpy as np
@@ -59,7 +62,7 @@ class _ContextImageMixin:
             last_error:BaseException = first_error
 
         contents = array.to_numpy()
-        for _ in range(TEXTURE_RETRY_ATTEMPTS):
+        for _ in range(IMAGE_CREATION_ATTEMPTS):
             replacement = self.create_array(array.width, array.height, array.depth,
                                              array.dtype, array.num_channels,
                                              array.is_surface)
