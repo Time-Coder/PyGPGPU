@@ -52,7 +52,6 @@ document -- only a limit no code can lift stays recorded.
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-21 | S3 | opencl (pocl) | Any float-to-int store fails to link on PoCL, reported as `CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST` |
 | K-22 | S3 | object methods | `obj.method(x[i])` does not compile on AMD OpenCL (`const __private` vs `__global`) |
-| K-23 | S3 | vector return | `return float3(...)` raises an internal `AttributeError` on cuda |
 | K-24 | S3 | vector compare | `a == b` on vectors in a ternary or `if` reaches the device compiler and fails there |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-26 | S4 | selectors | `k["typo"]` is read as a device NAME: "no cuda device matches 'typo'" |
@@ -398,7 +397,7 @@ what was observed.
 | `assert` | supported: a failing item raises `AssertionError` on the host |
 | `print()` | supported on cuda/opencl, refused on hip |
 | Value `return` in the loop, after the loop (launch-wide value), tuples | supported |
-| `return float3(...)` built in the body | supported except cuda, which raises an internal `AttributeError` ([K-23](#k-23)) |
+| `return float3(...)` built in the body | supported on every backend |
 | A vector compared in a ternary or `if` (`if a == b:`) | fails in every device compiler ([K-24](#k-24)); `c = a < b; c.x` works |
 | A vector component stored into a vector ARRAY element (`points[i].x = v`) | supported on devices; the python backend drops the write |
 | `x << k`, `x >> k` with a count at or past the width | one answer on every backend: `0` for `<<`, the sign fill for `>>` |
@@ -523,30 +522,6 @@ Suspected cause: the synthesized method takes its receiver as a plain
 while the object argument is a `__global` pointer -- and OpenCL enforces the
 spaces, unlike CUDA. `self.method(...)` on a RECEIVER compiles (it spells the
 space), so only a method of an object ARGUMENT is affected.
-
-<a id="k-23"></a>
-### K-23 (S3) `return float3(...)` raises an internal `AttributeError` on cuda
-
-```python
-@kernel
-def ret_vec(out):
-    for i in range(1):
-        return float3(1.5, 2.5, 3.5)
-```
-
-| Backend | Result |
-|---|---|
-| python, hip, NVIDIA OpenCL, AMD OpenCL | `float3(1.5, 2.5, 3.5)` |
-| cuda | `AttributeError: type object 'float3' has no attribute 'component_count'` |
-
-Suspected cause: the return slot's work-size detection
-(`cuda/oop/kernel/_kernel_launch.py`, `_detect_work_size`) asks a trailing
-vector dimension for `.component_count()`. pygf's `float3` is the COMPACT
-3-component layout and has no such attribute; the OpenCL table's padded `float3`
-does. Consistent with that, `return float4(...)` works on cuda and so does
-returning an element read from a float3 ARRAY -- only a float3 BUILT in the body
-fails. The README's Mandelbrot returns a `float3` from a helper, so the shape is
-a documented one.
 
 <a id="k-24"></a>
 ### K-24 (S3) Comparing vectors in a condition reaches the device compiler
@@ -1005,7 +980,7 @@ comparisons, `and`/`or` operand values,
 NaN in `max` and in `x != x`, complex arithmetic, int64 literals and
 `int=np.int64`, float literals, ternaries and `while` loops inside a work item,
 branch-scoped variables (both branches assigning; one branch is K-25), value
-returns (first claim wins, tuples, `None`; a float3 BUILT in the body is K-23),
+returns (first claim wins, tuples, `None`),
 atomic `+=` on a shared scalar and on data-driven indices, `global X += 1`,
 helpers writing array arguments (directly, through an alias, through a member),
 partial writes keeping the rest of an array, read-only inputs left untouched,

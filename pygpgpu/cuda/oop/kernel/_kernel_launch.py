@@ -37,6 +37,26 @@ def _release_failed_launch(bound:Dict[str, object])->None:
             mem_obj.unuse(mem_obj.claim_serial)
 
 
+def _component_count(vector_class:object)->int:
+    """How many components a vector class holds, without assuming one spelling of it.
+
+    The OpenCL table's padded classes answer `component_count()`; the CUDA/HIP tables hold
+    pygf's COMPACT 3-component layouts, which have no such attribute -- so `return
+    float3(...)` raised `AttributeError: type object 'float3' has no attribute
+    'component_count'` on cuda while every other backend answered the value (K-23). The
+    declared field count is the same number either way, and a padded class's extra padding
+    field is not a component: `dtype.fields` is read, so a 3-component padded `float3`
+    answers 3 and not 4.
+    """
+    count:object = getattr(vector_class, "component_count", None)
+    if callable(count):
+        return int(count())
+    fields:object = getattr(getattr(vector_class, "dtype", None), "fields", None)
+    if fields is not None:
+        return len(fields)
+    return len(getattr(vector_class, "_fields_", ()) or ())
+
+
 class _KernelLaunchMixin:
 
     def _prepare_call(self, args, kwargs, stream:Stream):
@@ -262,7 +282,8 @@ class _KernelLaunchMixin:
                 if ((
                         arg.base_type_str in CUInfo.vec_types and
                         len(arg_shape) >= 2 and
-                        arg_shape[-1] == CUInfo.vec_types[arg.base_type_str].component_count()
+                        arg_shape[-1] == _component_count(
+                            CUInfo.vec_types[arg.base_type_str])
                     )
                 ):
                     arg_shape = arg_shape[:-1]
