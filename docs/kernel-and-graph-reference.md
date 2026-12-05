@@ -52,7 +52,6 @@ document -- only a limit no code can lift stays recorded.
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-25 | S3 | scoping | A local assigned in one branch and read unconditionally: the device answers 0, python leaks the previous value. Decided: refuse at translation |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
-| K-32 | S3 | shared memory | The python backend's shared buffer is per work item, so a gid-style body that writes then reads a neighbour slot answers zeros |
 | K-35 | S4 | print | `print("...%d..." % (...))` is refused as "unsupported constant", while the f-string spelling works |
 | K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
 | K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
@@ -554,38 +553,6 @@ and scalar ARGUMENTS, and neither the literal `np.int64(0)` nor a growing
 accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
 things verified correct -- that row covers `a[i] * 2` stored back into an int32
 array, not a wider destination.
-
-<a id="k-32"></a>
-### K-32 (S3) The python backend's shared buffer is per work item
-
-```python
-@kernel(domain="x")
-def one_group_write_read(x, out):
-    l = get_local_id(0)
-    buf = local_array_per_group(8, np.int32)
-    buf[blockIdx][l] = x[l] * 2
-    barrier()
-    out[l] = buf[blockIdx][(l + 1) % 8]     # the NEIGHBOUR slot, written by another work item
-```
-
-| Backend | `out` for `x = [1..8]`, launched `[(1, 8)]` |
-|---|---|
-| every device | `[4, 6, 8, 10, 12, 14, 16, 2]` (correct) |
-| python | `[0, 0, 0, 0, 0, 0, 0, 0]` |
-
-`local_array` (the block-local pair) shows the same shape: the devices answer
-`[4, 6, 8, 10, 12, 14, 16, 2]` and the python backend answers
-`[0, 0, 0, 0, 0, 0, 0, 2]`. AGENTS.md states the model -- the interpreter keeps
-each group's array apart and `barrier()` is a no-op there, so "a body that
-depends on another work item having written first gets the serial answer rather
-than a device one" -- and this row is that model measured: the serial answer is
-NOT the device's answer for a write-then-read-neighbour body, so a reduction
-checked on `["python"]` disagrees with every device. The two-group case (each
-group writing and reading its OWN slot) agrees everywhere, which is why the
-existing tests do not see it. The oracle is wrong for the tree-reduction shape
-the reduction example is built on: with a `atomic_max` over 4 groups of 64 the
-python backend answered 27 (group 0's local maximum) where every device
-answered 36.
 
 <a id="k-35"></a>
 ### K-35 (S4) `print("...%d..." % (...))` is refused as an unsupported constant

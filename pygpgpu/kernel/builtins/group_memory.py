@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, Dict, List, Sequence, Tuple, Union
 
 import numpy as np
@@ -95,7 +96,7 @@ class _GroupSlices:
     group the launch does not have.
     """
 
-    __slots__ = ("_shape", "_dtype", "_frame", "_what", "_slices")
+    __slots__ = ("_shape", "_dtype", "_frame", "_what", "_slices", "_site")
 
     def __init__(self, shape: Union[int, Tuple[int, ...]], dtype: DTypeLike,
                  frame: "PythonFrame", what: str)->None:
@@ -106,6 +107,12 @@ class _GroupSlices:
         self._frame: "PythonFrame" = frame
         self._what: str = what
         self._slices: Dict[Tuple[int, ...], "np.ndarray[Any, Any]"] = {}
+        # The creation site: `_GroupSlices` is rebuilt on every call, so the array a work
+        # item writes has to be found again by the NEXT one. Keying the frame's table by the
+        # site is what makes that happen -- without it each work item got a fresh zeroed
+        # array and a read after `barrier()` answered the initial zeros (K-32).
+        caller = sys._getframe(2)
+        self._site: str = f"{caller.f_code.co_filename}:{caller.f_code.co_firstlineno}:{caller.f_lineno}"
 
     def __getitem__(self, group: Union[int, Tuple[int, ...], "_IndexVector"])->"np.ndarray[Any, Any]":
         import numpy as np
@@ -121,7 +128,19 @@ class _GroupSlices:
                     f"no work group {key} in this launch: it has {tuple(groups)} group(s), so "
                     f"a {self._what}() buffer has no storage for it")
         if key not in self._slices:
-            self._slices[key] = np.zeros(self._shape, dtype=self._dtype)
+            # The frame holds the array, keyed by the creation site and the group, so every
+            # work item of the group finds the same one; the wrapper answers the cross-work-
+            # item read refusal exactly as the block-local spelling does (see `_BlockArray`).
+            from .block_memory import _BlockArray
+
+            site_key: Tuple[str, Tuple[int, ...]] = (self._site, key)
+            store: "np.ndarray[Any, Any]" = self._frame.shared.get(site_key)
+            if store is None:
+                store = np.zeros(self._shape, dtype=self._dtype)
+                self._frame.shared[site_key] = store  # type: ignore[assignment]
+            self._slices[key] = _BlockArray(  # type: ignore[assignment]
+                store, self._shape, f"{self._what}[{key}]",
+                self._frame.slot_writers(self._site, key))
         return self._slices[key]
 
     def __repr__(self)->str:

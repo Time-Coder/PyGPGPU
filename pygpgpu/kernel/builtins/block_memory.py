@@ -15,7 +15,7 @@ body to mean anything.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Iterator, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     import numpy as np
@@ -85,7 +85,8 @@ def _block_array(shape: object, dtype: object, what: str) -> object:
     extents: Tuple[int, ...] = _extents(shape, what)
     block: Tuple[int, ...] = (frame.block_of(frame.coords)
                               if frame.coords is not None else (0, ))
-    return _BlockArray(frame.shared_array(site, block, extents, dtype), extents, what)
+    return _BlockArray(frame.shared_array(site, block, extents, dtype), extents, what,
+                       frame.slot_writers(site, block))
 
 
 def _extents(shape: object, what: str) -> Tuple[int, ...]:
@@ -124,12 +125,17 @@ class _BlockArray:
     taking this value works exactly as it does on a plain array.
     """
 
-    __slots__ = ("_store", "_shape", "_what")
+    __slots__ = ("_store", "_shape", "_what", "_writers")
 
-    def __init__(self, store: "np.ndarray", shape: Tuple[int, ...], what: str)->None:
+    def __init__(self, store: "np.ndarray", shape: Tuple[int, ...], what: str,
+                 writers: Optional["Dict[object, object]"] = None)->None:
         self._store: "np.ndarray" = store
         self._shape: Tuple[int, ...] = shape
         self._what: str = what
+        # The work item that last wrote each slot, for the cross-work-item read refusal
+        # (see `_refuse_cross_work_item_read`, K-32). The table lives on the FRAME, keyed by
+        # the creation site and block, so every work item of one block records into it.
+        self._writers: "Dict[object, object]" = writers if writers is not None else {}
 
     @property
     def shape(self)->Tuple[int, ...]:
@@ -145,10 +151,51 @@ class _BlockArray:
 
     def __getitem__(self, index: Union[int, Tuple[int, ...], slice])->"np.generic":
         """One element of this block's array: a numpy scalar, as a plain array answers."""
+        self._refuse_cross_work_item_read(index)
         return self._store[index]
 
     def __setitem__(self, index: Union[int, Tuple[int, ...], slice], value: object)->None:
         self._store[index] = value
+        # Remember which work item last wrote each slot, so a later read can tell whether the
+        # value it returns is one THIS work item produced or one a neighbour did (K-32).
+        from ..host_runtime import get_host_frame
+
+        frame: object = get_host_frame()
+        if frame is not None and getattr(frame, "per_work_item", False):
+            self._writers[index] = frame.coords
+    def _refuse_cross_work_item_read(self, index: Union[int, Tuple[int, ...], slice])->None:
+        """Refuse a read whose value a NEIGHBOUR work item produced (K-32).
+
+        A serial run executes the work items of a group one after another, so the slot a
+        body reads after a `barrier()` holds whatever the serial order has produced so far
+        -- which is a NEIGHBOUR's write when the index is not this work item's own, and that
+        neighbour may not have run yet. The oracle then answers zeros where every device
+        answers the value: with `atomic_max` over 4 groups of 64 it answered 27 (group 0's
+        local maximum) where every device answered 36.
+
+        A real barrier needs phased execution or coroutine resumption, which the interpreter's
+        one-call-per-work-item loop cannot express. So the honest answer is the refusal: the
+        read whose value depends on a neighbour having run first is the shape the oracle
+        cannot compute, and it is refused rather than answered with a wrong number. The two
+        shapes that DO work stay untouched -- each group writing and reading its OWN slot,
+        and a slot this work item wrote itself.
+        """
+        from ..host_runtime import get_host_frame
+
+        frame: object = get_host_frame()
+        if frame is None or not getattr(frame, "per_work_item", False):
+            return
+        writer: object = self._writers.get(index)
+        if writer is None or writer == frame.coords:
+            return
+        raise SyntaxError(
+            f"this read of {self._what}{list(index) if isinstance(index, tuple) else [index]} "
+            f"depends on another work item having written it first: work item {tuple(writer)} "
+            f"wrote the slot and work item {tuple(frame.coords)} reads it. The python backend "
+            f"runs the work items one after another and its barrier() orders nothing, so it "
+            f"would answer what the serial order produced rather than what a device answers. "
+            f"Check this body on a device backend; a body whose shared reads depend on a "
+            f"barrier is not one the interpreter can verify") from None
 
     def __len__(self)->int:
         return int(self._shape[0])

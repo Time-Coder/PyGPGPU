@@ -37,6 +37,9 @@ class PythonFrame:
         # that is what a work group's shared memory is, and it is what lets a body read a
         # slot a different work item wrote.
         self.shared: Dict[Tuple[str, Tuple[int, ...]], "np.ndarray"] = {}
+        # Which work item last wrote each slot of each shared array, keyed like `shared`
+        # and then by the slot: the fact the cross-work-item read refusal needs (K-32).
+        self.slot_tables: Dict[Tuple[str, Tuple[int, ...]], Dict[object, object]] = {}
 
 
     def block_of(self, coords: Tuple[int, ...]) -> Tuple[int, ...]:
@@ -63,6 +66,19 @@ class PythonFrame:
             store = np.zeros(tuple(int(s) for s in shape), dtype=dtype)
             self.shared[key] = store
         return store
+
+    def slot_writers(self, site: str, block: Tuple[int, ...]) -> Dict[object, object]:
+        """The per-slot writer table of one block's array, created with the array.
+
+        Shared by every work item of the block, which is what lets a read tell whether the
+        value it is about to return was written by THIS work item or by a neighbour.
+        """
+        key: Tuple[str, Tuple[int, ...]] = (site, tuple(int(b) for b in block))
+        table: Dict[object, object] = self.slot_tables.get(key)  # type: ignore[assignment]
+        if table is None:
+            table = {}
+            self.slot_tables[key] = table
+        return table
 
 
 

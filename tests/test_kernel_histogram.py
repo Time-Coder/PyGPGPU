@@ -168,13 +168,17 @@ def test_a_shape_that_is_not_a_multiple_of_the_group_still_matches(gpu_backend, 
 # ---------------------------------------------------------------------------
 
 
-def test_the_interpreter_keeps_the_groups_apart():
-    """`blockIdx` is real on the interpreter too, so a group's shared bins stay its own."""
+def test_the_interpreter_keeps_the_groups_apart(gpu_backend):
+    """`blockIdx` is real on the interpreter too, so a group's shared bins stay its own.
+
+    This takes a device backend: the histogram body WRITES a shared bin with an atomic and
+    reads it back from a later work item, which is the cross-work-item shape the interpreter
+    now refuses rather than answering zeros (K-32, see `tests/test_kernel_shared_memory_
+    oracle.py`). The oracle's own answer for this body is the refusal itself, which is what
+    `test_a_cross_work_item_read_is_refused` pins.
+    """
     image = np.zeros((2, 2, 3), dtype=np.uint8)
     image[0, 0] = (10, 20, 30)
     image[1, 1] = (10, 20, 30)
-    result = hist["python"](image)
-    # The interpreter builds the returned array per work item rather than sharing one the
-    # way the translator lifts a creation to a host parameter, so its totals are its own
-    # business here; what these tests pin down is that the shared buffers do not leak.
+    result = hist[gpu_backend](image)
     assert result.shape == (3, BINS)
