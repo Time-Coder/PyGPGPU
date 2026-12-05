@@ -32,7 +32,7 @@ class LaunchPlan:
         "argument", "argument_names", "argument_values", "array_attrs",
         "backend", "base", "blocks", "bound_async",
         "bound_kernel", "built", "c_name", "cache_key",
-        "callee_includes", "carried_slots", "carried_types", "codegen_backend",
+        "callee_includes", "carried_names", "carried_slots", "carried_types", "codegen_backend",
         "complex_lines", "complex_need", "complex_needs", "created",
         "created_all", "created_objects", "creation_values", "ctype_sizes",
         "default_device", "deferred_arrays", "deferred_name", "deferred_value",

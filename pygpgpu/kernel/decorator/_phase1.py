@@ -4,6 +4,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Tuple,
 )
 from .launch_plan import ANSWERED
@@ -125,6 +126,22 @@ class _PrepareLaunchMixin:
             plan.host_values_now = _host_values_now
             plan.host_executed = _host_executed
             plan.host_values_now = {**plan.built, **plan.host_values_now}
+            # A carried scalar's initializer (`total = np.int64(0)`) reads as a creation
+            # here, but the carried slot owns the name -- the slot carries the value and
+            # the device finalizes it (see _bind_carried_scalars, K-29). Leaving it in the
+            # snapshot gave the translator a host-value type for the name, which the
+            # carried binding had to fight; the slot's own initializer evaluation
+            # (`_host_scalar_values`) is what fills it at launch time.
+            from ..translator import _carried_scalars_of
+
+            try:
+                plan.carried_names:Set[str] = set(
+                    _carried_scalars_of(self.raw_func))
+            except SyntaxError:
+                plan.carried_names = set()
+            plan.host_values_now = {name: value for name, value
+                                    in plan.host_values_now.items()
+                                    if name not in plan.carried_names}
         # The snapshot travels on `plan`, not on `self`: it is data about *this call*, and the
         # kernel object is shared by every call -- two threads launching one kernel used to
         # overwrite each other's host-region values between phase 1 and phase 2, so a launch

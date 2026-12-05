@@ -139,8 +139,17 @@ class _CallsMixin(_NestedLaunchMixin):
                     CONVERSION_METHODS[name], arg_codes[0], args[0][1], node)
                 if converted is not None:
                     return converted
-                t:DeviceType = {"int": "int", "float": "float", "bool": "bool"}[name]
-                return f"(({t})({arg_codes[0]}))", t
+                # A python `int`/`float` has no width of its own, so the conversion follows
+                # the same mapping a scalar argument does (`resolve_device_type`, the one
+                # place that answers for the two builtins): under `int=np.int64` an
+                # `int(x)` is a 64-bit conversion, not a 32-bit one. Hard-coding the bare
+                # names made a mapped kernel truncate the conversion's own product while
+                # the carried slot beside it was 64 bits wide (K-29's mapped spelling).
+                # The spelling is the backend's (`long` is `long long` on CUDA C).
+                t:DeviceType = {"int": self.type_map.get("int", "int"),
+                                "float": self.type_map.get("float", "float"),
+                                "bool": "bool"}[name]
+                return f"(({self._device_type(t)})({arg_codes[0]}))", t
 
             if name in ("abs", "min", "max", "round", "pow"):
                 # `abs(box)` and `round(box)` are single-argument calls on the class;

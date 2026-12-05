@@ -16,6 +16,7 @@ EXPORTED_NAMES = [
     "_builtin_call_name",
     "_c_string_text",
     "_carried_scalars",
+    "_carried_scalars_of",
     "_class_of",
     "_clip_bound",
     "_collect_array_pointers",

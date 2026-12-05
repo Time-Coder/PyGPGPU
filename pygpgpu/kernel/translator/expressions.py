@@ -20,6 +20,7 @@ from .receivers import (
     _enum_member_value,
 )
 from .predicates import (
+    is_ptr,
     promote,
 )
 from .vectors import (
@@ -189,8 +190,15 @@ class _ExpressionsMixin:
         if isinstance(t, tuple) and len(t) == 2 and t[0] == "carried":
             # One location for the whole launch. A subscript rather than (*name) for the
             # same reason an outer scalar uses one: the read/write analysis only recognizes
-            # that form as a write, so the host reads the final value back.
-            return f"{device_name(t[1])}[0]", "int"
+            # that form as a write, so the host reads the final value back. The read type
+            # is the slot's own width (`total = np.int64(0)` is a `long` slot): answering
+            # `int` for every carrier made the K-29 named-width spelling widen the slot but
+            # narrow every read back to 32 bits.
+            for parameter_name, parameter_t in self.params:
+                if parameter_name == node.id and isinstance(parameter_t, tuple) \
+                        and is_ptr(parameter_t):
+                    return f"{device_name(node.id)}[0]", parameter_t[1]
+            return f"{device_name(node.id)}[0]", "int"
         if t is not None:
             if isinstance(t, tuple) and len(t) == 5 and t[0] == "shared":
                 # A per-group buffer is not itself a pointer: it is one slice per group,

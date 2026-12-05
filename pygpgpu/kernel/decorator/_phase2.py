@@ -11,6 +11,8 @@ from .. import random as random_support
 from ..translator import _positional_argument_names
 from .slots import (
     _kernel_scalar_argument,
+    _outer_slot_dtype,
+    _scalar_slot_value,
 )
 from .shape_check import (
     _check_shape_indices,
@@ -95,16 +97,20 @@ class _BuildLaunchMixin:
                                               plan.arg_types + plan.self_types)]
         # A carried scalar is one of the kernel's own parameters (declared before the shape
         # extents), so its slot joins full here rather than the trailing created values.
-        # The slot is the carried value's own width (`total = 0.0` is a float): the
-        # device parameter is a `float*` there, and an int32 host buffer under it
-        # truncated every contribution before the kernel even ran.
+        # The slot is the carried value's own width (`total = 0.0` is a float,
+        # `total = np.int64(0)` a long): the device parameter is a `long*` there, and an
+        # int32 host buffer under it truncated every contribution before the kernel even
+        # ran. The dtype table is the outer-slot one (`_SCALAR_SLOT_DTYPES`), so every
+        # width the translator can name a slot with answers here too.
         plan.carried_types:Dict[str, object] = plan.launch_meta.get("carried_types") or {}
         for name in plan.launch_meta.get("carried") or []:
             plan.slot_t:object = plan.carried_types.get(name, "int")
-            plan.dtype:np.dtype = np.dtype(np.float32 if plan.slot_t == "float" else np.int32)
+            plan.dtype:np.dtype = _outer_slot_dtype(plan.slot_t)
             plan.slot = np.zeros(1, dtype=plan.dtype)
-            plan.slot[0] = plan.dtype.type(_host_scalar_values(
-                self.raw_func, [name], tuple(plan.args), instance).get(name, 0))
+            plan.slot[0] = _scalar_slot_value(
+                _host_scalar_values(
+                    self.raw_func, [name], tuple(plan.args), instance).get(name, 0),
+                plan.slot_t)
             plan.full.append(plan.slot)
             plan.carried_slots[name] = plan.slot
         # Metal's spin barrier arrives through a device counter appended after every
@@ -151,10 +157,16 @@ class _BuildLaunchMixin:
         # Objects the kernel body creates are built here, on every call, exactly as the
         # interpreter would at that point in the body. They travel as trailing parameters.
         # A method's creation may read `self` (`np.zeros((self.height, ...))`), so the
-        # instance is bound too.
-        plan.created:Dict[str, object] = _host_created_values(
+        # instance is bound too. A carried scalar's initializer (`total = np.int64(0)`)
+        # reads as a dtype-constant creation to this scan, but the carried slot owns the
+        # name and the slot path above already evaluated the initializer: leaving it here
+        # made the value a trailing parameter appended AFTER the shape extents, while the
+        # signature declares the slot before them -- every later argument shifted one
+        # (K-29).
+        plan.created:Dict[str, object] = {name: value for name, value in _host_created_values(
             self.raw_func, tuple(plan.args), instance,
-            required_created=list(plan.launch_meta.get("kernel_created_all") or []))[0]
+            required_created=list(plan.launch_meta.get("kernel_created_all") or []))[0].items()
+            if name not in plan.carried_slots}
         # A statement between two magic loops runs on the host, so its value is computed here
         # and travels to the pass that reads it. A scalar travels as a one-element slot,
         # exactly like a carried scalar; a creation the pass declares travels as the object

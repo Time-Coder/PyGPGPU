@@ -65,6 +65,12 @@ class _HostRegionsMixin:
         np.ndindex(created.shape)` defines the iteration domain from a created array -- and
         every later use needs the object's type, so the declarations are collected once,
         up front, instead of being discovered while walking the body.
+
+        A name the loop carries (`total = np.int64(0)` updated inside the loop) is NOT a
+        host value: the dtype-constant call the host could build is only the slot's
+        initializer, and the carried slot owns the name (see `_bind_carried_scalars`,
+        K-29). Binding it here declared a by-value scalar parameter the device never
+        wrote back, and the tail read the host's zero.
         """
         for stmt in body[:_magic_loop_index(body, self._loop_parameter_names())]:
             value:Optional[ast.expr] = _creation_target_of(stmt)
@@ -72,6 +78,8 @@ class _HostRegionsMixin:
             if value is None or name is None:
                 continue
             if not self._is_creation_expression(value):
+                continue
+            if name in self._carried_scalars(body):
                 continue
             produced:object = self.host_creation_values.get(name, _UNRESOLVED)
             if produced is _UNRESOLVED:

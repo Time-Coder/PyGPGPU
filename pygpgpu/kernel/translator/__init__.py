@@ -210,7 +210,7 @@ from .walk import (
 from .emit import _EmitMixin
 from .naming import _NamingMixin
 from .phases import _PhasesMixin
-from .carried import _CarriedScalarsMixin
+from .carried import _CarriedScalarsMixin, _carried_scalars_of
 from .magic_loop import _MagicLoopMixin
 from .host_regions import _HostRegionsMixin
 from .outer_vars import _OuterVarsMixin

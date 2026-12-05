@@ -48,7 +48,6 @@ document -- only a limit no code can lift stays recorded.
 | ID | Severity | Area | One line |
 |---|---|---|---|
 | G-19 | S4 | graph callees | `pipeline["cuda"][(4,)]`'s second bracket answered `TypeError: not subscriptable`; it now names "a graph has no work size of its own" and the spelling that exists |
-| K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
 ## 2. `@graph`: what a body may contain
@@ -240,7 +239,7 @@ what was observed.
 
 | Spelling | Status |
 |---|---|
-| `total += x[i]`, read after the loop | supported: a shared slot updated atomically |
+| `total += x[i]`, read after the loop | supported: a shared slot updated atomically; the slot takes the width the body names (`total = np.int64(0)` is a `long` slot) |
 | `total = total + x[i]`, `prod *= x[i]`, a max via `if` | refused with "one location shared by every work item" |
 | `out[idx[i]] += 1` (int or float) | supported: atomic |
 | `out[idx[i]] += 1` with an index PAST the end of `out` | python raises `IndexError`; every device writes to unknown device memory and returns. A *literal* index the launch can prove wrong is refused at translation; a data-driven one is the caller's bounds |
@@ -343,56 +342,6 @@ raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
 are the model, not defects to fix -- python's answer is the oracle's, and a
 body that needs python's raise must check on the host.
-
-<a id="k-29"></a>
-### K-29 (S1) A private int accumulator that outgrows int32 wraps silently on every device
-
-```python
-@kernel
-def sum_int(a, out):                 # out is int64
-    total = 0
-    for j in range(a.shape[0]):      # a SERIAL loop inside one work item
-        total += int(a[j]) * 1000000
-    out[0] = total
-
-sum_int(np.array([3000, 3000, 3000], dtype=np.int32), np.zeros(1, dtype=np.int64))
-```
-
-| Backend | `out[0]` |
-|---|---|
-| python | `9000000000` |
-| every device | `410065408` |
-
-`total` is a private local of ONE work item (the inner loop is serial, not the
-dispatch), so there is no race to refuse and nothing to warn about: the device
-accumulates in a 32-bit `int` and stores the wrapped value into an int64 slot.
-The float spelling is fine (`total = 0.0` answers `8999999488.0` everywhere), and
-so is a scalar ARGUMENT that needs 64 bits (`np.int64(5_000_000_000)` answers
-`5000000001` on every backend). A `total` that exceeds int32 with an int32 `out`
-is expected to wrap; the python backend raises `OverflowError: Python int too
-large to convert to C long` there while the devices answer `410065408`.
-
-Naming the width in the body does not help, and makes it worse:
-
-```python
-    total = np.int64(0)              # the user names the width
-    for j in range(a.shape[0]):
-        total += a[j] * 1000000
-    out[0] = total
-```
-
-python answers `-3884901888` (numpy's own int64 arithmetic on the
-`np.int32 * python-int` product, which is a 64-bit multiply) and every device
-answers `0` -- the local is declared `int`, the products wrap, and the store
-lands in an int64 slot. So on this spelling both sides are wrong, and they are
-wrong differently.
-
-Suspected cause: a local's device type comes from its first assignment
-(`total = 0` is `int`), the mapping `int=np.int64` covers python `int` literals
-and scalar ARGUMENTS, and neither the literal `np.int64(0)` nor a growing
-accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
-things verified correct -- that row covers `a[i] * 2` stored back into an int32
-array, not a wider destination.
 
 ## 6. Answers to the ten questions
 
@@ -610,4 +559,3 @@ What the change has to carry:
 6. **Recursion and cycles refuse.** A graph that calls itself, or A -> B -> A,
    would recurse at build; the node-edge rule ("edges only point at earlier
    nodes, so the spelling cannot build a cycle") does not cover a subgraph cycle.
-

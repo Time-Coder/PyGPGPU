@@ -10,7 +10,7 @@ back), and `_non_atomic_writes` refuses the plain store into it that would race.
 from __future__ import annotations
 
 import ast
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from .dispatch_domain import (
     _magic_loop_index,
@@ -23,6 +23,51 @@ from .walk import (
     _assigned_name_of,
     _creation_target_of,
 )
+
+
+def _carried_scalars_of(func:Callable)->List[str]:
+    """The carried scalar names one kernel's body carries, from source alone.
+
+    The launch needs the set before the translator exists (its host-region snapshot has
+    to leave a carried name out of the created/host values, see `_phase1`), so this is
+    the scan the translator's own `_carried_scalars` performs, at module level: the names
+    assigned above the magic loop, written inside it, and read after it.
+    """
+    from .dispatch_domain import _is_magic_loop_stmt, _parameter_names_of
+    from .source_text import parse_kernel_body
+
+    try:
+        tree:object = parse_kernel_body(func)
+    except SyntaxError:
+        return []
+    if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
+        return []
+    body:List[ast.stmt] = list(tree.body[0].body)
+    params:Set[str] = set(_parameter_names_of(func))
+    magic_index:int = next((index for index, statement in enumerate(body)
+                            if isinstance(statement, ast.For)
+                            and _is_magic_loop_stmt(statement, params)), -1)
+    if magic_index < 0:
+        return []
+    initialized:Dict[str, None] = {}
+    for statement in body[:magic_index]:
+        name:Optional[str] = _assigned_name_of(statement)
+        if name is not None:
+            initialized[name] = None
+    written:set = set()
+    for statement in body[magic_index:]:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                written.add(node.target.id)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        written.add(target.id)
+    after:List[ast.stmt] = body[magic_index + 1:]
+    used_after:set = {node.id for statement in after for node in ast.walk(statement)
+                      if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    return [name for name in initialized
+            if name in written and name in used_after]
 
 
 class _CarriedScalarsMixin:
@@ -54,30 +99,50 @@ class _CarriedScalarsMixin:
             if name not in names and name in written:
                 names.append(name)
         for name in names:
-            declared:DeviceType = self._lookup(name)
-            if declared is not None:
-                continue
+            # The carried slot WINS over any binding a host-region pass may have made for
+            # the same name: `total = np.int64(0)` above the loop is a dtype-constant call,
+            # which the host builds as a scalar parameter -- but the loop updates the name
+            # and the result is read after it, so the *slot* is what carries it (K-29).
+            # Skipping a declared name here left the launch passing a by-value scalar the
+            # device never wrote back: the kernel accumulated into a private `long total`
+            # and the tail read the host's zero. Re-declaring the name as the slot replaces
+            # the parameter binding (a later appended parameter shadows the host value in
+            # `host_scalars`, whose declaration loop skips names the carried slot owns).
             # The slot is the carried value's own width: the initializer above the loop
-            # (`total = 0.0` is a float, `total = 0` an int) says what python answers,
-            # and the atomic below is typed the same way. The slot used to be `int` for
-            # every carrier, which made a float sum's `atomicAdd` an int atomic -- the
-            # contributions were truncated (`0.5 + 0.25` answered 0), and the
-            # interpreter, which runs python's own arithmetic, answered 0.75.
+            # (`total = 0.0` is a float, `total = 0` an int, `np.int64(0)` a long) says
+            # what python answers, and the atomic below is typed the same way. The slot
+            # used to be `int` for every carrier, which made a float sum's `atomicAdd` an
+            # int atomic -- the contributions were truncated (`0.5 + 0.25` answered 0),
+            # and the interpreter, which runs python's own arithmetic, answered 0.75.
             element_t:object = "int"
             init_stmt:Optional[ast.stmt] = next(
                 (stmt for stmt in body[:_magic_loop_index(body, params)]
                  if _assigned_name_of(stmt) == name), None)
-            if init_stmt is not None:
-                init_value:Optional[ast.expr] = _creation_target_of(init_stmt)
-                if isinstance(init_value, ast.Constant):
-                    if isinstance(init_value.value, float):
-                        element_t = self.type_map.get("float", "float")
-                    elif isinstance(init_value.value, int) \
-                            and not isinstance(init_value.value, bool):
-                        element_t = self.type_map.get("int", "int")
+            init_value:Optional[ast.expr] = (
+                _creation_target_of(init_stmt) if init_stmt is not None else None)
+            if isinstance(init_value, ast.Constant):
+                if isinstance(init_value.value, float):
+                    element_t = self.type_map.get("float", "float")
+                elif isinstance(init_value.value, int) \
+                        and not isinstance(init_value.value, bool):
+                    element_t = self.type_map.get("int", "int")
+            elif self._is_numpy_constant_cast(init_value):
+                # `np.int64(0)` / `np.float32(0.0)`: the user names the width. The same
+                # scan the creation guard uses answers it (one definition), and the slot
+                # is the named width -- without it the local was declared `int`, the
+                # products wrapped, and the int64 store answered a different wrong number
+                # from python's (K-29's named-width spelling).
+                cast_name:str = init_value.func.attr
+                element_t = self._named_width_of(cast_name)
             self.carried_scalars.append(name)
             self.params.append((name, (PTR, element_t)))
             self._define(name, ("carried", name), body[0])
+
+    def _named_width_of(self, dtype_name:str)->DeviceType:
+        """The device type name a numpy scalar spelling (`np.int64`) names."""
+        from .type_map import DTYPE_MAP
+
+        return DTYPE_MAP.get(dtype_name, "int")
 
 
     def _carried_scalars(self, body:List[ast.stmt])->List[str]:
