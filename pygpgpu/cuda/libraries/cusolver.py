@@ -1,4 +1,4 @@
-"""cuSOLVER -- dense linear solves and factorizations, bound with ctypes.
+﻿"""cuSOLVER -- dense linear solves and factorizations, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -25,7 +25,7 @@ from ctypes import c_char, c_int, c_float, c_double, c_void_p, POINTER
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cusolverStatus_t(IntEnum):
@@ -357,6 +357,7 @@ class CUSOLVER(Library):
 
     _library_name = "cuSOLVER"
     _dll_name = "cusolver64_11.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcusolver.so"
     _signatures = CUSOLVERInfo.func_signatures
     _error_codes = CUSOLVERInfo.error_codes

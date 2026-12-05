@@ -105,7 +105,7 @@ Python >= 3.7. Bring your own GPU runtime — any one of them is enough:
 | Backend | What you need | Notes |
 |---|---|---|
 | OpenCL | GPU driver (usually already installed) | Nothing extra; works across NVIDIA/AMD/Intel |
-| CUDA | NVIDIA driver (includes NVRTC) | The CUDA Toolkit is not required |
+| CUDA | NVIDIA driver (includes NVRTC) | The CUDA Toolkit is not required for kernels; `cuda_libraries` (gemm, fft, ...) does need it — its cuBLAS/cuFFT/... DLLs ship with the toolkit |
 | HIP | AMD HIP SDK | Compiles through the SDK's clang; point `PYGPGPU_HIP_INCLUDES` at extra include dirs if needed |
 | Metal | macOS on a real Apple GPU | Compiles through the framework's own runtime; a Mac VM has no Metal device |
 | Python | nothing | Selected explicitly with `k["python"]`, never probed |
@@ -358,7 +358,7 @@ print(float(out[0]))         # only this read pulls anything home
 
 ## Host libraries
 
-The linear-algebra and FFT libraries each GPU runtime ships are bound through the same machinery the kernels use — no second allocator, no new device objects:
+The linear-algebra and FFT libraries each GPU runtime ships are bound through the same machinery the kernels use — no second allocator, no new device objects. One dependency to know about: **the DLLs `cuda_libraries` binds ship with the NVIDIA CUDA Toolkit, not with the display driver**, so a machine that runs kernels without the toolkit needs it for these calls (the loader's `FileNotFoundError` names the DLL and says so). `hip_libraries` reads its DLLs from the AMD HIP SDK the same way:
 
 ```python
 from pygpgpu import cuda_libraries          # pygpgpu.hip_libraries on an AMD machine

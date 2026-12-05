@@ -105,7 +105,7 @@ Python >= 3.7。GPU 运行时按需自备——任一即可:
 | 后端 | 需要安装 | 说明 |
 |---|---|---|
 | OpenCL | GPU 驱动(通常已带) | 零额外安装, 支持 NVIDIA/AMD/Intel |
-| CUDA | NVIDIA 驱动(含 NVRTC) | 不需要 CUDA Toolkit |
+| CUDA | NVIDIA 驱动(含 NVRTC) | 跑 kernel 不需要 CUDA Toolkit;但 `cuda_libraries`(gemm、fft 等)需要 —— 它绑定的 cuBLAS/cuFFT 等 DLL 随 Toolkit 安装 |
 | HIP | AMD HIP SDK | 编译走 SDK 自带的 clang; 头文件不在默认路径时用 `PYGPGPU_HIP_INCLUDES` 指定 |
 | Metal | 真实 Apple GPU 上的 macOS | 走框架自带的运行期编译器; Mac 虚拟机没有 Metal 设备 |
 | Python | 无 | 用 `k["python"]` 显式选择, 不参与自动探测 |
@@ -358,7 +358,7 @@ print(float(out[0]))         # 只有这次读把数据带回来
 
 ## 宿主库
 
-各 GPU 运行时自带的线性代数和 FFT 库，通过与 kernel 相同的机制绑定 —— 不需要第二个分配器，也不引入新的设备对象：
+各 GPU 运行时自带的线性代数和 FFT 库，通过与 kernel 相同的机制绑定 —— 不需要第二个分配器，也不引入新的设备对象。有一个依赖要知道:**`cuda_libraries` 绑定的 DLL 随 NVIDIA CUDA Toolkit 安装,而不是随显示驱动**,所以一台不带 Toolkit 也能跑 kernel 的机器,要跑这些调用就需要它(加载器的 `FileNotFoundError` 会指名 DLL 并说明这一点)。`hip_libraries` 的 DLL 同样来自 AMD HIP SDK:
 
 ```python
 from pygpgpu import cuda_libraries          # AMD 机器上用 pygpgpu.hip_libraries

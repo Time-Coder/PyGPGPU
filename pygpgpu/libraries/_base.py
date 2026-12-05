@@ -154,6 +154,13 @@ class Library(metaclass=MetaLibrary):
     # The name the same library carries on the other platforms (the unversioned
     # SONAME). None means the Windows name is used everywhere.
     _so_name:Optional[str] = None
+    # What to tell a caller whose loader cannot find this DLL. The loader's own
+    # FileNotFoundError names the FILE ("Could not find module 'cublas64_12.dll'"),
+    # which is true but does not say which PACKAGE provides it -- the one thing a
+    # reader of the error needs. Each library family declares its own (the CUDA
+    # Toolkit for this package's cuBLAS/cuFFT/...; the machinery itself names no
+    # vendor, because that is a fact about the family, not about the machinery).
+    _load_hint:Optional[str] = None
     _signatures:Dict[str, Dict[str, object]] = {}
     _error_codes:Dict[int, str] = {}
     # The functions whose return value is not an error code.
@@ -300,10 +307,29 @@ class Library(metaclass=MetaLibrary):
 
     @classmethod
     def dll(cls)->CDLL:
-        """The library's DLL, loaded on first use."""
+        """The library's DLL, loaded on first use.
+
+        A loader that cannot find the file raises the OSError whose message names it;
+        the hint says which package provides the file, when the family declared one.
+        """
         if cls._dll_instance is None:
-            cls._dll_instance = CDLL(resolve_dll(cls._dll_name, cls._so_name))
+            try:
+                cls._dll_instance = CDLL(resolve_dll(cls._dll_name, cls._so_name))
+            except OSError as error:
+                raise cls._load_failure(error) from None
         return cls._dll_instance
+
+    @classmethod
+    def _load_failure(cls, error:OSError)->OSError:
+        """The loader's failure, with the package hint appended when the family gave one.
+
+        The loader's message is the truth about what was not found, so it stays first;
+        the hint is the part it cannot know.
+        """
+        hint = cls._load_hint
+        if not hint:
+            return error
+        return type(error)(f"{error}; {hint}")
 
     @classmethod
     def _context_hint_for(cls, error_code:int, message:str)->str:

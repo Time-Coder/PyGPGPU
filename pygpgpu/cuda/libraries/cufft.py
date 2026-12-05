@@ -1,4 +1,4 @@
-"""cuFFT -- fast fourier transforms, bound with ctypes.
+﻿"""cuFFT -- fast fourier transforms, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -21,7 +21,7 @@ from ctypes import c_int, c_size_t, c_void_p, POINTER
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cufftResult(IntEnum):
@@ -203,6 +203,7 @@ class CUFFT(Library):
 
     _library_name = "cuFFT"
     _dll_name = "cufft64_11.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcufft.so"
     _signatures = CUFFTInfo.func_signatures
     _error_codes = CUFFTInfo.error_codes

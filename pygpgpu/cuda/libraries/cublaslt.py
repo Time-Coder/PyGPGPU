@@ -1,4 +1,4 @@
-"""cuBLASLt -- the newer cuBLAS path, bound with ctypes.
+﻿"""cuBLASLt -- the newer cuBLAS path, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -22,7 +22,7 @@ from ctypes import (c_char_p, c_float, c_int, c_int64, c_size_t, c_uint64, c_voi
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cublasLtOrder_t(IntEnum):
@@ -334,6 +334,7 @@ class CUBLASLt(Library):
 
     _library_name = "cuBLASLt"
     _dll_name = "cublasLt64_12.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcublasLt.so"
     _signatures = CUBLASLtInfo.func_signatures
     _error_codes = CUBLASLtInfo.error_codes

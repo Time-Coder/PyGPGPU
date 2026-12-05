@@ -1,4 +1,4 @@
-"""cuBLAS -- dense linear algebra, bound with ctypes.
+﻿"""cuBLAS -- dense linear algebra, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -18,7 +18,7 @@ from ctypes import c_char_p, c_int, c_float, c_double, c_void_p, POINTER
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cublasStatus_t(IntEnum):
@@ -405,6 +405,7 @@ class CUBLAS(Library):
 
     _library_name = "cuBLAS"
     _dll_name = "cublas64_12.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcublas.so"
     _signatures = CUBLASInfo.func_signatures
     _error_codes = CUBLASInfo.error_codes

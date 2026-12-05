@@ -1,4 +1,4 @@
-"""The CUDA runtime (cudart) -- allocation and host/device copies, bound with ctypes.
+﻿"""The CUDA runtime (cudart) -- allocation and host/device copies, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -24,7 +24,7 @@ from ctypes import c_char_p, c_int, c_size_t, c_void_p, POINTER
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cudaError_t(IntEnum):
@@ -370,6 +370,7 @@ class CUDART(Library):
 
     _library_name = "CUDA runtime"
     _dll_name = "cudart64_12.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcudart.so"
     _signatures = CUDARTInfo.func_signatures
     _error_codes = CUDARTInfo.error_codes

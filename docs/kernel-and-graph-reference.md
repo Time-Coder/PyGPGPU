@@ -51,7 +51,6 @@ document -- only a limit no code can lift stays recorded.
 | G-19 | S4 | graph callees | `k["cuda"][(n,)](...)` refuses as "one work-size bracket", naming the wrong cause |
 | G-20 | S3 | graph oracle | A receiver node's `["python"]` path launches on a device: the oracle is neither serial nor device-free |
 | K-29 | S1 | int width | A private int accumulator that outgrows int32 wraps silently on every device; naming the width (`np.int64(0)`) is ignored |
-| K-36 | S4 | host libraries | `cuda_libraries.*` needs the cuBLAS/cuFFT DLLs the install table says are not required |
 | K-37 | S3 | images | On cuda an Image beside a plain array or a scalar raises a bare `CUDA_ERROR_INVALID_VALUE`; two Images work |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
@@ -489,26 +488,6 @@ and scalar ARGUMENTS, and neither the literal `np.int64(0)` nor a growing
 accumulator widens a local. Section 7 lists "int32 overflow wrap" among the
 things verified correct -- that row covers `a[i] * 2` stored back into an int32
 array, not a wider destination.
-
-<a id="k-36"></a>
-### K-36 (S4) `cuda_libraries` needs DLLs the install table says are not required
-
-```python
-from pygpgpu import cuda_libraries
-cuda_libraries.gemm(a, b, out)
-# FileNotFoundError: Could not find module 'cublas64_12.dll' (or one of its dependencies).
-```
-
-On a machine with the NVIDIA driver but no CUDA toolkit (the configuration the
-README's install table calls sufficient -- "NVIDIA driver (includes NVRTC) | The
-CUDA Toolkit is not required"), every `cuda_libraries` entry point raises
-`FileNotFoundError`: `cublas64_12.dll` for gemm/axpy/scal/dot,
-`cufft64_11.dll` for rfft/irfft. `hip_libraries` on the same machine answers
-`0.000e+00` against numpy's `@`, so the machinery is right and the dependency is
-what is missing. The refusal is correct; the README's dependency row is not --
-a reader who follows the install table and reaches for `cuda_libraries` finds
-out from a `FileNotFoundError` naming a DLL, with nothing saying which package
-provides it.
 
 <a id="k-37"></a>
 ### K-37 (S3) On cuda an Image beside a plain array or a scalar raises a bare driver error

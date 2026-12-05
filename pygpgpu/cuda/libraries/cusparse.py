@@ -1,4 +1,4 @@
-"""cuSPARSE -- sparse linear algebra, bound with ctypes.
+﻿"""cuSPARSE -- sparse linear algebra, bound with ctypes.
 
 The shape is the CUDA driver's shape: a metaclass holds the DLL lazily, a ``Func``
 wrapper binds the argument types and the return type on first use, ``init()``
@@ -16,7 +16,7 @@ from ctypes import c_int, c_int64, c_size_t, c_void_p, POINTER
 from typing import Dict, List
 
 from ...constants import IntEnum
-from ._base import Library
+from ._base import CUDA_TOOLKIT_HINT, Library
 
 
 class cusparseStatus_t(IntEnum):
@@ -323,6 +323,7 @@ class CUSPARSE(Library):
 
     _library_name = "cuSPARSE"
     _dll_name = "cusparse64_12.dll"
+    _load_hint = CUDA_TOOLKIT_HINT
     _so_name = "libcusparse.so"
     _signatures = CUSPARSEInfo.func_signatures
     _error_codes = CUSPARSEInfo.error_codes

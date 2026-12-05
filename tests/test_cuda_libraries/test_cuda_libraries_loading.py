@@ -241,4 +241,52 @@ def test_a_missing_library_still_imports_and_fails_at_the_call():
         capture_output=True, text=True, timeout=300)
     assert completed.returncode == 0, completed.stderr[-3000:]
     assert "IMPORTED" in completed.stdout
-    assert "RAISED:" in completed.stdout
+    raised = [l for l in completed.stdout.splitlines() if l.startswith("RAISED:")]
+    assert raised, completed.stdout
+    assert "CUDA Toolkit" in raised[0], (
+        f"the missing-DLL failure does not name the package: {raised[0]}")
+
+
+def test_a_missing_dll_names_the_package_that_provides_it():
+    """K-36: the loader's FileNotFoundError names the FILE; the hint names the PACKAGE.
+
+    On a machine with the NVIDIA driver but no toolkit -- the configuration the
+    install table calls sufficient -- every `cuda_libraries` call failed with
+    "Could not find module 'cublas64_12.dll' ...", which is true and of no use:
+    nothing said which package provides the file. Each CUDA library declares the
+    hint, and the machinery appends it to the loader's own message, so the file
+    stays named first and the package follows.
+    """
+    from pygpgpu.cuda.libraries._base import CUDA_TOOLKIT_HINT, Library
+
+    class _Missing(Library):
+        _library_name = "cuBLAS"
+        _dll_name = "cublas64_12.dll"
+        _load_hint = CUDA_TOOLKIT_HINT
+        _signatures = {}
+
+    with pytest.raises(FileNotFoundError) as caught:
+        _Missing.dll()
+    message = str(caught.value)
+    assert "cublas64_12.dll" in message, message     # the loader's own truth, first
+    assert "CUDA Toolkit" in message, message        # the package, named
+    assert "CUDA_PATH" in message, message           # and where to point it
+
+    # A family that declares no hint keeps the loader's message unchanged: the
+    # mechanism is shared, and naming a vendor is each family's own fact.
+    class _Unhinted(Library):
+        _library_name = "no family"
+        _dll_name = "nothing.dll"
+        _signatures = {}
+
+    with pytest.raises(OSError) as unhinted:
+        _Unhinted.dll()
+    assert "CUDA Toolkit" not in str(unhinted.value)
+
+
+def test_every_cuda_library_declares_the_toolkit_hint():
+    """The six libraries of this package all point at the same package."""
+    for name in library_names():
+        driver = driver_for(name)
+        hint = driver._load_hint
+        assert hint is not None and "CUDA Toolkit" in hint, (name, hint)
