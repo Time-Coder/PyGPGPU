@@ -26,11 +26,12 @@
 from __future__ import annotations
 
 import ast
-from typing import Dict, List, Set, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import parse_kernel_body
 from .plan import GraphConditional, GraphNode, GraphPlan
+from .vet import _receiver_member_touches, _receiver_member_writes
 
 
 def _root_names(target: ast.expr) -> Set[str]:
@@ -135,6 +136,22 @@ def _nodes_of(plan: GraphPlan) -> "List[GraphNode]":
     return flat
 
 
+def touched_members_of(plan: GraphPlan) -> "List[str]":
+    """Every receiver-member NAME the plan's nodes carry an ARRAY for.
+
+    The refresh round uploads each member's bytes ONCE per call, into the
+    per-member buffer both the `_self_<attr>` parameters and the member
+    ARGUMENTS bind; the write-back round reads the written ones home. The
+    answer is every member any node references, in sorted order -- a member
+    whose value on the instance is a scalar never enters (the struct pack
+    carries it, not a buffer).
+    """
+    names: Set[str] = set()
+    for node in _nodes_of(plan):
+        names |= _member_touches_of(node)
+    return sorted(names)
+
+
 def written_params_of(plan: GraphPlan) -> set:
     """The graph parameter indexes at least one node WRITES (the read-back set).
 
@@ -155,6 +172,68 @@ def written_params_of(plan: GraphPlan) -> set:
             if kernel_param in writes:
                 written.add(graph_param)
     return written
+
+
+def written_members_of(plan: GraphPlan) -> "Set[str]":
+    """The receiver members at least one node WRITES (the member write-back set).
+
+    The executor copies these home to the instance after the launch -- the
+    struct scalars through their packed holder, the array members through
+    their per-member buffers. Members no node writes never take part in the
+    round (their bytes are the caller's, untouched by the launch). A
+    CONDITIONAL body's writes count: the branch may run on any call.
+    """
+    written: Set[str] = set()
+    for node in _nodes_of(plan):
+        written |= _member_writes_of(node)
+    return written
+
+
+def _member_touches_of(node: "Union[GraphNode, GraphConditional]") -> "Set[str]":
+    """The receiver members one node's kernel TOUCHES (reads or writes).
+
+    A method kernel carries each member it references: the scalar ones inside
+    its packed struct, the ndarray ones as their own `_self_<attr>` pointer
+    parameters. The refresh uploads all of them from the instance before the
+    launch, so every one the kernel references is one it could read. The
+    reference scan runs over the kernel's own body (`vet.
+    _receiver_member_touches`) -- at plan-build time the warm-up record does
+    not exist yet, and the body is the fact. A kernel's member-ARGUMENT
+    facts (`self.table` feeding a pointer) touch their members the same way.
+    A CONDITIONAL carries the union of its bodies' member facts, the same
+    answer `_io_of_node` gives its parameter IO.
+    """
+    if isinstance(node, GraphConditional):
+        touches: Set[str] = set()
+        for body_node in (b for body in node.bodies for b in body):
+            touches |= _member_touches_of(body_node)
+        return touches
+    member_touches: Set[str] = _receiver_member_touches(node.kernel)
+    member_touches.update(node.arg_members.values())
+    return member_touches
+
+
+def _member_writes_of(node: "Union[GraphNode, GraphConditional]") -> "Set[str]":
+    """The receiver members one node's kernel WRITES.
+
+    A method kernel's body stores (`self.x = v`, `self.arr[i] = v`) are the
+    scan in `vet._receiver_member_writes`; a member ARGUMENT handed to the
+    kernel follows `param_io`'s escape rule over the kernel parameter that
+    receives it. A CONDITIONAL carries the union of its bodies' writes.
+    """
+    if isinstance(node, GraphConditional):
+        writes: Set[str] = set()
+        for body_node in (b for body in node.bodies for b in body):
+            writes |= _member_writes_of(body_node)
+        return writes
+    kernel_writes: Set[str]
+    _reads: Set[str]
+    _reads, kernel_writes = param_io(node.kernel)
+    member_writes: Set[str] = _receiver_member_writes(node.kernel)
+    for kernel_param, member in node.arg_members.items():
+        if kernel_param in kernel_writes:
+            member_writes.add(member)
+    return member_writes
 
 
 def _io_of_node(node: "Union[GraphNode, GraphConditional]") -> "Tuple[Set[str], Set[str]]":
@@ -179,7 +258,8 @@ def _io_of_node(node: "Union[GraphNode, GraphConditional]") -> "Tuple[Set[str], 
 
 
 def audit(plan: GraphPlan, array_flags: List[bool],
-          param_names: List[str]) -> None:
+          param_names: List[str],
+          array_members: Optional[Set[str]] = None) -> None:
     """Refuse a plan whose declared edges miss an ordering the arrays require.
 
     `array_flags[graph parameter index]` says whether the caller's value for
@@ -191,10 +271,22 @@ def audit(plan: GraphPlan, array_flags: List[bool],
     node carries the union of its bodies' IO (see `_io_of_node`), and each
     body is audited separately as its own plan -- two branches are mutually
     exclusive at runtime, so writes in different bodies never race.
+
+    `array_members` names the receiver members whose value on the instance
+    is an ndarray (the first call's fact). A member a node writes joins the
+    audit as a data flow the same way: every other node touching it must be
+    ordered against the writer by a declared edge. An ARRAY member flows
+    device-side through the executor's per-member buffer, so an ordered
+    pair answers the oracle's numbers. A SCALAR member lives inside each
+    kernel's own packed struct -- the device has no channel carrying one
+    kernel's write to another kernel's struct -- so a scalar member a node
+    writes refuses any toucher whose kernel is not the writer's own.
     """
     # The per-array node sets: a graph parameter is keyed by its INDEX, a
-    # creation by its NAME (the two never collide -- a creation name is
-    # refused at build if it shadows a parameter).
+    # creation by its NAME, a receiver member by its NAME prefixed with
+    # "member:" (the three never collide -- a creation name that shadowed a
+    # parameter is refused at build, and a member name is not a python
+    # identifier of the body's scope).
     writes_by_array: Dict[object, List[int]] = {}
     touches_by_array: Dict[object, List[int]] = {}
 
@@ -222,6 +314,22 @@ def audit(plan: GraphPlan, array_flags: List[bool],
                 writes_by_array.setdefault(created_name, []).append(index)
             if kernel_param in reads:
                 touches_by_array.setdefault(created_name, []).append(index)
+        # The receiver's members: a method-kernel node touches every member
+        # its kernel references (the refresh uploads all of them), and writes
+        # the ones its body stores -- through the packed struct or through
+        # an ndarray member's own parameter. A writer is also a toucher (a
+        # store implies a touch, the same answer `param_io` reaches for an
+        # array parameter's store-root base).
+        if node.kernel is not None and getattr(node.kernel, "_is_method", False):
+            touches: Set[str] = _member_touches_of(node)
+            member_writes: Set[str] = _member_writes_of(node)
+            for member in sorted(touches | member_writes):
+                key: object = ("member", member)
+                if member in member_writes:
+                    writes_by_array.setdefault(key, []).append(index)
+                    touches_by_array.setdefault(key, []).append(index)
+                else:
+                    touches_by_array.setdefault(key, []).append(index)
 
     for index, node in enumerate(plan.nodes):
         if isinstance(node, GraphConditional):
@@ -231,8 +339,13 @@ def audit(plan: GraphPlan, array_flags: List[bool],
         attribute(node, index)
 
     for array in sorted(writes_by_array, key=str):
-        array_name: str = (param_names[array] if isinstance(array, int)
-                           else str(array))
+        if isinstance(array, tuple) and len(array) == 2 and array[0] == "member":
+            # A receiver member's flow: the name is the message's own quoting
+            # (`writes 'count'`), so the value is the bare member name.
+            array_name: str = array[1]
+        else:
+            array_name = (param_names[array] if isinstance(array, int)
+                          else str(array))
         writer: int
         for writer in writes_by_array[array]:
             reachable: Set[int] = plan.descendants(writer)
@@ -273,6 +386,8 @@ def audit(plan: GraphPlan, array_flags: List[bool],
                     f"dependence ordering them: before '{other_node.name}' "
                     f"launches, declare the dependence with {hint}")
 
+    _audit_member_flows(plan, array_members if array_members is not None else set())
+
     # Each conditional body is its own little plan: audited with the same
     # rules over body-local edges. Two branches are mutually exclusive at
     # runtime, so writes in different bodies never race and are never
@@ -281,4 +396,68 @@ def audit(plan: GraphPlan, array_flags: List[bool],
         if not isinstance(node, GraphConditional):
             continue
         for body in node.bodies:
-            audit(GraphPlan(list(body), None), array_flags, param_names)
+            audit(GraphPlan(list(body), None), array_flags, param_names,
+                  array_members)
+
+
+def _audit_member_flows(plan: GraphPlan, array_members: Set[str]) -> None:
+    """The member-specific audit rules the array walk cannot spell.
+
+    Two checks over the member flows the attribute pass recorded, both
+    run at build on every backend:
+
+    1. A SCALAR member a node writes refuses any toucher whose kernel is
+       not the writer's own. A scalar member travels inside each kernel's
+       packed struct -- kernel A's write lands in A's struct buffer, and
+       kernel B's node reads the copy B's struct was packed with (the
+       instance's pre-call value), so the device would answer a number the
+       python oracle does not. The same kernel's nodes share one struct
+       buffer, so its own ordered pairs answer the oracle exactly.
+    2. Two nodes writing one member through DIFFERENT kernels refuse as
+       well, for the same reason: their writes land in different buffers,
+       and neither carries the other's value -- the write-home order could
+       be declared, but the values would not chain, and the answer would
+       not be python's.
+
+    An ARRAY member needs neither rule: the executor binds ONE buffer per
+    member name, so every kernel touching it reads and writes the same
+    device bytes and an ordered pair flows exactly like a body creation's.
+    """
+    # The flat node list: every kernel node, outer or in a conditional body
+    # (a branch may run on any call, so its writes count).
+    flat: List[GraphNode] = _nodes_of(plan)
+    writers_by_member: Dict[str, List[GraphNode]] = {}
+    touchers_by_member: Dict[str, List[GraphNode]] = {}
+    for node in flat:
+        member_writes: Set[str] = _member_writes_of(node)
+        touches: Set[str] = _member_touches_of(node)
+        for member in member_writes:
+            writers_by_member.setdefault(member, []).append(node)
+        for member in touches - member_writes:
+            touchers_by_member.setdefault(member, []).append(node)
+    for member, writer_nodes in sorted(writers_by_member.items()):
+        if member in array_members:
+            continue
+        kernels: Set[int] = {id(node.kernel) for node in writer_nodes}
+        if len(kernels) > 1:
+            names: str = ", ".join(node.name for node in writer_nodes)
+            raise SyntaxError(
+                f"'{member}' is a scalar receiver member and {names} write it "
+                f"through different kernels: a scalar member travels inside "
+                f"each kernel's own packed struct, so one kernel's write "
+                f"cannot reach another kernel's node -- carry the product in "
+                f"an array member or a graph parameter, or have one kernel "
+                f"do the writes")
+        others: List[GraphNode] = [
+            node for node in touchers_by_member.get(member, [])
+            if id(node.kernel) not in kernels]
+        if others:
+            writer_node: GraphNode = writer_nodes[0]
+            other_names: str = ", ".join(node.name for node in others)
+            raise SyntaxError(
+                f"'{writer_node.name}' writes the scalar receiver member "
+                f"'{member}' which {other_names} read through other kernels: "
+                f"a scalar member travels inside each kernel's own packed "
+                f"struct, so the reader would see the instance's pre-call "
+                f"value, not the write -- carry the product in an array "
+                f"member or a graph parameter")

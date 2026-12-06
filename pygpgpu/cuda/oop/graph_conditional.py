@@ -195,8 +195,9 @@ class _ConditionalGraphMixin:
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
             elif receiver is not None and name.startswith(f"_{self_param}_"):
-                # An ndarray member (`_self_table`): its own graph-owned
-                # buffer, refreshed per call from the instance's attribute.
+                # An ndarray member (`_self_table`): its graph-owned buffer,
+                # keyed by member NAME in the executor's per-member table
+                # and refreshed per call from the instance's attribute.
                 member: str = name[len(f"_{self_param}_"):]
                 member_buffer: GraphBuffer = receiver.member_buffer(name)
                 binding.array_order.append((name, member_buffer))

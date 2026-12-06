@@ -15,13 +15,27 @@ from typing import Dict, List, Optional, Set, Tuple, cast
 import numpy as np
 
 from ..image import Image
-from .audit import param_io, written_params_of
+from .audit import _member_touches_of, written_members_of, written_params_of
 from .bindings import const_slot_value
 from .plan import GraphPlan
 from .selection import (_opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
                         _signature_of_frozen, _signature_of_instance)
 from .warmup import _all_kernel_nodes, _array_param_set_of
+
+
+def _member_names_of(plan: GraphPlan) -> "Set[str]":
+    """Every receiver member one plan touches, by NAME.
+
+    The union of the node-level member facts -- the struct attrs a method
+    kernel packs, its `_self_<attr>` array parameters, its member-ARGUMENT
+    names -- is what the audit's scalar/array split is computed over, and
+    the caller resolves each name against the first call's instance.
+    """
+    names: Set[str] = set()
+    for walked in _all_kernel_nodes(plan):
+        names |= _member_touches_of(walked)
+    return names
 
 
 class _DevicePathMixin:
@@ -100,6 +114,7 @@ class _DevicePathMixin:
                                          self._params, bound,
                                          written_params_of(plan),
                                          self._array_param_set(), instance)
+                executor.set_written_members(written_members_of(plan))
             elif backend == "hip":
                 from ..hip.oop.graph_exec import GraphExecHIP
                 from ..hip.oop.context import Context as _HipContext
@@ -107,6 +122,7 @@ class _DevicePathMixin:
                                         self._params, bound,
                                         written_params_of(plan),
                                         self._array_param_set(), instance)
+                executor.set_written_members(written_members_of(plan))
             else:
                 # The OpenCL executor probes the extension itself: a runtime
                 # without cl_khr_command_buffer refuses here with its own
@@ -116,7 +132,8 @@ class _DevicePathMixin:
                 executor = GraphExecOpenCL(plan, cast(_OpenCLContext, context),
                                            self._params, bound,
                                            written_params_of(plan),
-                                           self._array_param_set(), instance)
+                                           self._array_param_set(), instance,
+                                           written_members_of(plan))
             self._executors[key] = executor
         return executor
 
@@ -155,38 +172,6 @@ class _DevicePathMixin:
                     f"argument -- the compiled kernel would carry a struct "
                     f"pointer the plan's argument mapping does not bind. Pass "
                     f"the members as scalars or arrays instead")
-
-    @staticmethod
-    def _vet_member_arguments(plan: GraphPlan, instance: object) -> None:
-        """Refuse a kernel that WRITES through a receiver-member argument.
-
-        A member argument is read-only through a graph: the executor binds
-        the graph's OWN buffer (refreshed from the instance per launch), so
-        a write through it would be invisible to the caller's array and
-        overwritten by the next call's refresh -- the same silence the
-        method-kernel member-write refusal exists for. The routes that work
-        are the graph parameter (the caller's own object, written in place)
-        and a method kernel's `_self_<attr>` body reads. Runs at the plan's
-        first build, with the first call's instance -- on every backend, the
-        oracle included, so both agree on what the body means.
-        """
-        if instance is None:
-            return
-        for node in _all_kernel_nodes(plan):
-            for kernel_param, member in node.arg_members.items():
-                if not isinstance(getattr(instance, member, None), np.ndarray):
-                    continue
-                _reads: Set[str]
-                writes: Set[str]
-                _reads, writes = param_io(node.kernel)
-                if kernel_param in writes:
-                    raise ValueError(
-                        f"'{node.name}' writes through receiver member "
-                        f"'{member}' (as '{kernel_param}'): a member argument "
-                        f"is read-only through a graph -- the buffer is the "
-                        f"graph's own, and a write would never reach the "
-                        f"caller's array. Carry the product in a graph "
-                        f"parameter")
 
     @staticmethod
     def _frozen_const_signature(plan: GraphPlan) -> str:
@@ -296,20 +281,23 @@ class _DevicePathMixin:
                                                receiver_name, receiver_owner)
             plan: GraphPlan = builder.build()
             from .audit import audit
-            audit(plan, self._array_flags, self._params)
+            # The receiver members whose value is an ndarray (the first
+            # call's fact): an ARRAY member flows device-side through the
+            # executor's per-member buffer, a SCALAR member lives inside
+            # each kernel's packed struct -- the two take different audit
+            # rules, and the member write-back round reads the fact too.
+            array_members: Set[str] = set()
+            if instance is not None:
+                for member in _member_names_of(plan):
+                    if isinstance(getattr(instance, member, None), np.ndarray):
+                        array_members.add(member)
+            audit(plan, self._array_flags, self._params, array_members)
             plan.reduce()
             # A python object ARGUMENT is a struct pointer the plan's node
             # mapping cannot bind: refused at the plan's first build, on every
             # backend the oracle included (its body would otherwise run the
             # spelling the device refuses).
             self._vet_object_arguments(plan, bound, self._params)
-            # A receiver-member argument (`self.factor` feeding a scalar
-            # parameter) is a SCALAR fact: an ndarray member is a data flow
-            # no edge declares. The first call's instance is in hand here --
-            # the same first-call fact the owner class is -- and the refusal
-            # runs on EVERY backend, the oracle included (its body would
-            # otherwise run the spelling the device refuses).
-            self._vet_member_arguments(plan, instance)
             self._plan = plan
             self._kernel_map = dict(builder.kernels)
         return self._plan

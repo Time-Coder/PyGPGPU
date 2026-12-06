@@ -29,7 +29,7 @@ from ... import numpy as gnp
 import numpy as np
 from ...futures import Future
 from ...graph.plan import GraphConditional, GraphPlan
-from ...graph.bindings import _deferred_workers, graph_index_of
+from ...graph.bindings import _deferred_workers, graph_index_of, _host_pointer
 from ...graph.coverage import _node_coverage
 from ..driver import CL
 from ..driver.cltypes import cl_event
@@ -67,7 +67,8 @@ class GraphExecOpenCL:
 
     def __init__(self, plan: GraphPlan, context: Context, param_names: List[str],
                  first_values: Tuple[object, ...], written_params: set,
-                 array_params: set, instance: object = None) -> None:
+                 array_params: set, instance: object = None,
+                 written_members: Optional[set] = None) -> None:
         if any(isinstance(node, GraphConditional) for node in plan.nodes):
             raise NotImplementedError(
                 "a runtime `if` in a graph body needs conditional graph nodes: "
@@ -87,10 +88,15 @@ class GraphExecOpenCL:
         # would interleave (the G-06 mixing; see the CUDA executor's lock).
         self._launch_lock: threading.Lock = threading.Lock()
         self._buffer, self._bindings, self._array_buffers, self._entry_points, \
-            receiver_states, self._member_arg_buffers = \
+            receiver_states, self._member_buffers, self._written_members = \
             record_plan(plan, context, param_names, first_values, array_params,
-                        instance)
+                        instance, written_members)
         self._receiver_states: Dict[int, ReceiverState] = receiver_states
+        # The first call's receiver: the write-back round reads the member
+        # arrays off it (a differently-shaped member is a different
+        # instantiation the decorator's cache keys separately, so this
+        # executor always sees one member shape).
+        self._instance: object = instance
 
     def _check_call_coverage(self, values: Tuple[object, ...],
                              instance: object) -> None:
@@ -145,6 +151,7 @@ class GraphExecOpenCL:
                     if not nonblocking:
                         worker_queue.wait()
                         self._drain(events)
+                        self.write_members_home(instance)
                         future.set_result(None)
                         return
                 except BaseException as error:
@@ -176,12 +183,14 @@ class GraphExecOpenCL:
             try:
                 queue.wait()
                 self._drain(events)
+                self.write_members_home(instance)
             finally:
                 self.context.release_async_queue(queue)
             return None
         completion: object = Event.create_future(events)
 
         def relay(pending: object) -> None:
+            self.write_members_home(instance)
             self.context.release_async_queue(queue)
 
         completion.add_done_callback(relay)
@@ -219,7 +228,9 @@ class GraphExecOpenCL:
         # The receiver round first: a method-kernel node's struct and member
         # buffers refresh from THIS call's instance (the recording's
         # `cl_mem` handles are the binding's, whose bytes change freely --
-        # what the array upload round already relies on).
+        # what the array upload round already relies on). Each member's
+        # bytes upload ONCE -- the per-member table is shared by every
+        # kernel that touches it.
         self._receiver_states: Dict[int, ReceiverState] = getattr(
             self, "_receiver_states", {})
         for state in self._receiver_states.values():
@@ -228,20 +239,16 @@ class GraphExecOpenCL:
                 queue, np.frombuffer(state.as_bytes(), dtype=np.uint8))
             if event is not None:
                 upload_events.append(event)
-            for arg_name, member in state.members():
-                member_event: object = state.member_buffer(arg_name).buffer.set_data(
-                    queue, getattr(instance, member))
-                if member_event is not None:
-                    upload_events.append(member_event)
-        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
-        # parameter): their graph-owned buffers refresh from THIS call's
-        # instance too -- the recording's `cl_mem` handle is the binding's,
-        # whose bytes change freely.
-        for member, arg_buffer in self._member_arg_buffers.items():
-            arg_event: object = arg_buffer.buffer.set_data(
+        for member in self._touched_members():
+            if member not in self._member_buffers:
+                # A scalar member (the struct pack carries it) or a member
+                # whose first-call value was not an array: no buffer was
+                # allocated, and the slot fill reads the instance directly.
+                continue
+            member_event: object = self._member_buffers[member].buffer.set_data(
                 queue, getattr(instance, member))
-            if arg_event is not None:
-                upload_events.append(arg_event)
+            if member_event is not None:
+                upload_events.append(member_event)
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
             self_param: str = getattr(node.kernel, "_self_param", "") or ""
@@ -319,7 +326,62 @@ class GraphExecOpenCL:
             buffer.buffer.bind_data(host)
             read_events.append(buffer.buffer.read(queue))
 
+        self._queue_member_write_back(queue, read_events, instance)
         return [replay_event] + read_events
+
+    def _touched_members(self) -> List[str]:
+        """Every receiver-member NAME the executor's nodes carry an array for.
+
+        The audit's own scan (`touched_members_of`), the same answer the
+        CUDA and HIP executors spell.
+        """
+        from ...graph.audit import touched_members_of
+        return touched_members_of(self.plan)
+
+    def _queue_member_write_back(self, queue: CommandQueue,
+                                 read_events: List[Event],
+                                 instance: object) -> None:
+        """Queue the member write-back copies behind the replay.
+
+        A member a node WRITES comes home to the instance the call passed:
+        an ndarray member's buffer reads straight into the caller's array, a
+        scalar member's struct reads into the holder's own memory -- the
+        host copy (`write_members_home`) runs after the wait, on the same
+        rule the array read-backs are drained by.
+        """
+        for state in self._receiver_states.values():
+            scalar_written: List[str] = [member for member in
+                                         state.struct_attrs
+                                         if member in self._written_members]
+            if scalar_written:
+                read_events.append(state.struct_buffer.buffer.read(
+                    queue, host_ptr=_host_pointer(state.holder_view())))
+        for member in sorted(self._written_members):
+            if member not in self._member_buffers:
+                continue
+            host: object = getattr(instance, member, None)
+            if not isinstance(host, np.ndarray):
+                continue
+            buffer: GraphBuffer = self._member_buffers[member]
+            read_events.append(buffer.buffer.read(
+                queue, host_ptr=_host_pointer(host)))
+
+    def write_members_home(self, instance: object = None) -> None:
+        """The host half of the member write-back: holder members onto the instance.
+
+        Runs after the read-back events have landed (the blocking call
+        waits and drains them inline; the completion future settles behind
+        them): each receiver state copies the scalar members its kernel
+        wrote from its packed holder onto the CALL's own instance.
+        """
+        if instance is None:
+            return
+        for state in self._receiver_states.values():
+            scalar_written: List[str] = [member for member in
+                                         state.struct_attrs
+                                         if member in self._written_members]
+            if scalar_written:
+                state.copy_written_members_home(scalar_written, instance)
 
     def destroy(self) -> None:
         if self._buffer is not None:

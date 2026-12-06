@@ -1,31 +1,46 @@
-Let a graph body create its own intermediates: `tmp = np.zeros(4, ...)`
+A graph node may write a receiver member (section 8.1)
 
-A literal-shaped array creation is now a plan fact, frozen the way the
-work-size bracket is: the shape must be build-time ints (or arithmetic
-over them) and the dtype one of the closed numpy spellings. The executor
-allocates ONE graph-lifetime buffer per creation -- the same owner the
-graph's array parameters get, no upload and no read-back, because the
-caller never sees it -- and the oracle creates a fresh numpy array per
-call, so the two paths answer the same numbers without sharing storage. A
-node argument may name a creation (`arg_created`, keyed by kernel
-parameter to the creation's NAME, disjoint from `arg_params`), and the
-audit treats it exactly like a parameter's array: every node that writes
-it must reach every other node that touches it, under its own name.
+The decided contract: members were READ-ONLY through a graph (a method
+kernel that wrote self.x / self.arr[i] refused at build, a member-argument
+write refused at the plan's first build, nothing copied home); a graph now
+writes them the way a plain @kernel call does. Two pieces carry it, plus
+the value facts the audit cannot avoid:
 
-Three facts the probing forced. The shape extents a node's translator
-derives (`_tmp_shape0`) read the plan's frozen shape, never the per-call
-values: `_extent_source` answers `('created', name)` for a creation's
-array and the scalar fill branches on the kind. `_fits_layout` counts a
-creation-fed parameter as array-carrying, or the warm-up's cache entry
-never matches the node. And a kernel parameter the call omits with NO
-default is refused at build -- the old walk left it to the warm-up, whose
-`Parameter.empty` placeholder crashed as `'_empty' has no attribute
-'shape'`, a build-time mistake reported as a device error.
+- A member write-back round in all three executors: after the launch and
+  its read-back, a written member's bytes read home -- a scalar member's
+  struct into the holder's own memory (ReceiverState.holder_view), an
+  ndarray member's buffer straight into the caller's array -- and the host
+  half (write_members_home, on the completion callback / after the blocking
+  wait) copies the holder's written scalars onto the CALL's own instance.
+  _written_members is the audit's written_members_of(plan).
+- Member data flow in the audit: a member a node writes joins the audit
+  under a ("member", name) key (a writer is also a toucher), so an
+  unordered pair refuses naming both nodes -- the array graph parameter's
+  own rule. Two facts beyond it: an ARRAY member flows device-side through
+  ONE graph-owned buffer per member NAME (shared by every kernel touching
+  it, _member_buffers), so an ordered pair answers the python oracle's
+  numbers; a SCALAR member lives inside each kernel's own packed struct, so
+  a scalar member one kernel writes that another kernel's node reads (or
+  writes) refuses at build -- the reader would see the instance's pre-call
+  value while python sees the write.
+- The touches scan reads the kernel's own body (_receiver_member_touches):
+  at plan-build time the warm-up record does not exist yet, and the body is
+  the fact. The OpenCL recording keeps the receiver state per KERNEL
+  (graph_member_state.receiver_state_route) -- a per-binding state made two
+  same-kernel nodes read different structs and the ordered pair answered 4
+  where python answered 8.
+- The member-argument write refusal (_vet_member_arguments) is gone: the
+  per-member buffer's bytes flow home, so a write through it reaches the
+  caller's array exactly as the plain path's does.
 
-The refusals spell the boundary: a creation cannot shadow a graph
-parameter or a token, cannot be created twice, cannot carry a runtime
-shape term or a computed dtype, and cannot travel through a `return`. The
-creation walk lives in `graph/creation.py` (CreationRecorder), the tests
-in `test_graph_creation.py`, and the method-graph tests moved to
-`test_graph_methods.py` to hold the line budget. The whole suite runs
-green on cuda, hip and opencl.
+The graph body's own self.x = 1 still refuses (host work the plan cannot
+carry), and a non-contiguous array member refuses the write-back.
+
+Pinned by tests/test_graph_member_writes.py (write-back rounds on every
+graph backend, blocking and non-blocking, same-kernel chaining vs the
+oracle, the cross-kernel array flow, the scalar refusals) and the
+receiver pins in tests/test_graph_receiver.py, which now spell the
+write-flow contract. The CUDA executor composes _MemberWriteBackMixin,
+HIP's receiver half lives in _GraphReceiverMixin, and the OpenCL
+recording's state routes live in graph_member_state.py -- the three
+executors stay under the line ceiling. check.py green.

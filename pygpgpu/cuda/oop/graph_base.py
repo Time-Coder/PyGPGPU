@@ -8,7 +8,7 @@
 # it) -- which is what keeps the two halves free of an import cycle.
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from inspect import signature
 
@@ -47,6 +47,37 @@ class _BufferShim:
         self.buffer: object = buffer
 
 
+def _make_member_buffer_of(member_buffers: "Dict[str, GraphBuffer]",
+                           context: object) -> Callable:
+    """The per-member buffer route a graph executor's receiver states share.
+
+    A receiver member's ndarray travels in ONE graph-lifetime buffer keyed
+    by the member NAME (`table`), whichever kernel's node carries it -- a
+    member argument's pointer and a `_self_<attr>` parameter both bind the
+    same buffer, which is what makes a member flow device-side across
+    kernels and gives the write-back round one place to read. The dict is
+    the executor's own state (`_member_buffers`); the callable answers the
+    buffer, sizing it from the first call's array when it is new.
+    """
+    table: Dict[str, GraphBuffer] = member_buffers
+
+    def member_buffer_of(member: str, array: object = None) -> GraphBuffer:
+        buffer: Optional[GraphBuffer] = table.get(member)
+        if buffer is not None:
+            return buffer
+        if array is None:
+            raise RuntimeError(
+                f"the member '{member}' has no buffer yet: the first call's "
+                f"array is what sizes it")
+        nbytes: int = int(np.prod(array.shape, dtype=np.int64) or 1) \
+            * array.dtype.itemsize
+        buffer = GraphBuffer(context, nbytes)
+        table[member] = buffer
+        return buffer
+
+    return member_buffer_of
+
+
 class ReceiverState:
     """One method-KERNEL's receiver facts: struct, members, buffers.
 
@@ -54,29 +85,38 @@ class ReceiverState:
     pointer (the kernel's own first parameter, `self`/`cls`) when the body
     has scalar members, and trails the caller's params with one parameter
     per ndarray member (`_self_<attr>`).
-    Every node launching that kernel binds the SAME graph-owned buffers (the
-    struct bytes and member arrays are the instance's, identical for every
-    node of the kernel), so the state is keyed per kernel and the per-call
-    launch refreshes their contents from the instance once. Members are
-    READ-ONLY through a graph (a node kernel that writes one is refused at
-    build), so there is no read-back round and no cross-node propagation to
-    order.
+    Every node launching that kernel binds the SAME graph-owned buffers, so
+    the state is keyed per kernel and the per-call launch refreshes their
+    contents from the instance once. The struct buffer is the state's own;
+    an ndarray member's buffer comes from the executor's per-MEMBER table
+    (`member_buffer_of`) -- one buffer per member NAME, shared by every
+    kernel that touches the member, which is what makes a member flow
+    device-side across kernels and gives the write-back one place to read.
     """
 
     def __init__(self, struct_class: object, struct_attrs: List[str],
                  instance: object, context: object,
-                 self_param: str) -> None:
+                 self_param: str,
+                 member_buffer_of: Optional[Callable] = None) -> None:
         import ctypes
         self._context: object = context
         self.self_param: str = self_param
         self.struct_class: object = struct_class
         self.struct_attrs: List[str] = list(struct_attrs)
+        # The instance the members pack from (and copy home to): kept so the
+        # write-back's host half reads and writes the caller's object.
+        self._instance: object = instance
         # The per-call holder, packed from the instance; its bytes are what
         # the upload copies.
         self.holder: object = struct_class()
         self.struct_buffer: object = self._make_buffer(
             max(ctypes.sizeof(struct_class), 1))
-        self._member_buffers: Dict[str, object] = {}
+        # The executor's per-member table (member NAME -> GraphBuffer), or
+        # None: `member_buffer_of` routes an ndarray member's buffer there.
+        self._member_buffer_of: Optional[Callable] = member_buffer_of
+        # The `_self_<attr>` device parameters this state's kernel declares,
+        # by member NAME (`size_member` records them).
+        self._member_names: Set[str] = set()
         self.pack(instance)
 
     def _make_buffer(self, nbytes: int) -> object:
@@ -116,29 +156,62 @@ class ReceiverState:
     def member_buffer(self, arg_name: str) -> object:
         """The graph-owned buffer one member array's device parameter binds.
 
-        A `GraphBuffer` on CUDA/HIP, the `_BufferShim` face over the OpenCL
-        device buffer -- whatever `_make_buffer` answered, whose `.buffer`
-        is the device-side object the bindings read.
+        The executor's per-member table owns it, keyed by the member NAME
+        the device parameter carries (`_self_table` -> `table`): one buffer
+        per member, shared by every kernel that touches it.
         """
-        return self._member_buffers[arg_name]
+        member: str = arg_name[len(f"_{self.self_param}_"):]
+        if self._member_buffer_of is None:
+            raise RuntimeError(
+                f"the member '{member}' has no buffer table: the executor's "
+                f"per-member table is what a receiver state's member buffers "
+                f"come from")
+        return self._member_buffer_of(member)
 
-    def members(self) -> List[Tuple[str, str]]:
-        """The member array bindings: (device arg name, instance attribute)."""
-        prefix: str = "_" + self.self_param + "_"
-        return [(arg_name, arg_name[len(prefix):])
-                for arg_name in sorted(self._member_buffers)]
+    def member_names(self) -> List[str]:
+        """The member NAMES the `_self_<attr>` parameters carry, in sorted order."""
+        return sorted(self._member_names)
 
     def size_member(self, arg_name: str, array: object) -> None:
-        """Allocate one member array's buffer from its first call's shape."""
-        if arg_name in self._member_buffers:
+        """Record one member array's device parameter and size its buffer."""
+        member: str = arg_name[len(f"_{self.self_param}_"):]
+        self._member_names.add(member)
+        if self._member_buffer_of is None:
             return
-        nbytes: int = int(np.prod(array.shape, dtype=np.int64) or 1) \
-            * array.dtype.itemsize
-        self._member_buffers[arg_name] = self._make_buffer(nbytes)
+        self._member_buffer_of(member, array)
 
     def as_bytes(self) -> bytes:
         """The holder's bytes, the upload's source."""
         return bytes(self.holder)
+
+    def holder_view(self) -> object:
+        """A writable uint8 view over the holder's own memory.
+
+        The write-back's device-to-host copy lands here (the same bytes the
+        pack uploaded), so the holder then carries the device's final member
+        values for the host copy onto the instance.
+        """
+        import ctypes
+        size: int = ctypes.sizeof(self.struct_class)
+        backing = (ctypes.c_ubyte * size).from_buffer(self.holder)
+        return np.frombuffer(backing, dtype=np.uint8)
+
+    def copy_written_members_home(self, members: "List[str]",
+                                  instance: object) -> None:
+        """Copy the holder's written members onto the instance.
+
+        The host half of the write-back round, run after the device-to-host
+        copy has landed in the holder's own memory: each written scalar
+        member is the direct attribute store the plain path's write-back
+        makes, and a complex member unwraps through the same helper the
+        plain path's binding uses (`_member_home_value`). `instance` is the
+        CALL's own receiver -- the state's first-call instance sizes the
+        buffers only, so the values land where the caller reads them.
+        """
+        from ...kernel.objects.binding import _member_home_value
+        for member in members:
+            value: object = getattr(self.holder, member)
+            setattr(instance, member, _member_home_value(value))
 
 
 class GraphBuffer:

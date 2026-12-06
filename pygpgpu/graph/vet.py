@@ -116,28 +116,8 @@ class KernelVetMixin:
                          f"kernel: the receiver spelling is for the owner class's "
                          f"@kernel methods")
         self._vet_kernel(unwrapped, full_name, node)
-        self._vet_receiver_writes(unwrapped, full_name, node)
         self.kernels[full_name] = unwrapped
         return unwrapped
-
-    def _vet_receiver_writes(self, kernel: PyKernel, name: str,
-                             node: ast.expr) -> None:
-        """Refuse a method kernel that WRITES a receiver member.
-
-        The receiver's members travel through a graph as read-only
-        configuration: each node's struct is packed from the instance at
-        launch-prep time, so a member one node writes would be invisible to
-        the packed copies of the others (and to the next call's pack). The
-        graph-parameter spelling is the way a data product crosses nodes.
-        """
-        for member in _receiver_member_writes(kernel):
-            self._refuse(node,
-                         f"'{name}' writes the receiver member '{member}': a graph "
-                         f"node's receiver members are read-only configuration, "
-                         f"packed per call from the instance. Mutate the member "
-                         f"between calls, or carry the product in an array "
-                         f"parameter the nodes share")
-
 
     def _vet_kernel(self, kernel: PyKernel, name: str, node: ast.expr) -> None:
         """The one-kernel structural checks, run once per kernel object.
@@ -335,13 +315,38 @@ _INDEX_RESOLVED_NAMES: Set[str] = {
 }
 
 
+def _receiver_member_touches(kernel: PyKernel) -> "Set[str]":
+    """The receiver members a method kernel's body REFERENCES (reads or writes).
+
+    Any `self.<attr>` attribute value in the body, scanned conservatively
+    over the kernel's own AST -- the same shape `param_io` applies to a
+    parameter (every load touches; a store also touches). At plan-build time
+    the warm-up record does not exist yet, so the touches are read off the
+    body itself; the write-back round re-reads the packed struct attrs,
+    which carry the same names once the kernel has compiled.
+    """
+    receiver: str = getattr(kernel, "_self_param", "") or ""
+    if not receiver:
+        return set()
+    tree: ast.Module = parse_kernel_body(kernel.raw_func)
+    touches: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
+                and node.value.id == receiver:
+            touches.add(node.attr)
+    return touches
+
+
 def _receiver_member_writes(kernel: PyKernel) -> "Set[str]":
     """The receiver members a method kernel's body WRITES.
 
     Three store shapes: `self.x = v`, `self.x += v` (augmented), and
     `self.arr[i] = v` (a subscript store into a member array). The scan is a
     store-root walk over the kernel's own body -- the same conservative
-    shape the graph audit's `param_io` applies to parameters.
+    shape the graph audit's `param_io` applies to parameters. The write-back
+    round and the audit's member flows both read it: a member written by a
+    node is copied home to the instance after the launch, and every other
+    node touching it must be ordered against the writer by a declared edge.
     """
     receiver: str = getattr(kernel, "_self_param", "") or ""
     if not receiver:

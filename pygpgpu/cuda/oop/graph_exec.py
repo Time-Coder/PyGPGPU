@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import threading
 from ctypes import pointer
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -44,7 +44,8 @@ from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _node_arg_dtypes,
                                graph_index_of)
 from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
-                         _pad_struct)
+                         _pad_struct, _make_member_buffer_of)
+from .graph_member_write_back import _MemberWriteBackMixin
 from .context import Context
 from .stream import Stream
 from ... import numpy as gnp
@@ -54,7 +55,8 @@ from .graph_coverage import check_call_coverage as _check_call_coverage
 from .graph_gnp import _GraphGnpMixin
 from .graph_binding_update import _fill_node_params
 
-class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
+class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
+                    _MemberWriteBackMixin):
     """One instantiated CUDA graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -115,10 +117,13 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         # one method kernel binds the same graph-owned struct and member
         # buffers, refreshed per call from the instance.
         self._receiver_states: Dict[int, ReceiverState] = {}
-        # A receiver-member ARGUMENT (`self.table` feeding a pointer
-        # parameter): one graph-lifetime buffer per member NAME, sized from
-        # the first call's array, refreshed per call by the receiver round.
-        self._member_arg_buffers: Dict[str, GraphBuffer] = {}
+        # One graph-lifetime buffer per receiver-member NAME, shared by the
+        # `_self_<attr>` parameters and the member arguments alike: a
+        # member's bytes live in one place, which is what makes a member
+        # flow device-side across kernels and gives the write-back round
+        # one place to read.
+        self._member_buffers: Dict[str, GraphBuffer] = {}
+        self._written_members: Set[str] = set()
         self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
@@ -151,6 +156,10 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
             else:
                 nodes.append(node)
         return nodes
+
+    def set_written_members(self, members: set) -> None:
+        """The receiver members the audit says nodes write (the write-back set)."""
+        self._written_members = set(members)
 
     def invoke(self, values: Tuple[object, ...], nonblocking: bool,
                instance: object = None) -> object:
@@ -200,6 +209,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         future: object = stream.create_future()
 
         def relay(done: object) -> None:
+            self.write_members_home(instance)
             self.context.release_async_stream(stream)
 
         future.add_done_callback(relay)
@@ -259,9 +269,10 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         struct_class: object = type(write_back[1]) if write_back \
             else _pad_struct()
         struct_attrs: List[str] = list(write_back[2]) if write_back else []
-        state: ReceiverState = ReceiverState(struct_class, struct_attrs,
-                                             self._instance, self.context,
-                                             kernel._self_param)
+        state: ReceiverState = ReceiverState(
+            struct_class, struct_attrs, self._instance, self.context,
+            kernel._self_param,
+            _make_member_buffer_of(self._member_buffers, self.context))
         # The member array buffers, sized from the first call's instance.
         self_param: str = kernel._self_param
         for name, arg_info in node.device_kernel.args.items():
@@ -275,19 +286,16 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
     def _member_arg_buffer(self, member: str) -> GraphBuffer:
         """The graph-owned buffer one receiver-member ARRAY argument binds.
 
-        Keyed by member NAME: two nodes feeding the same member bind one
-        buffer (its bytes are the instance's, identical for both). Sized
-        from the first call's array -- a differently-shaped member is a
-        different instantiation the decorator's cache keys separately.
+        Keyed by member NAME, the same per-member table the receiver states'
+        `_self_<attr>` parameters route through: two nodes feeding the same
+        member bind one buffer (its bytes are the instance's, identical for
+        both). Sized from the first call's array -- a differently-shaped
+        member is a different instantiation the decorator's cache keys
+        separately.
         """
-        buffer: Optional[GraphBuffer] = self._member_arg_buffers.get(member)
-        if buffer is None:
-            array_value: object = getattr(self._instance, member)
-            nbytes: int = int(np.prod(array_value.shape, dtype=np.int64)) \
-                * array_value.dtype.itemsize
-            buffer = GraphBuffer(self.context, nbytes)
-            self._member_arg_buffers[member] = buffer
-        return buffer
+        array_value: object = getattr(self._instance, member)
+        return _make_member_buffer_of(self._member_buffers, self.context)(
+            member, array_value)
 
     def _device_kernel(self, node: object) -> object:
         """The compiled oop Kernel one node launches, from PyKernel's cache.
@@ -331,7 +339,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         the plan's frozen size, the same graph-lifetime owner the
         parameters' buffers are.
         """
-        created_name: Optional[str] = node.arg_created.get(name)  # ty: ignore[unresolved-attribute]
+        created_name: Optional[str] = node.arg_created.get(name)
         if created_name is not None:
             if created_name not in self._created_buffers:
                 created: object = self._created_by_name[created_name]
@@ -367,20 +375,22 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
         # member-array buffers are refreshed from THIS call's instance, so
         # the graph reads the receiver the caller passed (two instances
         # share one executor; the upload happens per call, before the
-        # launch, on the same stream the launch runs on).
+        # launch, on the same stream the launch runs on). Each member's
+        # bytes upload ONCE -- the per-member table is shared by every
+        # kernel that touches it.
         for state in self._receiver_states.values():
             state.pack(instance)
             state.struct_buffer.buffer.set_data(
                 stream, np.frombuffer(state.as_bytes(), dtype=np.uint8))
-            for arg_name, member in state.members():
-                member_array: object = getattr(instance, member)
-                state.member_buffer(arg_name).buffer.set_data(stream, member_array)
-        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
-        # parameter): their graph-owned buffers refresh from THIS call's
-        # instance too, before the launch, on the same stream -- every node
-        # that reads the member sees the fresh bytes.
-        for member, arg_buffer in self._member_arg_buffers.items():
-            arg_buffer.buffer.set_data(stream, getattr(instance, member))
+        for member in self._touched_members():
+            member_array: object = getattr(instance, member, None)
+            if member not in self._member_buffers \
+                    or not isinstance(member_array, np.ndarray):
+                # A scalar member (the struct pack carries it) or a member
+                # whose first-call value was not an array: no buffer was
+                # allocated, and the slot fill reads the instance directly.
+                continue
+            self._member_buffer(member).buffer.set_data(stream, member_array)
         # The setter nodes first: the condition value the branch reads is
         # this call's, filled from the graph parameter and updated on the
         # setter node before the launch.
@@ -421,6 +431,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin):
                 self._mark_gnp_written(graph_index, host)
             else:
                 buffer.buffer.read(stream, host_ptr=_host_pointer(host))
+        self._queue_member_write_back(stream, instance)
 
     def destroy(self) -> None:
         if self._exec:

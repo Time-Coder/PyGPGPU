@@ -90,7 +90,7 @@ walk does not recognize is refused at the first call, before any launch.
 | Callee spelling | Status |
 |---|---|
 | A module-level `@kernel`, by bare name | supported |
-| `self.<kernel>` in an instance-method graph | supported, read-only members (section 2.6) |
+| `self.<kernel>` in an instance-method graph | supported; members read and written (section 2.6) |
 | `cls.<kernel>` in a classmethod graph | supported (both decoration orders) |
 | `module.kernel` (any attribute that is not the receiver) | refused |
 | A `kernel_import` kernel, by attribute or bound to a bare name | refused |
@@ -121,7 +121,7 @@ decides it is ignored with a warning instead.
 | A literal or module constant (`2.0`, `SCALE`, `W / 4`) | supported | A literal snapshots; a constant re-reads per call |
 | A body creation (`tmp`) | supported | The plan's own buffer |
 | `self.factor` (scalar member) | supported | Read from the instance per launch (baked on opencl) |
-| `self.table` (array member) | supported | Graph-owned buffer refreshed per launch, read-only |
+| `self.table` (array member) | supported | Graph-owned buffer refreshed per launch; a write reaches the caller's array (see 2.6) |
 | Keyword arguments (`v=5.0`) | supported | |
 | An omitted argument with a scalar default | supported | The default snapshots into the plan |
 | An omitted argument with an array default | refused | |
@@ -162,16 +162,39 @@ the plan, on the blocking call AND through `launch().result()`.
 In an instance-method graph, `self.<kernel>[...](...)` launches the owner
 class's method kernel with the call's instance. Scalar members travel in a
 struct, array members as their own buffers, and both are refreshed per call.
-Members are read-only: a method kernel that writes `self.x`, `self.x += v` or
-`self.arr[i]` is refused at build, and so is a module kernel that writes
-through a member argument. The graph body itself cannot assign `self.x`.
+
+Members are read-WRITE, the way a plain `@kernel` call is: a method kernel
+that writes `self.x`, `self.x += v` or `self.arr[i]` reaches the caller's
+instance -- the executors copy the written members home after the launch and
+its read-back (the struct scalars through the packed holder, the array
+members straight into the caller's ndarray), and the next call's refresh
+packs the written value. So does a kernel writing through a member
+ARGUMENT (`scatter[(1, 4)](out, self.table)`): the per-member buffer's bytes
+read home to the caller's array. The graph body itself still cannot assign
+`self.x = 1` (host work the plan cannot carry); mutate the member inside a
+node kernel.
+
+A member a node writes joins the audit as a data flow, exactly as an array
+graph parameter is: every other node touching it must be ordered against
+the writer by a declared edge, and the refusal names both nodes and the
+token spelling. Two value facts decide what an ordered pair answers:
+
+- **An array member flows device-side.** One graph-owned buffer per member
+  NAME is shared by every kernel touching the member (a `_self_<attr>`
+  parameter and a member argument bind the same buffer), so a writer's
+  bytes reach a later reader, and the write-back brings the final bytes
+  home -- the python oracle's own numbers.
+- **A scalar member travels inside each kernel's packed struct.** Two nodes
+  of the SAME kernel share one struct buffer and chain like the oracle
+  does; a scalar member one kernel writes and ANOTHER kernel's node reads
+  refuses at build (`the reader would see the instance's pre-call value`)
+  -- the device has no channel carrying one kernel's write to another
+  kernel's struct. Carry the product in an array member or a graph
+  parameter.
+
 Classmethod graphs work in either decoration order (a classmethod-OUTERMOST
 graph's own bracket is python's binding rule -- a `MethodType` is not
 subscriptable; the direct call and the `__func__` bracket are the spellings).
-
-Members are read-only today;
-[8.1](#81-a-graph-node-may-write-a-receiver-member) decides a graph may write
-them, the way a plain `@kernel` call does.
 
 ### 2.7 Calls, caching and concurrency
 
@@ -425,34 +448,6 @@ graph call runs on ONE device: the executor cache is keyed per
 `backend|device|signature`, so a node has no way to ask for another one, and a
 node kernel's own `@kernel(default_device=...)` is bypassed -- the graph passes
 the backend and the device to the warm-up's prepare explicitly.
-
-### 8.1 A graph node may write a receiver member
-
-Today: members are READ-ONLY through a graph. A method kernel that writes
-`self.x`, `self.x += v` or `self.arr[i]` is refused at build
-(`vet._vet_receiver_writes`), a kernel that writes through a member ARGUMENT is
-refused at the plan's first build (`device_path._vet_member_arguments`), and the
-graph body itself cannot assign `self.x` ([2.6](#26-the-receiver-self)). The
-executor packs the receiver per call into graph-owned storage (one struct buffer
-per kernel, one buffer per member name) and never copies a member home, and the
-audit orders nodes by graph parameters and creations only. Measured on the plain
-path for contrast: a member scalar assignment (`self.factor = 9.0`) and a member
-array store (`self.table[i] = self.table[i] + 1.0`) both reach the caller's
-instance, so `@kernel` is read-write and `@graph` is the narrower contract.
-
-Decided: a graph writes receiver members the way a plain `@kernel` call does.
-Two pieces carry it:
-
-1. **A member write-back round in the executors.** After the launch and its
-   read-back, the receiver struct and the member buffers are copied home to the
-   instance -- the same pairing `plan.receiver_write_back` gives the plain path
-   (`(instance, holder, struct_attrs)`). The per-call refresh that packs them
-   must not overwrite a write the same call made.
-2. **Member data flow in the audit.** A member a node writes joins the audit as
-   a data flow: every other node that touches it must be ordered against the
-   writer by a declared edge, exactly as an array graph parameter is. Without it
-   two unordered nodes may write one member and the answer would depend on which
-   one the device ran first.
 
 ### 8.2 A graph call selects its backend the way a kernel call does
 

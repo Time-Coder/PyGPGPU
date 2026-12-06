@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import threading
 from ctypes import c_void_p, cast, pointer, POINTER
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from ... import numpy as gnp
 from ...futures import Future
@@ -118,10 +118,11 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         # fact): every node launching one method kernel binds the same
         # graph-owned struct and member buffers.
         self._receiver_states: Dict[int, ReceiverState] = {}
-        # A receiver-member ARGUMENT (`self.table` feeding a pointer
-        # parameter): one graph-lifetime buffer per member NAME, sized from
-        # the first call's array, refreshed per call by the receiver round.
-        self._member_arg_buffers: Dict[str, GraphBuffer] = {}
+        # One graph-lifetime buffer per receiver-member NAME, shared by the
+        # `_self_<attr>` parameters and the member arguments alike (the
+        # CUDA executor's fact).
+        self._member_buffers: Dict[str, GraphBuffer] = {}
+        self._written_members: Set[str] = set()
         self._instance: object = instance
         self._written_by: set = written_params
         self._array_params: set = array_params
@@ -189,6 +190,7 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         future: object = stream.create_future()
 
         def relay(done: object) -> None:
+            self.write_members_home(instance)
             self.context.release_async_stream(stream)
 
         future.add_done_callback(relay)
@@ -352,15 +354,14 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
             state.pack(instance)
             state.struct_buffer.buffer.set_data(
                 stream, np.frombuffer(state.as_bytes(), dtype=np.uint8))
-            for arg_name, member in state.members():
-                member_array: object = getattr(instance, member)
-                state.member_buffer(arg_name).buffer.set_data(
-                    stream, member_array)
-        # The receiver-member ARGUMENTS (`self.table` feeding a pointer
-        # parameter): their graph-owned buffers refresh from THIS call's
-        # instance too, before the launch, on the same stream.
-        for member, arg_buffer in self._member_arg_buffers.items():
-            arg_buffer.buffer.set_data(stream, getattr(instance, member))
+        for member in self._touched_members():
+            if member not in self._member_buffers:
+                # A scalar member (the struct pack carries it) or a member
+                # whose first-call value was not an array: no buffer was
+                # allocated, and the slot fill reads the instance directly.
+                continue
+            member_array: object = getattr(instance, member)
+            self._member_buffers[member].buffer.set_data(stream, member_array)
         for index, node in enumerate(self.plan.nodes):
             binding: _NodeBinding = self._bindings[index]
             kernel_params: List[c_void_p] = []
@@ -466,6 +467,7 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                 self._mark_gnp_written(graph_index, host)
             else:
                 buffer.buffer.read(stream, host_ptr=_host_pointer(host))
+        self._queue_member_write_back(stream, instance)
 
     def _gnp_upload_target(self) -> Tuple[str, object]:
         return "hip", self.context.device

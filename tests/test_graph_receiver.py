@@ -102,13 +102,13 @@ def test_a_receiver_member_array_flows(gpu_backend):
     np.testing.assert_array_equal(out, np.arange(4, dtype=np.float32) * 2.0)
 
 
-def test_a_member_write_is_refused():
-    """A node kernel that WRITES a receiver member refuses at build.
+def test_a_member_write_flows_to_the_instance():
+    """A node kernel that WRITES a receiver member records a member flow.
 
-    The receiver's members are read-only configuration through a graph:
-    each node's struct is packed per call from the instance, so a member
-    one node writes would be invisible to the packed copies of the others.
-    The graph-parameter spelling is what carries a product across nodes.
+    Members were read-only through a graph; the decided contract (section
+    8.1) opens the write: the write-back round copies the member home, and
+    the audit orders every node touching it against the writer. The plan
+    builds -- the executor-side value facts are pinned by the device tests.
     """
     class Holder:
         def __init__(self) -> None:
@@ -124,11 +124,11 @@ def test_a_member_write_is_refused():
         def run(self, out):
             self.counter[(1, 4)](out)
 
-    with pytest.raises(SyntaxError, match="writes the receiver member"):
-        Holder.run._plan_for((np.zeros(4, np.float32),), Holder())
+    plan = Holder.run._plan_for((np.zeros(4, np.float32),), Holder())
+    assert [node.name for node in plan.nodes] == ["self.counter"]
 
 
-def test_a_member_array_write_is_refused():
+def test_a_member_array_write_records_a_flow():
     class Holder:
         def __init__(self) -> None:
             self.table = np.zeros(4, dtype=np.float32)
@@ -143,8 +143,8 @@ def test_a_member_array_write_is_refused():
             self.scatter[(1, 4)](out)
 
     holder: Holder = Holder()
-    with pytest.raises(SyntaxError, match="writes the receiver member"):
-        Holder.run._plan_for((np.zeros(4, np.float32),), holder)
+    plan = Holder.run._plan_for((np.zeros(4, np.float32),), holder)
+    assert [node.name for node in plan.nodes] == ["self.scatter"]
 
 
 def test_a_bare_method_kernel_name_still_refuses():
@@ -276,15 +276,14 @@ def test_an_array_member_argument_flows(gpu_backend):
     np.testing.assert_array_equal(oracle, np.full(4, 14.0, np.float32))
 
 
-def test_an_array_member_argument_write_through_refuses():
-    """A kernel WRITING through a member argument refuses at build.
+def test_an_array_member_argument_write_through_flows():
+    """A kernel WRITING through a member argument records a member flow.
 
-    The member argument's buffer is the graph's own: a write through it
-    would never reach the caller's array, and the next call's refresh would
-    overwrite it -- the same silence the method-kernel member-write refusal
-    exists for. The routes that work are the graph parameter (the caller's
-    own object, written in place) and a method kernel's `_self_<attr>` body
-    reads.
+    The member argument's buffer was read-only through a graph; the decided
+    contract (section 8.1) opens the write: the write-back round copies the
+    buffer's bytes home to the caller's array, and the audit orders every
+    node touching the member against the writer. The plan builds -- the
+    executor-side value facts are pinned by the device tests.
     """
 
     @kernel
@@ -300,8 +299,8 @@ def test_an_array_member_argument_write_through_refuses():
         def run(self, out):
             scatter[(1, 4)](out, self.table)
 
-    with pytest.raises(ValueError, match="writes through receiver member"):
-        Holder.run._plan_for((np.arange(4, dtype=np.float32),), Holder())
+    plan = Holder.run._plan_for((np.arange(4, dtype=np.float32),), Holder())
+    assert [node.name for node in plan.nodes] == ["scatter"]
 
 
 def test_an_array_member_argument_extents_flow(gpu_backend):
