@@ -303,6 +303,10 @@ class _CompileKernelsMixin:
         if not plan.work_size_dims and plan.shapes_owner.declared_work_arrays:
             plan.work_size_dims = [(plan.shape_index[plan.name], -1)
                               for plan.name in plan.shapes_owner.declared_work_arrays]
+        # The extent a dispatch computes on the host (`-5`): `len(<iterator>)`, compiled
+        # once. A multi-pass body is sized by its first pass's domain, which is the one
+        # `work_size_dims` above came from.
+        plan.count_code:object = plan.shapes_owner.dispatch_count_code
         # local memory: opencl passes byte sizes at launch by parameter position; cuda uses __shared__ declarations and needs nothing passed
         plan.ctype_sizes:Dict[str, int] = {"bool": 1, "char": 1, "uchar": 1, "short": 2, "ushort": 2,
                                       "int": 4, "uint": 4, "long": 8, "ulong": 8,
@@ -348,6 +352,10 @@ class _CompileKernelsMixin:
                                     and isinstance(parameter_t, tuple)
                                     and len(parameter_t) > 1)},
                  "gap_names": list(plan.translator.gap_names),
+                 # `len(<the dispatch's iterator>)` compiled at translation: the extent the
+                 # host computes from the call's own values when the loop's domain is not a
+                 # single parameter (`range(x.shape[0] - 1)`, `range(0, n, 2)`).
+                 "count_code": plan.count_code,
                  # The extra parameters each phase declares beyond the shared prefix: a gap
                  # value belongs to the pass that reads it (see _translate_phase_kernels).
                  "phase_carried": (plan.phase_carried if plan.phase_carried else

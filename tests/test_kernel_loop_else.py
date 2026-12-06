@@ -115,17 +115,25 @@ def test_an_empty_else_block_stays_legal(gpu_backend):
 
 
 def test_the_flag_rewrite_matches_python(gpu_backend):
-    """The spelling the message names works on every backend and answers python's value."""
+    """The spelling the message names works on every backend and answers python's value.
+
+    The walk has to sit *inside* a work item: a top-level `for` is the dispatch (see
+    `dispatch_domain`), so a top-level `found = 1.0` inside it stores into one location
+    every work item shares -- the race the carried-scalar check refuses. Nested under the
+    one-element shape dispatch, `found` is per-item scratch and `break` leaves the real C
+    loop, which is what the refusal's message asks for.
+    """
     @kernel
     def flag_rewrite(a, out):
-        found = 0.0
-        for j in range(4):
-            if a[j] < 0:
-                found = 1.0
-                break
-        if found == 0.0:
-            found = 2.0
-        out[0] = found
+        for i in range(out.shape[0]):
+            found = 0.0
+            for j in range(4):
+                if a[j] < 0:
+                    found = 1.0
+                    break
+            if found == 0.0:
+                found = 2.0
+            out[i] = found
 
     for values, expected in (([1.0, 2.0, 3.0, 4.0], 2.0), ([1.0, -2.0, 3.0, 4.0], 1.0)):
         a = np.array(values, dtype=np.float32)

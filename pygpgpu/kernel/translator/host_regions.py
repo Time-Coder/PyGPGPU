@@ -10,7 +10,7 @@ from .predicates import (
     is_ptr,
 )
 from .dispatch_domain import (
-    _is_magic_loop_stmt,
+    _dispatch_indexes,
     _magic_loop_index,
 )
 from .walk import (
@@ -52,11 +52,9 @@ def _region_bindings(stmt:ast.stmt)->List[str]:
 
 class _HostRegionsMixin:
 
-    # `_loop_parameter_names` and its `_loop_params_cache` live on `_MagicLoopMixin`
-    # (MRO resolves the `self.` call there, because `_MagicLoopMixin` precedes this
-    # class in `FunctionTranslator`'s bases); the unreachable copy that used to sit
-    # below was deleted, so a fix to the cache is a one-file edit and the two regions'
-    # scans keep splitting the body the same way the loop detection does.
+    # The dispatch is positional (`dispatch_domain._dispatch_indexes`), so these scans ask
+    # the same one question the translator's own loop detection asks and cannot disagree
+    # with it about where the host region ends.
 
     def _bind_host_values(self, body:List[ast.stmt])->None:
         """Record every host-created object above the magic loop before the body is visited.
@@ -72,7 +70,7 @@ class _HostRegionsMixin:
         K-29). Binding it here declared a by-value scalar parameter the device never
         wrote back, and the tail read the host's zero.
         """
-        for stmt in body[:_magic_loop_index(body, self._loop_parameter_names())]:
+        for stmt in body[:_magic_loop_index(body)]:
             value:Optional[ast.expr] = _creation_target_of(stmt)
             name:Optional[str] = _assigned_name_of(stmt)
             if value is None or name is None:
@@ -137,7 +135,7 @@ class _HostRegionsMixin:
         loop assigns" -- a `self.<attr> += ...` or an element store is not a local at all.
         """
         body:List[ast.stmt] = list(self.tree.body)
-        start:int = _magic_loop_index(body, self._loop_parameter_names())
+        start:int = _magic_loop_index(body)
         names:Set[str] = set()
         for statement in body[start:]:
             if not isinstance(statement, ast.For):
@@ -265,10 +263,7 @@ class _HostRegionsMixin:
         the device then agree on the region's own value. Everything else refuses at
         translation, with the spellings that carry the value out named.
         """
-        params:Set[str] = self._loop_parameter_names()
-        loops:List[int] = [index for index, stmt in enumerate(body)
-                           if isinstance(stmt, ast.For)
-                           and _is_magic_loop_stmt(stmt, params)]
+        loops:List[int] = _dispatch_indexes(body)
         for position, loop_index in enumerate(loops):
             end:int = (loops[position + 1] if position + 1 < len(loops) else len(body))
             region:List[ast.stmt] = body[loop_index + 1:end]

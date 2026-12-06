@@ -181,9 +181,9 @@ from .predicates import (
     promote,
 )
 from .dispatch_domain import (
-    _counted_range_param,
-    _is_magic_loop_stmt,
-    _is_shape_access,
+    _dispatch_indexes,
+    _is_dispatch_loop,
+    _is_gid_style,
     _magic_loop_end,
     _magic_loop_index,
     _outside_loops,

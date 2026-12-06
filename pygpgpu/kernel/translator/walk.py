@@ -4,7 +4,7 @@
 # every region split has to give the same answer and two answers mean a statement silently
 # lands in the wrong region. This module owns the creation/assignment questions instead.
 from __future__ import annotations
-from .dispatch_domain import _is_magic_loop_stmt, _outside_loops, _parameter_names_of
+from .dispatch_domain import _outside_loops
 from .predicates import is_ptr
 from .source_text import parse_kernel_body
 import ast
@@ -84,17 +84,6 @@ def _creation_assignments(func:Callable)->Tuple[ast.stmt, ...]:
     if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
         return ()
     body:List[ast.stmt] = tree.body[0].body
-    # The same parameter set the translator's own scan uses: a counted dispatch
-    # (`for i in range(n)`) has to split this body at the same statement the translator does.
-    params:Set[str] = _parameter_names_of(func)
-    magic_index:Optional[int] = next(
-        (index for index, stmt in enumerate(body)
-         if _is_magic_loop_stmt(stmt, params)), None)
-    # A gid-style body has no magic loop, so its whole body is "above the work item": it is
-    # the per-work-item code, and a top-level creation statement there still runs once per
-    # launch on the host, which is what python means.
-    if magic_index is None:
-        magic_index = len(body)
 
     import builtins as _builtins
 
@@ -112,7 +101,7 @@ def _creation_assignments(func:Callable)->Tuple[ast.stmt, ...]:
     # the host does not run unrelated device code -- and everything lifted here is still
     # emitted for the work items as well.
     creations:List[ast.stmt] = [
-        stmt for stmt in _outside_loops(body, params)
+        stmt for stmt in _outside_loops(body)
         if _creation_target_of(stmt) is not None and is_creation(_creation_target_of(stmt))]
     needed:set = set()
     for stmt in creations:
@@ -121,7 +110,7 @@ def _creation_assignments(func:Callable)->Tuple[ast.stmt, ...]:
                 needed.add(node.id)
 
     bound_above:Dict[str, ast.stmt] = {}
-    for stmt in _outside_loops(body, params):
+    for stmt in _outside_loops(body):
         name:Optional[str] = _assigned_name_of(stmt)
         if name is not None:
             bound_above.setdefault(name, stmt)
@@ -138,7 +127,7 @@ def _creation_assignments(func:Callable)->Tuple[ast.stmt, ...]:
             if name in fitting or name in creation_names:
                 continue
             stmt:Optional[ast.stmt] = bound_above.get(name)
-            if stmt is None or stmt not in _outside_loops(body, params):
+            if stmt is None or stmt not in _outside_loops(body):
                 continue
             if not _is_host_evaluable(stmt.value if stmt.value is not None else stmt):
                 continue
@@ -149,7 +138,7 @@ def _creation_assignments(func:Callable)->Tuple[ast.stmt, ...]:
             changed = True
 
     chosen:List[ast.stmt] = []
-    for stmt in _outside_loops(body, params):
+    for stmt in _outside_loops(body):
         value:Optional[ast.expr] = _creation_target_of(stmt)
         name:Optional[str] = _assigned_name_of(stmt)
         if value is not None and is_creation(value):

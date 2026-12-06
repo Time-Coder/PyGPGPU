@@ -1,19 +1,23 @@
-"""A serial `for` above the dispatch is per-work-item code, not host code.
+"""A gid-style body keeps its own loops; a non-gid body's top-level loop IS the dispatch.
 
-`body_tail` used to take the **last `ast.For` of any kind** as the boundary between device
-code and the host tail, and `_outside_loops` returned the whole body when it saw no dispatch
-loop at all. Both were wrong for a gid-style kernel that carries an ordinary loop above its
-declaration:
+The dispatch is positional (see `dispatch_domain`): a top-level `for` in a kernel body is
+the work-item dispatch, whatever its iterator says. The exception is a body that computes
+its own work-item id at its own level (`lane = get_global_id(0)`, `i = blockIdx.x * ...`) --
+its whole body already *is* one work item, so its top-level loops are its own walks. That is
+the shape the work-group memory pattern needs:
 
-    for j in range(lane * 4, lane * 4 + 4):     # serial, per work item
+    lane = get_global_id(0)
+    for j in range(lane * 4, lane * 4 + 4):   # a walk, one per work item
         acc += x[j]
-    buf = local_array_per_group(256, np.int32)        # device-only builtin
+    buf = local_array_per_group(256, np.int32)   # device-only builtin
+    buf[blockIdx][lane] = acc
+    barrier()
 
-The loop was mistaken for the dispatch, so everything after it -- the shared-memory
-declaration included -- became the host *tail*, and `local_array_per_group` then ran on the host
-with no work item: "only available inside a @kernel function body", for a body that plainly
-was one. The two predicates now agree: a `range` is the dispatch only when it addresses
-`x.shape[0]`, which is the shape the translator itself treats as the work-item domain.
+Both halves of the old bug are pinned here. `body_tail` used to take the **last `ast.For` of
+any kind** as the boundary between device code and the host tail, and `_outside_loops`
+returned the whole body when it saw no dispatch loop at all -- so the loop was mistaken for
+the dispatch and everything after it (the shared-memory declaration included) became the
+host *tail*, where `local_array_per_group` ran with no work item.
 """
 from __future__ import annotations
 
@@ -46,6 +50,13 @@ def shared_sum_with_serial_loop(x: np.ndarray, out: np.ndarray):
         out[0] = total
 
 
+@kernel
+def counted_sum(x: np.ndarray, out: np.ndarray, n: int):
+    """The same work with no gid: the top-level loop is the dispatch."""
+    for i in range(n):
+        out[i] = x[i] * 2.0
+
+
 def test_a_serial_loop_above_the_dispatch_keeps_the_body_on_the_device(gpu_backend):
     """`local_array_per_group` must reach the device, not the host tail."""
     x = np.arange(1, ITEMS + 1, dtype=np.int32)
@@ -54,56 +65,47 @@ def test_a_serial_loop_above_the_dispatch_keeps_the_body_on_the_device(gpu_backe
     assert int(out[0]) == int(x.sum()), (int(out[0]), int(x.sum()))
 
 
-def test_the_predicate_separates_a_serial_range_from_the_dispatch():
-    """`range(lane * 4, ...)` is serial; `range(x.shape[0])` is the work-item domain."""
-    import ast
+def test_a_gid_style_body_has_no_dispatch_loop():
+    """A body that computes its own work item keeps every top-level loop as a walk."""
+    from pygpgpu.kernel.translator import (_dispatch_indexes, _is_gid_style,
+                                           parse_kernel_body)
 
-    from pygpgpu.kernel.translator import _is_magic_loop_stmt
-
-    params = {"x", "lane"}
-    serial = ast.parse("for j in range(lane * 4, lane * 4 + 4):\n    pass\n").body[0]
-    literal = ast.parse("for k in range(256):\n    pass\n").body[0]
-    dispatch = ast.parse("for i in range(x.shape[0]):\n    pass\n").body[0]
-    assert not _is_magic_loop_stmt(serial, params)
-    assert not _is_magic_loop_stmt(literal, params)
-    assert _is_magic_loop_stmt(dispatch, params)
+    body = parse_kernel_body(shared_sum_with_serial_loop.raw_func).body[0].body
+    assert _is_gid_style(body)
+    assert _dispatch_indexes(body) == []
 
 
-def test_a_runtime_count_is_a_dispatch_and_a_constant_is_not():
-    """`range(n)` over a parameter is a domain; `range(8)` is a walk one work item does.
+def test_a_non_gid_body_dispatches_on_its_top_level_loop():
+    """Without a work-item id, the top-level `for` is the launch -- count spelling aside."""
+    from pygpgpu.kernel.translator import (_dispatch_indexes, _is_gid_style,
+                                           parse_kernel_body)
 
-    The line is "the call decides the count" versus "the source decides it": a parameter is a
-    value only the caller knows, so its loop is one iteration per work item; a literal or a
-    module constant is a property of the source, so its loop is a fixed number of steps inside
-    one work item. Promoting the second would turn every inner walk (a raymarcher's march, a
-    matmul's row dot) into a grid.
-    """
-    import ast
-
-    from pygpgpu.kernel.translator import _is_magic_loop_stmt
-
-    params = {"n", "x"}
-    counted = ast.parse("for i in range(n):\n    pass\n").body[0]
-    literal = ast.parse("for i in range(8):\n    pass\n").body[0]
-    local = ast.parse("for i in range(k):\n    pass\n").body[0]   # `k` is not a parameter
-    stepped = ast.parse("for i in range(0, n, 2):\n    pass\n").body[0]
-    assert _is_magic_loop_stmt(counted, params)
-    assert not _is_magic_loop_stmt(literal, params)
-    assert not _is_magic_loop_stmt(local, params)
-    # A start/step form is a strided walk, not a one-iteration-per-item domain.
-    assert not _is_magic_loop_stmt(stepped, params)
+    body = parse_kernel_body(counted_sum.raw_func).body[0].body
+    assert not _is_gid_style(body)
+    assert [type(body[index]).__name__ for index in _dispatch_indexes(body)] == ["For"]
 
 
-def test_a_counted_domain_without_the_parameter_set_stays_serial():
-    """The parameter set is what makes a counted domain recognisable, and it is required.
+def test_the_count_of_a_dispatch_is_its_iteration_count(runner):
+    """`range(n)` is n work items, and the index is the range's own value."""
+    n = 64
+    x = np.arange(n, dtype=np.float32)
+    out = np.zeros(n, dtype=np.float32)
+    runner(counted_sum, x, out, np.int32(n))
+    np.testing.assert_allclose(out, x * 2.0)
 
-    A caller that could omit it would silently get the shape-only answer, and then the
-    host-region boundary and the translator would disagree about which loop is the
-    dispatch -- the disagreement this signature is written to make impossible.
-    """
-    import ast
 
-    from pygpgpu.kernel.translator import _is_magic_loop_stmt
+def test_a_nested_loop_is_still_a_walk(runner):
+    """A `for` inside the dispatch body runs per work item, whatever its count is."""
 
-    counted = ast.parse("for i in range(n):\n    pass\n").body[0]
-    assert not _is_magic_loop_stmt(counted, frozenset())
+    @kernel
+    def nested(values: np.ndarray, out: np.ndarray):
+        for i in range(out.shape[0]):
+            total = 0
+            for k in range(4):
+                total += values[i]
+            out[i] = total
+
+    values = np.ones(8, dtype=np.float32)
+    out = np.zeros(8, dtype=np.float32)
+    runner(nested, values, out)
+    np.testing.assert_allclose(out, np.full(8, 4.0, dtype=np.float32))

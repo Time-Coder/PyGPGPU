@@ -172,7 +172,7 @@ def test_method_names_are_spelled_in_one_composed_mixin() -> None:
 def test_the_documented_lazy_defaults_exist() -> None:
     """The lazy attributes the plan doc records, spot-checked on their owners."""
     class_names = _class_level_names()
-    for name in ("_loop_params_cache", "_function_reads", "phase_gaps",
+    for name in ("_function_reads", "phase_gaps",
                  "_nested_extent_cache", "_reassigned_names",
                  "_swizzle_store_temps", "_token_counter", "_class_constant_receiver",
                  "has_barrier", "has_atomic64", "uses_random",

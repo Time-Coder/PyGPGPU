@@ -9,6 +9,7 @@ __metalcache__
 .ruff_cache
 .pytest_cache
 books
+temp
 
 # Packaging output. A stray build/ directory is not just clutter: it holds a second
 # copy of the package under build/lib/, which ruff then scans, so `python check.py`

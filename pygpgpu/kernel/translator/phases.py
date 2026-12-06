@@ -9,10 +9,10 @@ from .source_text import (
     _returns_a_value,
 )
 from .dispatch_domain import (
-    _counted_range_param,
+    _dispatch_indexes,
+    _is_dispatch_loop,
     _magic_loop_end,
     _magic_loop_index,
-    _parameter_names_of,
 )
 from .walk import (
     _assigned_name_of,
@@ -59,13 +59,19 @@ class _PhasesMixin:
             self.has_returns = _returns_a_value(body)
             # Whether any of those returns is device code, which is a different question:
             # a tail return runs on the host and claims nothing (see render_return_params).
-            self._claims_on_device = _has_device_return(body, _parameter_names_of(self.func))
+            self._claims_on_device = _has_device_return(body)
             # A `for ... else` is refused before anything else can misread it (K-28): the
             # else block's stores reach the carried-scalar scan through `ast.walk`, which
             # made a private local written by a SERIAL loop look like a launch-wide race.
             # The construct is not translated at all -- the else block would be dropped
             # silently -- so the honest answer is the construct, not a race.
             self._refuse_loop_else(body)
+            # A class instance has no device iteration (`__iter__`), so a loop over one is
+            # refused wherever it sits. This runs BEFORE the carried-scalar race check: the
+            # loop's body is also where that check looks, so a body that iterated a class
+            # value was reported as "one location shared by every work item" -- a race that
+            # does not exist -- instead of naming the `__iter__` it would have needed.
+            self._refuse_class_iteration()
             # A local initialized above the loop and written inside it is one location for
             # the whole launch, not one per work item -- see _carried_scalars.
             self._bind_carried_scalars(body)
@@ -80,10 +86,6 @@ class _PhasesMixin:
             # a magic loop's own variable has no value to read on the device -- python
             # still holds the loop's last value there, so the two disagree (K-15).
             self._refuse_host_region_loop_reads(body)
-            # A class instance has no device iteration (`__iter__`), so a loop over one is
-            # refused wherever it sits -- including above the dispatch loop, which is not
-            # translated as work-item code and would otherwise vanish (see the scan).
-            self._refuse_class_iteration()
             # A body with several magic loops is several *passes* over the work items. Each
             # one is translated on its own into a kernel of its own, because a second loop
             # inside one kernel would be run by every work item instead of once. They are
@@ -121,14 +123,13 @@ class _PhasesMixin:
           it as a parameter would add an argument nothing needs, and it is what keeps a
           body's `k = 2 * factor` readable across the split.
         """
-        params:Set[str] = self._loop_parameter_names()
         # The statements every phase shares: those above the first loop, plus the gaps
         # between the loops (a creation there has to exist before the pass that reads it).
-        header:List[ast.stmt] = self.phases[0][:_magic_loop_index(self.phases[0], params)]
+        header:List[ast.stmt] = self.phases[0][:_magic_loop_index(self.phases[0])]
         carried:List[ast.stmt] = []
         for index in range(len(self.phases) - 1):
             gap:List[ast.stmt] = self.phases[index][
-                _magic_loop_end(self.phases[index], params):]
+                _magic_loop_end(self.phases[index]):]
             for stmt in gap:
                 # Every gap statement runs on the host: python executes it once, between the
                 # two passes. A creation is bound by _bind_host_values, which already runs on
@@ -156,7 +157,7 @@ class _PhasesMixin:
         # The statements after each phase's loop, in phase order: the host runs region i
         # between launch i and launch i + 1 (see PyKernel._run_host_region).
         self.phase_gaps:List[List[ast.stmt]] = [
-            list(self.phases[index][_magic_loop_end(self.phases[index], params):])
+            list(self.phases[index][_magic_loop_end(self.phases[index]):])
             for index in range(len(self.phases) - 1)]
 
         for index, phase_body in enumerate(self.phases):
@@ -165,7 +166,7 @@ class _PhasesMixin:
             # from this phase's body: emitted here it would be device code, and a creation
             # has no device form.
             body:List[ast.stmt] = (list(
-                phase_body[:_magic_loop_index(phase_body, params) + 1]
+                phase_body[:_magic_loop_index(phase_body) + 1]
                 if index < len(self.phases) - 1 else phase_body))
 
             # Through the facade, lazily: this mixin is imported by the module that
@@ -190,7 +191,7 @@ class _PhasesMixin:
             # names it feeds: a scalar the loop accumulates and the gap reads keeps its
             # shared slot in the writing phase (see _carried_scalars).
             phase.phase_gap = list(
-                self.phases[index][_magic_loop_end(self.phases[index], params):])
+                self.phases[index][_magic_loop_end(self.phases[index]):])
             phase._bind_outer_variables()
             # The host supplies the whole outer-scope block to every pass, so a phase's
             # declaration order and writable flags have to be the main translator's -- a
@@ -232,7 +233,7 @@ class _PhasesMixin:
             # Every phase is its own kernel, so whether one of them claims is a fact about
             # its own slice: a pass whose only return sits in its tail hands it back on the
             # host and needs no claim word (see render_return_params).
-            phase._claims_on_device = _has_device_return(body, params)
+            phase._claims_on_device = _has_device_return(body)
             phase._translate_magic_loop(body)
             # The statements after this phase's own loop. For the last phase that is the
             # body's tail, which the host runs after the final launch; for an earlier one it
@@ -241,7 +242,7 @@ class _PhasesMixin:
             # multi-loop body: only the main translator used to keep one, so a body split
             # into passes lost its tail entirely and a `return out` after the last loop
             # answered None.
-            phase.body_tail = list(body[_magic_loop_end(body, params):])
+            phase.body_tail = list(body[_magic_loop_end(body):])
             for name in gap_values:
                 if name in phase.host_scalars:
                     continue
@@ -281,12 +282,9 @@ class _PhasesMixin:
         Each returned list has exactly one magic loop, which is what the single-phase
         translation below expects.
         """
-        # Only loops *shaped* like a magic loop count, and only from the second one on: the
-        # first is the work-item dispatch, so the phases start at it and each later one adds
-        # a boundary.
-        loops:List[int] = [
-            index for index, stmt in enumerate(body)
-            if isinstance(stmt, ast.For) and self._is_secondary_magic_loop(stmt)]
+        # Every top-level `for` is a dispatch (see `dispatch_domain`); the first one is the
+        # launch, so each later one adds a boundary.
+        loops:List[int] = _dispatch_indexes(body)
         if len(loops) < 2:
             return [body]
         boundaries:List[int] = loops[1:]
@@ -300,33 +298,14 @@ class _PhasesMixin:
 
 
     def _is_secondary_magic_loop(self, node:ast.For)->bool:
-        """True for a `for` shaped like the work-item dispatch, at the top level.
+        """True for a top-level `for` that is a dispatch, i.e. every one of them.
 
-        The shape is the one the first loop has -- `range(arr.shape[0])`, `range(n)` over a
-        kernel parameter (a *counted* domain), `enumerate(arr)`, `np.ndindex(...)` -- but its
-        position is what matters: only the first one is the launch. A `range` over something
-        that is neither an array's shape nor a runtime count (`range(8)`, `range(MAX_ITER)`)
-        does not name a work-item domain, so it is an ordinary serial loop and stays allowed,
-        exactly as it was before the several-pass split existed.
-
-        An argument that is a local alias of an array (`src = a`, then `enumerate(src)`) is
-        the same domain: resolving the alias here is what keeps a body with one dispatch
-        loop from reading as a body with two.
+        The position is what decides (see `dispatch_domain`): only the first one is the
+        launch and each later one is another pass. This stays a method because
+        `_visit_statement` asks it while walking, and the walk has no statement list of its
+        own.
         """
-        iterator:ast.expr = node.iter
-        if isinstance(iterator, ast.Call):
-            func:ast.expr = iterator.func
-            if isinstance(func, ast.Name) and func.id == "enumerate":
-                return True
-            if isinstance(func, ast.Name) and func.id == "range":
-                # A data-shaped range or a counted one is a dispatch; a literal count is a
-                # plain loop, and so is a step or a start/stop pair.
-                return (self._shape0_range_param(iterator) is not None
-                        or _counted_range_param(node, self._loop_parameter_names()) is not None)
-            if (isinstance(func, ast.Attribute) and func.attr in ("ndindex", "ndenumerate")
-                    and isinstance(func.value, ast.Name)):
-                return True
-        return False
+        return _is_dispatch_loop(node, self.tree.body)
 
 
     def _visit_region(self, statements:List[ast.stmt], after_magic_loop:bool)->None:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 import ast
-from typing import (List, Optional, Set, Tuple)
+from typing import (List, Optional, Tuple)
+from .element_dispatch import _ElementDispatchMixin
 from .nd_index import _NdIndexMixin
+from .range_dispatch import _RangeDispatchMixin
 from .errors import (
     _unpack_count_message,
     _unpacking_error,
@@ -11,19 +13,16 @@ from .notation import (
     HostValueEntry,
     OuterVarEntry,
     Translated,
-    device_name,
 )
 from .predicates import (
     is_image,
-    is_int,
     is_ptr,
 )
 from .dispatch_domain import (
-    _counted_range_param,
+    _dispatch_indexes,
     _magic_loop_end,
     _magic_loop_index,
     _outside_loops,
-    _parameter_names_of,
 )
 from .walk import (
     _assigned_name_of,
@@ -31,46 +30,34 @@ from .walk import (
 )
 
 
-class _MagicLoopMixin(_NdIndexMixin):
-    # The parameter-name cache `_loop_parameter_names` fills on first use. It is declared
-    # here because this class owns that method (MRO: `_HostRegionsMixin` calls it through
-    # `self`); `host_regions.py` reads the same cache so its scans split the body the
-    # same way the loop detection does. A mutable default is safe because it is replaced
-    # per instance, never mutated in place at the class.
-    _loop_params_cache:Optional[Set[str]] = None
-
-    def _loop_parameter_names(self)->Set[str]:
-        """The python parameter names a counted dispatch may be sized from.
-
-        Cached on the translator because every scan that splits the body asks for it: the
-        loop detection here, `_outside_loops`, `_magic_loop_index`/`_magic_loop_end` and the
-        phase splitter. They all have to answer "which loop is the dispatch" the same way,
-        or a statement lands in a host region on one path and in device code on another.
-        """
-        cached:Optional[Set[str]] = self._loop_params_cache
-        if cached is None:
-            cached = _parameter_names_of(self.func)
-            self._loop_params_cache = cached
-        return cached
+class _MagicLoopMixin(_NdIndexMixin, _RangeDispatchMixin, _ElementDispatchMixin):
 
     def _translate_magic_loop(self, body:List[ast.stmt])->None:
-        params:Set[str] = self._loop_parameter_names()
-        # The statements after the loop are python: they run once on the host, after the
+        # **The dispatch is positional**: a top-level `for` IS the work item (see
+        # `dispatch_domain`), so the only question left is what its iterator means. A
+        # gid-style body has no dispatch (`_dispatch_indexes` answers none) and keeps its
+        # top-level loops as its own walks -- all of its statements are device code, and it
+        # has no host tail at all.
+        dispatches:List[int] = _dispatch_indexes(body)
+        magic_index:Optional[int] = dispatches[0] if dispatches else None
+        if magic_index is None:
+            # No dispatch: the body either computes its own work item (`get_global_id`, a
+            # reduction's `get_local_id`) or has no loop at all. The iteration domain then
+            # comes from the decorator's `domain=`, or from the call's bracket; without
+            # either the launch size cannot be derived (see PyKernel._invoke).
+            for stmt in body:
+                self._visit_statement(stmt)
+            return
+
+        # The statements after the dispatch are python: they run once on the host, after the
         # launch, reading whatever the work items wrote (see PyKernel._run_host_region).
         # Recorded here so every dispatch shape treats the tail the same way.
-        #
-        # "After the loop" has to mean after the *dispatch* loop: a serial `for` above it
-        # (`for j in range(lane * 4, lane * 4 + 4)`) is per-work-item code, and taking the
-        # last `ast.For` of any kind as the boundary pushed everything between them -- a
-        # `local_array_per_group` declaration included -- into the host tail, where a device-only
-        # builtin has no work item and fails.
-        self.body_tail = list(body[_magic_loop_end(body, params):])
+        self.body_tail = list(body[_magic_loop_end(body):])
         # `rows: int = out.shape[0]` above the loop: the local stands for the extent, and
         # an `np.ndindex(rows, ...)` bound resolves through it. Scanned up front, because
-        # the loop *detection* below needs the table -- a bound held in a local is still
-        # the work-item domain, and missing it made the loop read as a "second magic
-        # loop" instead.
-        for stmt in body[:_magic_loop_index(body, params)]:
+        # the emission below needs the table -- a bound held in a local is still the
+        # work-item domain, and missing it made the loop read as a "second magic loop".
+        for stmt in body[:_magic_loop_index(body)]:
             value:Optional[ast.expr] = _creation_target_of(stmt)
             name:Optional[str] = _assigned_name_of(stmt)
             if value is None or name is None:
@@ -83,52 +70,24 @@ class _MagicLoopMixin(_NdIndexMixin):
                     holder_t:DeviceType = self._lookup(holder)
                     if is_ptr(holder_t) or is_image(holder_t):
                         self._shape_aliases[name] = (holder, int(value.slice.value))
-        magic_index:Optional[int] = None
         enumerate_form:Optional[Translated] = None
         nd_form:Optional[Tuple[str, str, str]] = None
+        element_form:Optional[Translated] = None
         alias_form:bool = False
-        counted_form:bool = False
-        for idx, stmt in enumerate(body):
-            if not isinstance(stmt, ast.For):
-                continue
-            if self._is_shape0_range(stmt.iter):
-                magic_index = idx
-                break
-            # `for i in range(n)` with `n` a kernel parameter: the count is the iteration
-            # domain, exactly as `range(arr.shape[0])` is. A body whose only bound is a
-            # runtime count used to stay a serial loop in one work item -- a hundred
-            # thousand samples on one thread, with nothing in the source looking wrong.
-            if _counted_range_param(stmt, params) is not None:
-                magic_index = idx
-                counted_form = True
-                break
-            # `n = img.shape[0]` above the loop, then `for p in range(n)`: the local is
-            # the extent, recorded by the scan above, so this is the same dispatch the
-            # literal spelling is. The emission path below resolves the bound through the
-            # same table, which keeps the two spellings' launch sizes identical.
-            if self._shape0_range_param_of_local(stmt.iter) is not None:
-                magic_index = idx
-                alias_form = True
-                break
-            enum_info:Optional[Translated] = self._enumerate_magic_target(stmt.iter)
-            if enum_info is not None:
-                magic_index = idx
-                enumerate_form = enum_info
-                break
-            nd_info:Optional[Tuple[str, str, str]] = self._nd_magic_target(stmt.iter)
-            if nd_info is not None:
-                magic_index = idx
-                nd_form = nd_info
-                break
-
-        if magic_index is None:
-            # No magic loop: the user indexes via gpu.get_global_id and friends. The iteration
-            # domain then has to come from somewhere: the decorator's `domain=`, or the bracket
-            # at call time. Without either, the launch size cannot be derived (see
-            # PyKernel._invoke).
-            for stmt in body:
-                self._visit_statement(stmt)
-            return
+        if True:
+            iterator:ast.expr = body[magic_index].iter
+            if not self._is_shape0_range(iterator):
+                # `n = img.shape[0]` above the loop, then `for p in range(n)`: the local is
+                # the extent, recorded by the scan above, so this is the same dispatch the
+                # literal spelling is.
+                if self._shape0_range_param_of_local(iterator) is not None:
+                    alias_form = True
+                else:
+                    enumerate_form = self._enumerate_magic_target(iterator)
+                    if enumerate_form is None:
+                        nd_form = self._nd_magic_target(iterator)
+                    if enumerate_form is None and nd_form is None:
+                        element_form = self._element_magic_target(iterator)
 
         # Statements before the magic loop are translated as usual (e.g. local variable initialization).
         # The magic loop already fixes the iteration domain, so a `domain=` declaration is
@@ -140,7 +99,7 @@ class _MagicLoopMixin(_NdIndexMixin):
         # both the main translator and every phase translator answer for the body slice
         # each of them actually visits.
         self._scan_per_item_state(body, magic_index)
-        for stmt in _outside_loops(body, params):
+        for stmt in _outside_loops(body):
             # A creation the device cannot perform is executed by the interpreter instead
             # and becomes a parameter; that is only possible here, above the loop, because
             # below it the statement would run once per work item.
@@ -268,47 +227,25 @@ class _MagicLoopMixin(_NdIndexMixin):
             return
 
         loop:ast.For = body[magic_index]
-        range_call:ast.Call = loop.iter
-        bound:ast.expr = range_call.args[0]
-        if counted_form:
-            # `for i in range(n)` with `n` a kernel parameter: the parameter's *value* sizes
-            # the launch, so this is a one-dimensional domain whose extent is that scalar.
-            # The head is the same one the shape spelling emits -- gid, then the guard that
-            # stops the round-up -- and `work_size_dims` carries the `-2` marker, which is
-            # how the launch knows to read the count off the argument instead of an array's
-            # `shape[d]` (see PyKernel._invoke's extent sources).
-            count_name:str = _counted_range_param(loop, params) or ""
-            # Python's `range()` refuses a non-integer, so the domain has to be an integer
-            # count here too. Without this check a `float` parameter compiled and launched a
-            # grid of 4 while python raised `TypeError`, and the launch then *silently*
-            # produced a wrong answer: every work item ran the whole body (the count reached
-            # the guard as a float comparison) and they raced on the same output. A count is
-            # a number of items, so say what python says instead of guessing at a truncation.
-            count_type:DeviceType = self._lookup(count_name)
-            if not is_int(count_type):
-                self._error(
-                    f"'{count_name}' sizes this loop's iteration domain with `range(...)`, so "
-                    f"it has to be an integer: python raises \"'float' object cannot be "
-                    f"interpreted as an integer\" for `range({count_name})`. Pass an integer "
-                    f"(np.int32(n)) or compute the count into an integer local", bound)
-            target:str = loop.target.id
-            bound_code:str = device_name(count_name)
-            self.work_item_indices = [target]
-            self._define(target, "int", loop.target)
-            if self._opencl_syntax:
-                self._emit(f"const int {target} = get_global_id(0);")
-            else:
-                self._emit(
-                    f"const int {target} = (int)(blockIdx.x * blockDim.x + threadIdx.x);")
-            self._emit(f"if ({target} >= {bound_code})")
-            self._emit("{")
-            self._emit("    return;")
-            self._emit("}")
-            self._emit_blank()
-            self._visit_work_item_body(loop.body)
-            self.work_size_dims = [(count_name, -2)]
+        iterator:ast.expr = loop.iter
+
+        if element_form is not None:
+            # `for x in arr:` at the top level: one work item per element, the element bound
+            # by value. Same shape as `enumerate`, without the index name.
+            self._emit_element_dispatch(loop, element_form)
             return
 
+        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == "range"):
+            self._error(
+                "this top-level `for` is the work-item dispatch, so its iteration domain has "
+                "to be one the launch can size: `range(...)`, `enumerate(array)`, "
+                "`np.ndindex(...)`, or `for x in <array parameter>`. A serial walk belongs "
+                "inside the loop body or in a device helper (a function that is not a "
+                "@kernel)", iterator)
+
+        range_call:ast.Call = iterator
+        bound:ast.expr = range_call.args[0]
         if alias_form:
             # The bound is a local the scan registered as an extent alias: resolve it to
             # the extent expression it was assigned from (`<array>.shape[0]`), so the
@@ -321,6 +258,16 @@ class _MagicLoopMixin(_NdIndexMixin):
                     "a magic loop's iteration domain must be `<array>.shape[0]`, directly "
                     "or through a local it was assigned to", bound)
             bound = resolved
+
+        if not (len(range_call.args) == 1
+                and isinstance(bound, ast.Subscript) and isinstance(bound.slice, ast.Constant)
+                and bound.slice.value == 0):
+            # Any other `range(...)` -- a literal, a plain name, a receiver member, an
+            # expression, or a start/stop pair whose start happens to be a shape -- is the
+            # same one-dimensional domain; its geometry is the iterator's own (see
+            # _emit_range_dispatch).
+            self._emit_range_dispatch(loop, range_call)
+            return
 
         # Two names, because the two questions they answer have different answers for a
         # slice. `guard_name` is what the per-item bound is read from, which is the local

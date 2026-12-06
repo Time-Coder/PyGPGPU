@@ -8,7 +8,7 @@ from typing import (
 )
 import numpy as np
 from .. import random as random_support
-from ..translator import _positional_argument_names
+from ..translator import _positional_argument_names, infer_ctype
 from .slots import (
     _kernel_scalar_argument,
     _outer_slot_dtype,
@@ -253,6 +253,19 @@ class _BuildLaunchMixin:
         # extents are read from `full` by device-parameter index, so the runtime values are
         # part of `full` but are appended to the launch afterwards.
         plan.full.extend(plan.runtime_values)
+        # The plain values a host-region statement bound are declared after the created
+        # objects (see `render._trailing_declarations`), so appending them here completes
+        # `full`'s device-parameter order. An extent that names one (`lo, hi = bounds(1)`
+        # above the loop, then `range(hi)`) is read out of `full` BY PARAMETER INDEX, and
+        # leaving these out shifted every later index by one -- an extent read from the wrong
+        # argument, or a bare `IndexError` when the list ran short.
+        for plan.host_value_name in plan.host_value_names:
+            if plan.host_value_name in plan.created or plan.host_value_name in plan.outer_vars:
+                continue
+            if plan.host_value_name not in plan.host_region_values:
+                continue
+            plan.host_value:object = plan.host_region_values[plan.host_value_name]
+            plan.full.append(_kernel_scalar_argument(plan.host_value, infer_ctype(plan.host_value)))
         # `full` indexes like the device parameter list, which is what shape_sources were
         # recorded against. Validate the dimensions first: an index past an array's rank
         # used to raise a bare `IndexError: tuple index out of range`, which says nothing

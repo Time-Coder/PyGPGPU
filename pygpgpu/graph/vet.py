@@ -24,7 +24,7 @@ from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from ..kernel import PyKernel
-from ..kernel.translator.dispatch_domain import _is_magic_loop_stmt, _parameter_names_of
+from ..kernel.translator.dispatch_domain import _dispatch_indexes, _parameter_names_of
 from ..kernel.translator.source_text import parse_kernel_body
 from ..kernel.translator.walk import _BUILTIN_NAMES, _UNRESOLVED, _declared_scope_names
 
@@ -151,9 +151,8 @@ class KernelVetMixin:
                                 f"(dynamic parallelism); a nested-launch kernel cannot "
                                 f"be a graph node")
         params: Set[str] = _parameter_names_of(raw_func)
-        dispatches: List[ast.stmt] = [
-            statement for statement in _function_body(tree)
-            if _is_magic_loop_stmt(statement, params)]
+        node_body: List[ast.stmt] = _function_body(tree)
+        dispatches: List[ast.stmt] = [node_body[index] for index in _dispatch_indexes(node_body)]
         if len(dispatches) > 1:
             self._refuse_at(dispatches[1], raw_func,
                             f"'{name}' has {len(dispatches)} dispatch loops: a "

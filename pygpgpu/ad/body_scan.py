@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from ..kernel.builtin_registry import builtin_name_of
 from ..kernel.translator.dispatch_domain import (
-    _is_magic_loop_stmt,
+    _dispatch_indexes,
     _parameter_names_of,
 )
 from .ast_support import resolve_callee
@@ -16,8 +16,8 @@ class BodyScan:
     """The facts about a kernel body that decide what its adjoint can look like.
 
     Both transforms walk the same tree the translator will walk, so they classify the body
-    through the same rule the translator uses (`_is_magic_loop_stmt` with the kernel's own
-    parameter names) -- the reason a transform's host region and the translator's can never
+    through the same rule the translator uses (`dispatch_domain._dispatch_indexes`, which is
+    positional) -- the reason a transform's host region and the translator's can never
     disagree about a statement.
     """
 
@@ -34,21 +34,24 @@ class BodyScan:
         self.origin:Optional[object] = origin
         self.tree:ast.FunctionDef = tree
         self.body:List[ast.stmt] = list(tree.body)
+        # The dispatch is positional (`dispatch_domain._dispatch_indexes`), the same rule
+        # the translator applies, so the transform's host region and the translator's can
+        # never disagree about a statement. `param_set` stays "the call's own arguments",
+        # which is a different question (`is_outer_name` asks whether a name came from the
+        # enclosing scope).
+        self.dispatch_indexes:List[int] = _dispatch_indexes(self.body)
         # The work-item dispatch: the one magic loop a single-phase body carries.
         self.dispatch:Optional[ast.For] = None
-        self.dispatch_index:int = -1
-        for index, stmt in enumerate(self.body):
-            if isinstance(stmt, ast.For) and _is_magic_loop_stmt(stmt, self.param_set):
-                self.dispatch = stmt
-                self.dispatch_index = index
-                break
+        self.dispatch_index:int = (self.dispatch_indexes[0]
+                                   if self.dispatch_indexes else -1)
+        if self.dispatch_index >= 0:
+            self.dispatch = self.body[self.dispatch_index]
         # Every top-level magic loop, dispatch included: a body with several launches as
         # several kernels (the phase machinery), and the fused single-kernel adjoint
         # cannot see the later passes -- the second loop's stores would silently
         # contribute nothing to the gradient -- so the transforms refuse up front.
-        self.dispatches:List[ast.For] = [stmt for stmt in self.body
-                                         if isinstance(stmt, ast.For)
-                                         and _is_magic_loop_stmt(stmt, self.param_set)]
+        self.dispatches:List[ast.For] = [self.body[index]
+                                         for index in self.dispatch_indexes]
         # The dispatch's index variables, in unpack order -- the names a race-free gather
         # subscript is built from (the same set `_augassign_is_race_free` proves against).
         self.work_item_indices:List[str] = self._dispatch_indices(self.dispatch)
@@ -373,5 +376,5 @@ def parameter_names_of(func:object)->List[str]:
 
 
 def scan_parameters(func:object)->Set[str]:
-    """The full parameter set (receiver included) the dispatch classification needs."""
+    """The full name set (receiver included) the body's own parameters declare."""
     return _parameter_names_of(func)

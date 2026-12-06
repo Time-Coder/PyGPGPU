@@ -38,18 +38,24 @@ def _isolated(value:object)->object:
 
 
 def _host_regions(func:object)->List[object]:
-    """The statements a kernel body runs on the host, before and between its magic loops."""
-    from ..translator import (_outside_loops, _parameter_names_of,
-                             parse_kernel_body)
+    """The statements a kernel body runs on the host, before and between its dispatches.
+
+    A gid-style body -- one that computes its own work item at its own level -- has no host
+    region at all (its whole body is device code), so nothing is lifted for it. That is the
+    same answer `_host_region_values` gives, and the one the python backend needs: running
+    `local_array_per_group(...)` here refused with "only available inside a @kernel function
+    body" for a body that plainly was one.
+    """
+    from ..translator import (_dispatch_indexes, _outside_loops, parse_kernel_body)
 
     try:
         tree:object = parse_kernel_body(func)
     except SyntaxError:
         return []
-    if not (tree.body and isinstance(tree.body[0], ast.ImportFrom)):
-        pass
     body:List[object] = tree.body[0].body if tree.body else []
-    return list(_outside_loops(body, set(_parameter_names_of(func))))
+    if not _dispatch_indexes(body):
+        return []
+    return list(_outside_loops(body))
 
 
 def _host_scalar_values(func:object, names:List[str], args:Optional[Tuple[object, ...]]=None,
@@ -155,8 +161,7 @@ def _host_region_values(func:object,
     build already produced that object: `_host_created_values` decides whether it travels
     as a device object, and building a second one here would shadow the launch's copy.
     """
-    from ..translator import (_is_magic_loop_stmt,
-                             _outside_loops, _parameter_names_of,
+    from ..translator import (_dispatch_indexes, _outside_loops,
                              parse_kernel_body, _outer_scope_names)
 
     values:Dict[str, object] = {}
@@ -168,16 +173,15 @@ def _host_region_values(func:object,
     if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
         return values, executed
     body:List[object] = list(tree.body[0].body)
-    # The kernel's own parameter names: a counted dispatch (`for i in range(n)`) is a magic
-    # loop, and this split has to agree with the translator's about which statement it is.
-    params:Set[str] = set(_parameter_names_of(func))
+    # The dispatch is positional (`dispatch_domain._dispatch_indexes`), so this split and the
+    # translator's own loop detection cannot disagree about which statement it is.
+    dispatches:List[int] = _dispatch_indexes(body)
     # A body with no magic loop is a *gid-style* body (`@kernel(domain="x")` or a bracket):
     # every one of its top-level statements is per-work-item code, so none of them is host
     # work. Running `atomic_add(...)` there would execute it once on the host (it is a
     # device builtin and refuses) and then once per work item on the device -- the atomic
     # landed twice.
-    if not any(_is_magic_loop_stmt(statement, params)
-               for statement in body if isinstance(statement, ast.For)):
+    if not dispatches:
         return values, executed
     # `local = <array>` is a pointer assignment, not host work: the device binds a second
     # name to the same buffer, and the array it names is a kernel argument (so its extents
@@ -187,7 +191,7 @@ def _host_region_values(func:object,
             if not _is_array_pointer_assignment(statement)]
     outer_names:Set[str] = _outer_scope_names(func)
     built:Set[str] = set(created_names or ())
-    outside:List[object] = [statement for statement in _outside_loops(body, params)
+    outside:List[object] = [statement for statement in _outside_loops(body)
                             if _assigned_name_of(statement) not in outer_names
                             and _assigned_name_of(statement) not in built]
     # The tail after the **last** magic loop, with any `return` left out: it is host work, and
@@ -198,9 +202,7 @@ def _host_region_values(func:object,
     # once per launch: a two-pass body's second pass executed twice, once on the device and
     # once on the host, which is where an 800x600 fractal frame spent nine of its ten
     # seconds. The tail starts after the last one.
-    last_loop:int = max((index for index, statement in enumerate(body)
-                         if isinstance(statement, ast.For)
-                         and _is_magic_loop_stmt(statement, params)), default=-1)
+    last_loop:int = dispatches[-1] if dispatches else -1
     tail:List[object] = [statement for statement
                          in body[last_loop + 1 if last_loop >= 0 else len(body):]
                          if not isinstance(statement, ast.Return)
@@ -215,9 +217,7 @@ def _host_region_values(func:object,
     # the rest stays on copies.
     body_index:Dict[int, int] = {id(statement): index
                                  for index, statement in enumerate(body)}
-    first_loop:int = min((body_index[id(statement)] for statement in body
-                          if isinstance(statement, ast.For)
-                          and _is_magic_loop_stmt(statement, params)), default=len(body))
+    first_loop:int = dispatches[0] if dispatches else len(body)
     header:List[object] = [statement for statement in outside
                            if body_index[id(statement)] < first_loop]
     rest:List[object] = [statement for statement in outside

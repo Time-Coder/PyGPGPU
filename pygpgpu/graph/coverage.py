@@ -35,6 +35,13 @@ def _node_domain(node: object, work_size_dims: "List[object]",
         pair: Tuple[Optional[int], int] = entry_dim  # ty: ignore[invalid-assignment]
         parameter_index: Optional[int] = pair[0]
         dim: int = pair[1]
+        if dim == -5:
+            raise ValueError(
+                f"{getattr(node, 'name', 'this graph node')}(): its dispatch's extent is "
+                f"computed on the host from the call's values (`len(<the iterator>)`, as in "
+                f"`range(n - 1)`), which a graph node cannot re-derive from its own mapping. "
+                f"State the work size on the call instead: "
+                f"`k[(blocks, threads)](...)`")
         if parameter_index is None:
             extents.append(dim)
             continue

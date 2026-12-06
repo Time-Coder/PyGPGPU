@@ -1,14 +1,12 @@
-"""A runtime count is an iteration domain: `for i in range(n)` is one work item per sample.
+"""A top-level `for` is the work-item dispatch, and its iterator sets the geometry.
 
-The rule is *who decides the count*, not what the loop looks like:
-
-* a **shape** -- `range(arr.shape[0])`, `enumerate(arr)`, `np.ndindex(arr.shape)` -- is a
-  property of the caller's data, and has always been the dispatch;
-* a **runtime count** -- `range(n)` with `n` a kernel parameter -- is a value only the call
-  knows. It is the same kind of domain, and promoting it is what stops a body whose only bound
-  is a scalar from running on a single thread;
-* a **compile-time count** -- `range(8)`, `range(MAX_ITER)` -- is a fixed number of steps one
-  work item walks, and stays a serial loop.
+The rule is *positional* (see `dispatch_domain`): in a kernel body, a top-level `for` IS the
+launch, whatever its count says. `range(n)` over a parameter, `range(N)` over a module
+constant, `range(self.width)`, `range(8)` and `range(0, n, 2)` are all one work item per
+value the range yields -- what used to be a "walk one work item runs" is now spelled where
+it belongs, nested inside the work-item body or in a device helper. A **gid-style** body is
+the exception: a body that computes its own work item (`get_global_id`, `lane = ...`) has no
+dispatch and keeps its loops.
 
 The motivating body is a Monte Carlo estimator: `for i in range(n)` with `n` samples. It used
 to compile to one work item looping a hundred thousand times, which is correct output on one
@@ -16,7 +14,7 @@ thread -- nothing in the source looked wrong, and the launch log said `(1, 1, 1)
 
 The second half of this module pins the parts that have to *agree* for that to be safe: the
 host-region split (which statement is above the dispatch), the several-pass splitter (a second
-counted loop is a second pass), and the integer requirement (python's `range()` refuses a
+top-level loop is a second pass), and the integer requirement (python's `range()` refuses a
 float). The failure of any one of them is silent: a statement lands in the wrong region, or a
 launch races on one output slot.
 """
@@ -190,24 +188,28 @@ def test_a_creation_above_a_counted_domain_is_host_work(runner):
 # ---------------------------------------------------------------------------
 
 
-def test_the_predicate_promotes_a_parameter_and_not_a_literal():
-    """`params` is what separates the two, which is why it is a required argument."""
+def test_the_predicate_is_positional():
+    """A top-level `for` is the dispatch whatever its count says; a gid body has none."""
     import ast
 
-    from pygpgpu.kernel.translator.dispatch_domain import _is_magic_loop_stmt
+    from pygpgpu.kernel.translator.dispatch_domain import (_dispatch_indexes,
+                                                           _is_gid_style)
 
-    counted = ast.parse("for i in range(n):\n    pass\n").body[0]
-    literal = ast.parse("for i in range(8):\n    pass\n").body[0]
-    stepped = ast.parse("for i in range(0, n, 2):\n    pass\n").body[0]
-    shape = ast.parse("for i in range(x.shape[0]):\n    pass\n").body[0]
-    params = {"n", "x"}
-    assert _is_magic_loop_stmt(counted, params)
-    assert _is_magic_loop_stmt(shape, params)
-    assert not _is_magic_loop_stmt(literal, params)
-    assert not _is_magic_loop_stmt(stepped, params)
-    # Without the parameter set a counted loop is indistinguishable from a walk, which is
-    # exactly why no caller is allowed to omit it.
-    assert not _is_magic_loop_stmt(counted, frozenset())
+    def body_of(source: str):
+        tree = ast.parse(source)
+        return tree.body[0].body
+
+    counted = body_of("def k(n):\n    for i in range(n):\n        pass\n")
+    literal = body_of("def k(n):\n    for i in range(8):\n        pass\n")
+    stepped = body_of("def k(n):\n    for i in range(0, n, 2):\n        pass\n")
+    gid_body = body_of("def k(x):\n    lane = get_global_id(0)\n"
+                       "    for j in range(4):\n        pass\n")
+    assert _dispatch_indexes(counted) == [0]
+    assert _dispatch_indexes(literal) == [0]
+    assert _dispatch_indexes(stepped) == [0]
+    # A body that computes its own work item keeps its loops to itself.
+    assert _is_gid_style(gid_body)
+    assert _dispatch_indexes(gid_body) == []
 
 
 def test_a_counted_domain_reaches_the_generated_source():

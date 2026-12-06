@@ -15,6 +15,7 @@ from ..translator import (
     _unpack_count_message,
 )
 from ._phase_readback import deferred_arrays, deferred_view, flush_deferred
+from .dispatch_count import _dispatch_count
 
 # The generated code indexes with a 32-bit `int`: a domain beyond this count
 # overflows the flat work-item position and the bounds-guard extent (see the
@@ -89,6 +90,12 @@ class _RunLaunchMixin:
             # with no parameter index is a literal count, as in np.ndindex(2, 3).
             plan.member_index:int = 0
             for plan.pi, dim in plan.work_size_dims:
+                if dim == -5:
+                    # The extent is what `len(<the dispatch's iterator>)` answers for THIS
+                    # call: `range(x.shape[0] - 1)`, `range(0, n, 2)`, `range(8)` -- the
+                    # count of iterations, which is no single argument's value.
+                    plan.loop_extents.append(_dispatch_count(plan))
+                    continue
                 if plan.pi is None:
                     plan.loop_extents.append(dim)
                     continue

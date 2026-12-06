@@ -90,7 +90,11 @@ class ComplexMagnitude:
 @kernel
 def write_complex(holder: ComplexMagnitude):
     for i in range(1):
-        holder.value = complex(5.0, 6.0)
+        # A top-level `for` is the dispatch (see `dispatch_domain`), so the store has to
+        # name the one work item that owns it: a plain member store inside the loop is the
+        # launch-wide store every work item shares, which the translator refuses.
+        if i == 0:
+            holder.value = complex(5.0, 6.0)
 
 
 class ComplexSample:

@@ -33,7 +33,7 @@ def _carried_scalars_of(func:Callable)->List[str]:
     the scan the translator's own `_carried_scalars` performs, at module level: the names
     assigned above the magic loop, written inside it, and read after it.
     """
-    from .dispatch_domain import _is_magic_loop_stmt, _parameter_names_of
+    from .dispatch_domain import _dispatch_indexes, _magic_loop_index
     from .source_text import parse_kernel_body
 
     try:
@@ -43,10 +43,7 @@ def _carried_scalars_of(func:Callable)->List[str]:
     if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
         return []
     body:List[ast.stmt] = list(tree.body[0].body)
-    params:Set[str] = set(_parameter_names_of(func))
-    magic_index:int = next((index for index, statement in enumerate(body)
-                            if isinstance(statement, ast.For)
-                            and _is_magic_loop_stmt(statement, params)), -1)
+    magic_index:int = _magic_loop_index(body) if _dispatch_indexes(body) else -1
     if magic_index < 0:
         return []
     initialized:Dict[str, None] = {}
@@ -84,8 +81,7 @@ class _CarriedScalarsMixin:
         # Names the whole body carried that this phase initializes or writes: the read that
         # made them shared lives in a later pass, which this phase's slice no longer shows.
         hint:Set[str] = set(self.phase_carried_hint)
-        params:Set[str] = self._loop_parameter_names()
-        magic_index:int = _magic_loop_index(body, params)
+        magic_index:int = _magic_loop_index(body)
         written:Set[str] = set()
         for stmt in body[magic_index if magic_index < len(body) else len(body):]:
             for node in ast.walk(stmt):
@@ -116,7 +112,7 @@ class _CarriedScalarsMixin:
             # and the interpreter, which runs python's own arithmetic, answered 0.75.
             element_t:object = "int"
             init_stmt:Optional[ast.stmt] = next(
-                (stmt for stmt in body[:_magic_loop_index(body, params)]
+                (stmt for stmt in body[:_magic_loop_index(body)]
                  if _assigned_name_of(stmt) == name), None)
             init_value:Optional[ast.expr] = (
                 _creation_target_of(init_stmt) if init_stmt is not None else None)
@@ -159,7 +155,7 @@ class _CarriedScalarsMixin:
         The statements above the loop still run on the host -- that is where the initial
         `total = 0` comes from -- and the kernel receives the slot, not the value.
         """
-        magic_index:int = _magic_loop_index(body, self._loop_parameter_names())
+        magic_index:int = _magic_loop_index(body)
         initialized:Dict[str, ast.stmt] = {}
         for stmt in body[:magic_index]:
             name:Optional[str] = _assigned_name_of(stmt)
@@ -204,7 +200,7 @@ class _CarriedScalarsMixin:
         """
         if not names:
             return []
-        magic_index:int = _magic_loop_index(body, self._loop_parameter_names())
+        magic_index:int = _magic_loop_index(body)
         if magic_index >= len(body) or not isinstance(body[magic_index], ast.For):
             # A gid-style body has no magic loop, so there is no per-item region to check.
             return []

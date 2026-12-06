@@ -221,6 +221,10 @@ class _InitMixin:
             self.gid_param:Optional[str] = None
             self.work_size_dims:List[Tuple[str, int]] = []
             self.work_size_members:List[str] = []
+            # The compiled `len(<iterator>)` of a dispatch whose extent the host has to
+            # compute from the call's own values (`range(x.shape[0] - 1)`, `range(0, n, 2)`);
+            # None when the extent is a parameter or a literal (see `-5` in the launch).
+            self.dispatch_count_code:Optional[object] = None
             # One (array, dimension) source per dimension of the ndindex magic loop, in the
             # order the loop unpacks them (see _ndindex_extents). None for the other forms.
             self._nd_loop_extents:Optional[List[Tuple[str, int]]] = None

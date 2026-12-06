@@ -207,7 +207,7 @@ def shade(x: np.ndarray, scene: Scene) -> np.ndarray:
     return out
 ```
 
-**kernel 需要一个迭代域**来推导 work size。迭代域就是函数体自己声明的那个: 基于**形状**的魔法循环(`for i in range(x.shape[0])`; 二维/三维用 `np.ndindex`/`np.ndenumerate`)、基于**运行期计数**的魔法循环(`for i in range(n)`, `n` 是 kernel 参数——每个样本一个工作项), 或者基于 `get_global_id` 时用装饰器指明数组: `@kernel(domain="x")`。**字面量**计数(`for i in range(8)`)不是迭代域: 它表示一个工作项内部走的固定步数, 光线步进的内层循环和点积循环就是这种。一个都没有时调用会直接报错, 而不是猜测。
+**kernel 需要一个迭代域**来推导 work size, 而迭代域由**位置**决定: **顶层的 `for` 就是工作项分发**。循环遍历什么, 就决定了发射的几何形状——`range(...)`(一到三个参数: `range(count)`、`range(start, stop)`、`range(start, stop, step)`; 其中可以是任何由调用提供的值构成的表达式, 包括 kernel 参数、模块级全局变量、闭包变量, 或者 `self.width` 这样的接收者成员)、`enumerate(array)`、二维/三维的 `np.ndindex(arr.shape)` / `np.ndenumerate`, 或者 `for x in <array>`(每个元素一个工作项)。`range(...)` 迭代域的 extent 是 `len(range(...))`, 在 host 上按本次调用的值计算, 所以 `range(n - 1)`、`range(0, n, 2)`、`range(5, 0, -1)` 访问的正是 python 会遍历的那些值。如果某个循环就是想**串行走若干步**, 就把它写在工作项内部, 或者写进辅助函数: 嵌套的 `for` 永远是 walk, 因为它在单个工作项里运行。反过来, 自己计算工作项编号的函数体(`lane = get_global_id(0)`、`i = blockIdx.x * blockDim.x + threadIdx.x`)是 **gid 风格**, 它没有分发循环——它的循环归它自己, 迭代域用 `@kernel(domain="x")` 或方括号声明。一个都没有时调用会直接报错, 而不是猜测。
 
 **统一的中括号语法**指定后端、设备与 work size——所有后端一致, 顺序不限:
 

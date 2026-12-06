@@ -27,15 +27,13 @@ from typing import Dict, List, Optional, Tuple
 
 from .rebuild import block_body_lines, block_name, block_text
 
-from ..translator.dispatch_domain import _is_magic_loop_stmt
+from ..translator.dispatch_domain import _INDEX_ID_CALLS
 
 
-# The device builtins that mean "this body reads a work item of its own": a body that calls
-# one is a gid-style body, which an inline block refuses (see `_refuse_a_gid_style_body`).
-_WORK_ITEM_QUERIES: frozenset = frozenset({
-    "get_global_id", "get_local_id", "get_group_id", "get_local_size", "get_global_size",
-    "get_num_groups", "get_work_dim", "get_global_offset",
-})
+# The device builtins that mean "this body reads a work item of its own" are
+# `dispatch_domain._INDEX_ID_CALLS`: the same table decides that a body is gid-style (so it
+# has no dispatch loop) and that an inline block may not be one (it has no place to state a
+# domain outside its body). One table, because two would drift.
 
 
 class InlineBlock(Exception):
@@ -176,18 +174,14 @@ def _refuse_await_and_yield(node:ast.With)->None:
 
 
 def _magic_loops(node:ast.With)->List[ast.For]:
-    """The block's magic loops: its top-level `for i in range(<array>.shape[0])` dispatch.
+    """The block's dispatches: every top-level `for` of the block.
 
-    No parameter set is passed, and that is the correct answer here rather than an omission:
-    an inline block has no parameter list of its own. Its body reads the *enclosing* scope,
-    so a `range(n)` bound there names a local or a closure cell -- a value the source decides,
-    not a count the call hands over -- and promoting it would turn an ordinary serial loop
-    into a grid. The shape spelling (`range(out.shape[0])`) is what a block states its domain
-    with, which is also what its own error message asks for.
+    Same rule as a `@kernel` body (see `dispatch_domain`): the position decides, so the
+    block's domain is its first top-level loop and each later one is another pass. An
+    inline block never has a gid-style body -- `_refuse_a_gid_style_body` says so by name --
+    so there is no exception to apply here.
     """
-    return [statement for statement in node.body
-            if isinstance(statement, ast.For)
-            and _is_magic_loop_stmt(statement, frozenset())]
+    return [statement for statement in node.body if isinstance(statement, ast.For)]
 
 
 def _launches_a_child_kernel(node:ast.With)->bool:
@@ -221,7 +215,7 @@ def _refuse_a_gid_style_body(node:ast.With)->None:
         return
     uses_gid:bool = any(
         isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
-        and child.func.id in _WORK_ITEM_QUERIES
+        and child.func.id in _INDEX_ID_CALLS
         for child in ast.walk(node))
     if not uses_gid:
         raise SyntaxError(

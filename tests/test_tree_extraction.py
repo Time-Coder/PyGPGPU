@@ -93,32 +93,41 @@ def _loop_header(kernel_object, backend: str = "opencl") -> str:
     return ""
 
 
+# A top-level `for` is the work-item dispatch, so the serial step-loop under test sits
+# INSIDE a one-item dispatch: that is the spelling a walk has now (`dispatch_domain`), and
+# it is also what keeps `_loop_header` finding exactly one C `for` in the kernel body.
+
+
 @kernel
 def _count_down(n, out):
     """A descending loop: the step is a literal in the source."""
-    for _i in range(n, 0, -1):
-        out[0] = out[0] + 1
+    for _launch in range(1):
+        for _i in range(n, 0, -1):
+            out[0] = out[0] + 1
 
 
 @kernel
 def _count_up(n, out):
     """An ascending loop with a step above one."""
-    for _i in range(0, n, 2):
-        out[0] = out[0] + 1
+    for _launch in range(1):
+        for _i in range(0, n, 2):
+            out[0] = out[0] + 1
 
 
 @kernel
 def _count_up_explicitly(n, out):
     """A unary `+` on the step is still a constant."""
-    for _i in range(0, n, +3):
-        out[0] = out[0] + 1
+    for _launch in range(1):
+        for _i in range(0, n, +3):
+            out[0] = out[0] + 1
 
 
 @kernel
 def _count_by_a_runtime_step(n, step, out):
     """A step the device computes: there is no value for a C `for` header to carry."""
-    for _i in range(0, n, step):
-        out[0] = out[0] + 1
+    for _launch in range(1):
+        for _i in range(0, n, step):
+            out[0] = out[0] + 1
 
 
 @pytest.mark.parametrize("kernel_object, op, emitted", [
