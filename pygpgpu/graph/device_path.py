@@ -15,10 +15,11 @@ from typing import Dict, List, Optional, Set, Tuple, cast
 import numpy as np
 
 from ..image import Image
+from ..kernel.decorator.devices import DefaultDeviceEntries, _graph_target
 from .audit import _member_touches_of, written_members_of, written_params_of
 from .bindings import const_slot_value
 from .plan import GraphPlan
-from .selection import (_opencl_flat_devices,
+from .selection import (_graph_device_index, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
                         _signature_of_frozen, _signature_of_instance)
 from .warmup import _all_kernel_nodes, _array_param_set_of
@@ -50,6 +51,7 @@ class _DevicePathMixin:
     _name: str
     _params: List[str]
     _receiver_name: Optional[str]
+    _default_devices: Optional[DefaultDeviceEntries]
     _plan: Optional[GraphPlan]
     _array_flags: Optional[List[bool]]
     _executors: Dict[str, object]
@@ -303,35 +305,21 @@ class _DevicePathMixin:
         return self._plan
 
     def _probe(self) -> "Tuple[str, Optional[int]]":
-        """The bare call's backend: the first cuda/hip/opencl-graph device the probe finds."""
-        from ..kernel.decorator.devices import list_devices
-        for selector in list_devices():
-            backend: str
-            _, _, suffix = selector.partition(":")
-            if selector.startswith("cuda:"):
-                backend = "cuda"
-            elif selector.startswith("hip:"):
-                backend = "hip"
-            elif selector.startswith("opencl:"):
-                # The suffix indexes the FLAT device list across platforms
-                # (`list_devices` spells it that way); a graph records on one
-                # platform's runtime, so the probe answers the first device
-                # whose PLATFORM resolves the extension. The executor's own
-                # probe is the honest check -- a platform without
-                # cl_khr_command_buffer is skipped here, and a runtime that
-                # exports the symbol but no device carries is the platform
-                # that answers.
-                try:
-                    return "opencl", _opencl_graph_device_index(int(suffix))
-                except (ValueError, IndexError):
-                    continue
-            else:
-                continue  # metal has no graph API
-            try:
-                return backend, int(suffix)
-            except ValueError:
-                continue
-        raise ValueError(
-            "graphs run on cuda, hip or opencl (the cl_khr_command_buffer "
-            "extension), and no device of any of them is available; select "
-            "'python' for the serial interpreter run")
+        """The bare call's backend: the kernel call's own selection walk.
+
+        The walk (`devices._graph_target`) reads `config.default_device`,
+        then this graph's own `@graph(default_device=...)` list, then the
+        built-in probe order -- the same fallback chain a bracket-less
+        KERNEL call walks, with one graph-side fact applied: a graph
+        launches on cuda, hip or opencl only, so a metal entry is skipped
+        and the walk goes on, and the interpreter is answered only when a
+        list NAMES it (the no-silent-fallback policy: the oracle is serial,
+        so it is never a silent default). The device half of a named entry
+        resolves to the backend's own numbering (`_graph_device_index`).
+        """
+        backend: str
+        device_sel: Optional[str]
+        backend, device_sel = _graph_target(self._default_devices)
+        if backend == "python":
+            return "python", None
+        return backend, _graph_device_index(backend, device_sel)

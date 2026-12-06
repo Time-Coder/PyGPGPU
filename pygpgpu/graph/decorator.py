@@ -16,12 +16,16 @@
 from __future__ import annotations
 
 import inspect
+from functools import partial
 from types import CodeType, FunctionType
-from typing import Dict, List, Optional, Tuple, TYPE_CHECKING, cast
+from typing import (Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING,
+                    Union, cast, overload)
 
 from ..futures import Future
 from ..kernel import PyKernel
 from ..kernel.decorator.binding import _bind_arguments
+from ..kernel.decorator.devices import (DefaultDeviceEntries,
+                                        _parse_default_device_value)
 from .call_forms import _BoundGraphMethod, _GraphCall
 from .device_path import _DevicePathMixin
 from .warmup import _WarmupMixin
@@ -32,8 +36,28 @@ if TYPE_CHECKING:
     from ..cuda.oop.graph_exec import GraphExecCUDA
 
 
-def graph(func: FunctionType) -> GraphKernel:
-    """Decorate a function whose body is a fixed DAG of kernel launches.
+# The device setting every public spelling accepts: `default_device=` and its
+# alias `device=`.
+_GraphDeviceValue = Union[str, Sequence[str]]
+
+
+@overload
+def graph(func: FunctionType) -> GraphKernel: ...
+@overload
+def graph(func: None = None, *,
+          default_device: Optional[_GraphDeviceValue] = None,
+          device: Optional[_GraphDeviceValue] = None) -> partial: ...
+def graph(func: Optional[FunctionType] = None, *,
+          default_device: Optional[_GraphDeviceValue] = None,
+          device: Optional[_GraphDeviceValue] = None) -> object:
+    """The `@graph` decorator, and the `default_device=` spelling of it.
+
+    Called with a function it decorates (`@graph`); called with options only
+    it returns a decorator factory, exactly as `@kernel(...)` does::
+
+        @graph(default_device=["cuda", "python"])
+        def pipeline(out):
+            fill[(1, 4)](out, 2.0)
 
     Inside the body: bare calls chain in python's order (each also waits for
     everything declared before it, so a plain sequential body is a linear
@@ -43,8 +67,31 @@ def graph(func: FunctionType) -> GraphKernel:
     unrolls; a build-time-decidable `if` folds. The plan is built and audited
     once -- the audit refuses a graph whose declared edges miss an ordering
     its arrays require.
+
+    `default_device=` names what this graph's bracket-less calls run on, the
+    same selector strings `@kernel(default_device=...)` takes -- one
+    (``"cuda:0"``, a bare device name) or a list tried in order. A graph that
+    named one walks its own list and ignores the process-wide setting;
+    `g["cuda"]` / `g["python"]` still override it. `device=` is the same
+    option under a shorter name; passing both is refused. ``None`` leaves the
+    choice to `config.default_device`.
+
+    The interpreter is never chosen unless a list NAMES it -- the
+    no-silent-fallback policy unchanged: it is the oracle, serial, and a
+    racy shape the device refuses still computes there.
     """
-    return GraphKernel(func)
+    if device is not None:
+        if default_device is not None:
+            raise TypeError(
+                "@graph() takes one device setting: use `default_device=` or its "
+                "alias `device=`, not both (they mean the same thing)")
+        default_device = device
+    entries: Optional[DefaultDeviceEntries] = (
+        _parse_default_device_value(default_device, "@graph(default_device=...)")
+        or None)
+    if func is not None:
+        return GraphKernel(func, default_devices=entries)
+    return partial(GraphKernel, default_devices=entries)
 
 
 class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
@@ -57,7 +104,8 @@ class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
     -- the oracle every other backend must agree with.
     """
 
-    def __init__(self, func: FunctionType) -> None:
+    def __init__(self, func: FunctionType,
+                 default_devices: Optional[DefaultDeviceEntries] = None) -> None:
         # The receiver spellings a method graph may carry: the decorator
         # unwraps `@classmethod`/`@staticmethod` in either order (the
         # classmethod's wrapper proves the receiver is the class, a plain
@@ -120,6 +168,12 @@ class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
         self._receiver_name: Optional[str] = (raw_arg_names[0]
                                               if self._is_method else None)
         self._receiver_owner: Optional[object] = None
+        # The graph's own default-device entries (`@graph(default_device=...)`,
+        # parsed when the decorator ran): a graph that named them walks this
+        # list at call time instead of config.default_device, exactly what a
+        # kernel's own list does for its bracket-less calls. None follows the
+        # process-wide setting; a bracket on the call still overrides both.
+        self._default_devices: Optional[DefaultDeviceEntries] = default_devices
         self._plan: Optional[GraphPlan] = None
         self._array_flags: Optional[List[bool]] = None
         self._kernel_map: Dict[str, PyKernel] = {}

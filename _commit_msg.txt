@@ -1,46 +1,30 @@
-A graph node may write a receiver member (section 8.1)
+A graph call selects its backend the way a kernel call does (section 8.2)
 
-The decided contract: members were READ-ONLY through a graph (a method
-kernel that wrote self.x / self.arr[i] refused at build, a member-argument
-write refused at the plan's first build, nothing copied home); a graph now
-writes them the way a plain @kernel call does. Two pieces carry it, plus
-the value facts the audit cannot avoid:
+The decided contract: a bare graph call used to walk list_devices() for
+cuda/hip/opencl only, reading neither config.default_device nor a per-graph
+list; it now walks the kernel call's own selection path, so the same
+explicit fallback chain is available -- config.default_device =
+["cuda", "python"] makes a bare graph call try cuda and then run the oracle
+serially, exactly as it does for a kernel. The no-silent-fallback policy is
+unchanged: the interpreter is answered only when a list NAMES it.
 
-- A member write-back round in all three executors: after the launch and
-  its read-back, a written member's bytes read home -- a scalar member's
-  struct into the holder's own memory (ReceiverState.holder_view), an
-  ndarray member's buffer straight into the caller's array -- and the host
-  half (write_members_home, on the completion callback / after the blocking
-  wait) copies the holder's written scalars onto the CALL's own instance.
-  _written_members is the audit's written_members_of(plan).
-- Member data flow in the audit: a member a node writes joins the audit
-  under a ("member", name) key (a writer is also a toucher), so an
-  unordered pair refuses naming both nodes -- the array graph parameter's
-  own rule. Two facts beyond it: an ARRAY member flows device-side through
-  ONE graph-owned buffer per member NAME (shared by every kernel touching
-  it, _member_buffers), so an ordered pair answers the python oracle's
-  numbers; a SCALAR member lives inside each kernel's own packed struct, so
-  a scalar member one kernel writes that another kernel's node reads (or
-  writes) refuses at build -- the reader would see the instance's pre-call
-  value while python sees the write.
-- The touches scan reads the kernel's own body (_receiver_member_touches):
-  at plan-build time the warm-up record does not exist yet, and the body is
-  the fact. The OpenCL recording keeps the receiver state per KERNEL
-  (graph_member_state.receiver_state_route) -- a per-binding state made two
-  same-kernel nodes read different structs and the ordered pair answered 4
-  where python answered 8.
-- The member-argument write refusal (_vet_member_arguments) is gone: the
-  per-member buffer's bytes flow home, so a write through it reaches the
-  caller's array exactly as the plain path's does.
+- devices._graph_target(kernel_entries) is the walk: config.default_device,
+  then the graph's own list, then the built-in probe order. Two graph-side
+  facts apply: a probed metal entry is skipped (metal has no graph API --
+  the old probe's own rule), and the device half resolves to the backend's
+  own numbering (selection._graph_device_index: the Devices list position
+  for cuda/hip, the flat cross-platform numbering for opencl).
+- @graph carries default_device= and its alias device= (one factory
+  function with overloads, graph(func) decorates and
+  graph(default_device=...) answers a decorator factory, the same shape
+  @kernel has; passing both spellings refuses). The entries parse where the
+  decorator runs; an entry that resolves to nothing refuses at the call
+  naming the list.
+- The walk runs per call (either list may change; devices come and go),
+  and __call__, launch(), and the bound method all walk it.
 
-The graph body's own self.x = 1 still refuses (host work the plan cannot
-carry), and a non-contiguous array member refuses the write-back.
-
-Pinned by tests/test_graph_member_writes.py (write-back rounds on every
-graph backend, blocking and non-blocking, same-kernel chaining vs the
-oracle, the cross-kernel array flow, the scalar refusals) and the
-receiver pins in tests/test_graph_receiver.py, which now spell the
-write-flow contract. The CUDA executor composes _MemberWriteBackMixin,
-HIP's receiver half lives in _GraphReceiverMixin, and the OpenCL
-recording's state routes live in graph_member_state.py -- the three
-executors stay under the line ceiling. check.py green.
+Pinned by tests/test_graph_backend_selection.py (the process list, the
+ordered fall-through, the per-graph override, the alias, both-spellings
+refusal, the unusable-entry refusal at the call, the bound launch) and the
+existing graph suites, which keep passing -- a bracket still overrides.
+check.py green (ruff, ty, line budgets, Any budget, dup-defs).

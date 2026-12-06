@@ -11,7 +11,7 @@
 # beside the selection they serve.
 from __future__ import annotations
 
-from typing import List, Set, Tuple
+from typing import List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -151,3 +151,30 @@ def _opencl_device_index_for(suffix: str) -> int:
         if candidate is device:
             return index
     raise ValueError(f"opencl device '{suffix}' not found")
+
+
+def _graph_device_index(backend: str, device: Optional[str]) -> Optional[int]:
+    """The device INDEX one default-device entry's device half resolves to.
+
+    The kernel walk (`devices._graph_target`) answers the selector's own
+    spelling (``"0"``, a name substring, or None); the graph's executor
+    cache and context resolution speak indexes -- the backend's own device
+    numbering for cuda/hip, the flat cross-platform numbering for opencl.
+    None stays None (the backend's first device).
+    """
+    if device is None or not device.strip():
+        return None
+    if backend == "opencl":
+        return _opencl_device_index_for(device)
+    from ..kernel.decorator.devices import _resolve_device
+    device_obj: object = _resolve_device(backend, device)[0]
+    if backend == "cuda":
+        from ..cuda.oop.devices import Devices
+        devices: "List[object]" = list(Devices)
+    else:
+        from ..hip.oop.devices import Devices as HipDevices
+        devices = list(HipDevices)
+    for index, candidate in enumerate(devices):
+        if candidate is device_obj:
+            return index
+    raise ValueError(f"{backend} device '{device}' not found")

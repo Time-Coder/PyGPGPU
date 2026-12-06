@@ -208,10 +208,11 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
   several threads on one graph object are correct too (the executor's
   per-call launch section is serialized).
 - One graph object can be called on cuda, hip and opencl in one process.
-- A bare call probes cuda, hip and opencl only, and reads neither
-  `config.default_device` nor a per-graph list;
-  [8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
-  decides it walks the kernel's own selection path.
+- A bare call walks the kernel call's own selection path
+  (`devices._graph_target`: `config.default_device`, then the graph's own
+  `@graph(default_device=...)` list, then the built-in probe order; metal
+  entries are skipped -- a graph has no metal API, and the interpreter is
+  answered only when a list NAMES it, the no-silent-fallback policy).
 
 ## 3. `@graph`: defects
 
@@ -448,26 +449,6 @@ graph call runs on ONE device: the executor cache is keyed per
 `backend|device|signature`, so a node has no way to ask for another one, and a
 node kernel's own `@kernel(default_device=...)` is bypassed -- the graph passes
 the backend and the device to the warm-up's prepare explicitly.
-
-### 8.2 A graph call selects its backend the way a kernel call does
-
-Today: `GraphKernel.__call__`, `.launch()` and the bound form call `_probe()`
-(`device_path.py`), which walks `list_devices()` for cuda, hip and opencl only.
-It reads neither `config.default_device` nor a per-graph list, so on a machine
-with no graph device a bare call raises `ValueError("... no device of any of
-them is available; select 'python' for the serial interpreter run")` and the
-bracket (`g["python"](...)`) is the only spelling that reaches the oracle.
-Measured for contrast: `config.default_device = ["python"]` makes a bare KERNEL
-call run on the interpreter.
-
-Decided: a graph walks the SAME selection path a kernel call does
-(`devices._default_target`: `config.default_device`, then a per-object
-`default_device=` list, then the built-in probe order), so the same explicit
-fallback chain is available -- `config.default_device = ["cuda", "python"]`
-makes a bare graph call try cuda and then run the oracle serially, exactly as it
-does for a kernel. The "no silent fallback" policy is unchanged: the interpreter
-is still never chosen unless a list names it, because it is the oracle -- serial,
-`barrier()` is a no-op, and a racy shape the device refuses still computes.
 
 ### 8.3 A device selector in the body is ignored with a warning, and a work size becomes optional
 
