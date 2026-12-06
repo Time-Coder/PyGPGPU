@@ -47,7 +47,7 @@ document -- only a limit no code can lift stays recorded.
 
 | ID | Severity | Area | One line |
 |---|---|---|---|
-| G-19 | S4 | graph callees | `pipeline["cuda"][(4,)]`'s second bracket answered `TypeError: not subscriptable`; it now names "a graph has no work size of its own" and the spelling that exists |
+| G-19 | S4 | graph callees | `pipeline["cuda"][(1, 4)]`'s second bracket answered `TypeError: not subscriptable`; it now names "a graph has no work size of its own" and the spelling that exists |
 | K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
 
 ## 2. `@graph`: what a body may contain
@@ -60,9 +60,9 @@ walk does not recognize is refused at the first call, before any launch.
 
 | Statement | Status | Behaviour |
 |---|---|---|
-| `k[(n,)](a, b)` | supported | A spine node: runs after everything recorded before it |
-| `k[(blocks, threads)](a)` | supported | Same, CUDA's pair spelling on every backend |
-| `fa = k[(n,)].launch(a)` | supported | A free limb; `fa` is a token |
+| `k[(1, n)](a, b)` | supported | A spine node: runs after everything recorded before it (one block of n threads) |
+| `k[(bx, by)][(tx, ty)]`-style multi-axis pairs | supported | CUDA's pair spelling on every backend |
+| `fa = k[(1, n)].launch(a)` | supported | A free limb; `fa` is a token |
 | `fa.wait()` / `fa.result()` | supported | Every later node depends on `fa` |
 | `with fa, fb:` | supported | Nodes inside the block depend on `fa` and `fb` |
 | `for i in range(3):` | supported | Unrolled at build; bounds must be literals or module constants |
@@ -71,7 +71,7 @@ walk does not recognize is refused at the first call, before any launch.
 | `tmp = np.zeros(4, dtype=np.float32)` | supported | A plan-owned buffer, see 2.4 |
 | `return a` / `return a, b` | supported | Hands back graph parameters, see 2.5 |
 | `pass`, comments | supported | Ignored |
-| `k(a)` with no bracket | refused | The geometry is frozen; the build refuses the bracketless spelling |
+| `k(a)` with no bracket, `k[n]` / `k[(n,)]` (a bare count) | refused | The geometry is frozen: the build refuses a bracketless call, and a bracket states a CUDA launch `(blocks, threads)` -- a bare count does not say which launch |
 | `x = 1`, `x = a + b` | refused | Message names the host work the plan cannot carry |
 | `self.x = 1` | refused | Message names the receiver member store |
 | `global X` / `nonlocal X` | refused | |
@@ -99,7 +99,7 @@ walk does not recognize is refused at the first call, before any launch.
 | An AD form (`k.grad()[...]`) | refused |
 | `(k1 if DEBUG else k2)[...]` | refused |
 | `k["cuda"](...)` | refused: select the backend on the graph object |
-| `k["cuda"][(n,)](...)` | refused: the message names the backend refusal ([G-19](#g-19)) |
+| `k["cuda"][(1, n)](...)` | refused: the message names the backend refusal ([G-19](#g-19)) |
 
 A node's kernel is also refused at build when it returns a value, launches
 another kernel from device code, has more than one magic loop, carries
@@ -477,10 +477,10 @@ is still never chosen unless a list names it, because it is the oracle -- serial
 ### 8.3 A device selector in the body is ignored with a warning, and a work size becomes optional
 
 Today: a device selector in the body is REFUSED, with no warning --
-`k["cuda"](...)` ("a graph body cannot select a backend"), `k["cuda"][(n,)](...)`
-and `k["cuda"][(n,)].launch(...)` (the [G-19](#g-19) message for the top-level
+`k["cuda"](...)` ("a graph body cannot select a backend"), `k["cuda"][(1, n)](...)`
+and `k["cuda"][(1, n)].launch(...)` (the [G-19](#g-19) message for the top-level
 graph call now names "a graph has no work size of its own"; a body spelling
-still refuses as a backend selection), `k[(n,)]["cuda"](...)`. A call with no
+still refuses as a backend selection), `k[(1, n)]["cuda"](...)`. A call with no
 work-size bracket at all is refused too ("carries no work-size bracket", the
 G-12 shape).
 
@@ -509,7 +509,7 @@ Three consequences the change has to carry:
 ### 8.4 A graph may call another graph, as an inlined subgraph
 
 Today: a graph body may only call kernels, and a `@graph` callee is refused at
-build whatever the spelling -- `inner(x, out)`, `inner[(4, 256)](x, out)` and
+build whatever the spelling -- `inner(x, out)`, `inner[(16, 256)](x, out)` and
 `inner.launch(x, out)` all answer "'inner' is not a @kernel function: a graph
 body may only call kernels" (the same message a plain python function gets,
 though [2.2](#22-callees) lists the two as separate rows), `inner["python"](x, out)`
