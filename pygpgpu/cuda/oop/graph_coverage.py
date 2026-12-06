@@ -34,7 +34,13 @@ def check_call_coverage(plan: GraphPlan, values: Tuple[object, ...],
             nodes.append(node)
     for node in nodes:
         dims: object = node._coverage_dims
-        if dims is None:
+        if dims is None or node.work_sizes is None:
+            # A bracket-less node compares nothing: its geometry was derived
+            # FROM its own domain at the warm-up (section 8.3), so any
+            # "supplied < needed" answer would be a number against itself.
+            # The shape a later call carries cannot under-cover it either --
+            # the derivation read THIS call's signature, and the executor
+            # cache keys on exactly that signature.
             continue
         _node_coverage(node, dims, node._coverage_param_names,
                        node._coverage_member_names, values, instance)

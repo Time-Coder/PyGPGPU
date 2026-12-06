@@ -18,8 +18,9 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ..kernel import PyKernel
+from ..utils import detect_work_size
 from .bindings import _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
-from .coverage import _node_coverage
+from .coverage import _node_coverage, _node_domain
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
 from .vet import _positional_params
 
@@ -38,6 +39,69 @@ def _all_kernel_nodes(plan: GraphPlan) -> "List[GraphNode]":
         else:
             nodes.append(node)
     return nodes
+
+
+def resolve_auto_work_sizes(node: GraphNode, values: "Tuple[object, ...]",
+                            instance: object) -> None:
+    """Freeze the launch geometry of one node whose call spelled no bracket.
+
+    A node with NO work-size bracket derives its geometry the way a plain
+    launch does -- from its own magic loop's domain -- instead of refusing
+    (section 8.3's decided contract). The derivation reads the same facts
+    the coverage check reads: the compiled entry's launch dimensions and
+    the call's values, whose product is the domain's total. The chosen
+    shape is the plain path's own heuristic (`utils.detect_work_size` at
+    the 256-per-group budget, divisors only, so the total divides exactly),
+    and it is FROZEN on the node: a graph freezes the launch geometry per
+    instantiation, and the executor cache keys on the argument signature --
+    a differently-shaped call instantiates another executor whose warm-up
+    re-derives the shape from ITS values.
+
+    A gid-style body states its domain with the bracket alone (`work_size_dims`
+    empty): there is no loop to read an extent from, so a bracket-less call of
+    one refuses with the bracket spelling -- the same refusal the plain path
+    makes (`the work size cannot be derived`), never a buffer-shape guess.
+    A zero-length domain freezes `(1, 1)`: one work item the bounds guard
+    skips, which covers the empty domain the way any bracket does.
+    """
+    if node.work_sizes is not None:
+        if node.bracket_stated:
+            # A stated bracket is the plan's frozen fact: it never
+            # re-derives, and it is what every warm-up's coverage check
+            # compares against.
+            return
+        # A derived bracket is per-warm-up: the previous warm-up's shape is
+        # not this call's answer (the plan is shared by every executor, so a
+        # different-shaped call re-warms with its own signature). Reset and
+        # re-derive from THIS call's values.
+        node.work_sizes = None
+    dims: object = node._coverage_dims
+    entries: Optional[List[object]] = dims if isinstance(dims, list) else None
+    if not entries:
+        kernel_name: str = node.kernel.raw_func.__name__  # ty: ignore[unresolved-attribute]
+        raise ValueError(
+            f"the node launching '{kernel_name}' carries no work-size bracket and "
+            f"its body dispatches on the work-item queries (a gid-style body), so "
+            f"the geometry cannot be derived: state one "
+            f"(`{node.name}[(blocks, threads)](...)` in the graph body) or give "
+            f"the kernel a magic loop to derive it from")
+    extents: List[int] = _node_domain(
+        node, list(entries),
+        node._coverage_param_names, values, instance,
+        node._coverage_member_names)
+    total: int = 1
+    for extent in extents:
+        total *= int(extent)
+    if total <= 0:
+        node.work_sizes = (1, 1)
+        return
+    # The plain path's own heuristic, at its own per-group budget: the local
+    # size divides the total, so blocks = total // local exactly.
+    _global: Tuple[int, ...]
+    _local: Tuple[int, ...]
+    _global, _local = detect_work_size(256, (total,))
+    threads: int = int(_local[0])
+    node.work_sizes = (total // threads if threads else 1, threads or 1)
 
 
 def _created_by_name(plan: GraphPlan, name: str) -> CreatedBuffer:
@@ -176,15 +240,26 @@ class _WarmupMixin:
                 node._coverage_param_names = entry[8].get("param_names") or {}
                 node._coverage_member_names = list(
                     entry[8].get("work_size_members") or [])
-        # The coverage check runs for EVERY node, skip or warm: a bracket
-        # smaller than the loop's domain leaves part of the domain unwritten,
-        # which the plain launch refuses with its own check -- the same rule,
-        # resolved from the compiled entry's launch dimensions and the first
-        # call's values. `_coverage_dims` stays None for a node whose kernel
-        # has no launch dimensions (a gid-style body states its domain with
-        # the bracket alone).
+                # A node whose call spelled no bracket derives its geometry
+                # HERE, from its own magic loop's domain over this first
+                # call's values (section 8.3) -- the coverage facts are in
+                # hand, and the resolution is frozen per node: a stated
+                # bracket never re-derives, and a derived one is baked into
+                # the executor this warm-up precedes.
+                resolve_auto_work_sizes(node, tuple(values), instance)
+        # The coverage check runs for EVERY node with a STATED bracket, skip
+        # or warm: a bracket smaller than the loop's domain leaves part of the
+        # domain unwritten, which the plain launch refuses with its own check
+        # -- the same rule, resolved from the compiled entry's launch
+        # dimensions and the first call's values. `_coverage_dims` stays None
+        # for a node whose kernel has no launch dimensions (a gid-style body
+        # states its domain with the bracket alone; its resolution refused
+        # above). A node whose call spelled no bracket skips the check here
+        # -- its geometry was derived FROM its domain, so the check would
+        # compare a number against itself -- and the per-call invoke skips it
+        # the same way (nothing stated, nothing to compare).
         for node in _all_kernel_nodes(plan):
-            if node._coverage_dims is None:
+            if node._coverage_dims is None or node.work_sizes is None:
                 continue
             _node_coverage(node, node._coverage_dims,
                            node._coverage_param_names,

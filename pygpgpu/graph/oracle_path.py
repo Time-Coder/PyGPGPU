@@ -8,15 +8,22 @@
 # the two runners spell the blocking and the non-blocking call.
 from __future__ import annotations
 
+import warnings
 from types import CodeType, FunctionType
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 
 from ..futures import Future
 from ..kernel import PyKernel
+from .build import GraphBodySelectorWarning
 from .plan import GraphPlan
 from .python_path import compile_body, launch_body, run_body
+
+if TYPE_CHECKING:
+    # An annotation-only name: the runtime import stays lazy (the kernel
+    # decorator's proxies are host objects, and the oracle only wraps one).
+    from ..kernel.decorator.call_proxies import _KernelCall
 
 
 class _OraclePathMixin:
@@ -59,9 +66,15 @@ class _OraclePathMixin:
 
         A receiver kernel (`self.<kernel>`, a dotted key) is not here: the
         body never reads that key as a name, so the bracket travels on the
-        receiver value instead (`_python_receiver`).
+        receiver value instead (`_python_receiver`). Each bracket rides the
+        `_PythonBracket` proxy: a body's device selector (`k["cuda"](...)`)
+        is ignored with the same warning the build emits -- the oracle stays
+        the serial, device-free reference, and the selector's presence cannot
+        re-decide the backend the oracle runs on (section 8.3's consequence
+        1).
         """
-        return [self._kernel_map[name]["python"] for name in self._kernel_map
+        return [_PythonBracket(self._kernel_map[name]["python"])
+                for name in self._kernel_map
                 if name not in self._params and "." not in name]
 
     def _python_receiver(self, instance: object) -> object:
@@ -79,7 +92,7 @@ class _OraclePathMixin:
         """
         if instance is None or self._receiver_name is None:
             return instance
-        kernels: Dict[str, object] = {}
+        kernels: Dict[str, "_KernelCall"] = {}
         for name, kernel_object in self._kernel_map.items():
             if "." not in name:
                 continue
@@ -88,7 +101,7 @@ class _OraclePathMixin:
             # and the bracket rides on it: the raw kernel's own bracket would
             # ask the body to pass the receiver explicitly, which it does not.
             bound: object = kernel_object.__get__(instance)["python"]
-            kernels[attribute] = bound
+            kernels[attribute] = bound  # ty: ignore[invalid-assignment]
         if not kernels:
             return instance
         return _OracleReceiver(instance, kernels)
@@ -147,20 +160,57 @@ class _OracleReceiver:
 
     Attribute reads that are not a kernel go to the real instance, which is
     what every member read (`self.factor`, `self.data`) wants; a kernel name
-    answers its `["python"]` bracket, so `self.scale[(4,)](x, out)` runs the
-    interpreter exactly as a non-method graph's `scale[(4,)](x, out)` does.
+    answers its `["python"]` bracket wrapped in the `_PythonBracket` proxy,
+    so `self.scale[(4,)](x, out)` and `self.scale["cuda"][(4,)](x, out)` both
+    run the interpreter exactly as a non-method graph's spelling does.
     The two fields are set through `object.__setattr__` so they resolve
     normally and `__getattr__` is only ever asked for a body name.
     """
 
     _instance: object
-    _kernels: Dict[str, object]
+    _kernels: Dict[str, "_KernelCall"]
 
-    def __init__(self, instance: object, kernels: Dict[str, object]) -> None:
+    def __init__(self, instance: object,
+                 kernels: Dict[str, "_KernelCall"]) -> None:
         object.__setattr__(self, "_instance", instance)
         object.__setattr__(self, "_kernels", kernels)
 
     def __getattr__(self, name: str) -> object:
         if name in self._kernels:
-            return self._kernels[name]
+            return _PythonBracket(self._kernels[name])
         return getattr(self._instance, name)
+
+
+class _PythonBracket:
+    """The `["python"]` bracket an oracle body sees, selector-proof.
+
+    A `_KernelCall`'s `__getitem__` lets a later string bracket OVERRIDE the
+    backend -- the spelling a body selector is -- so a body's
+    `k["cuda"][(1, 4)](...)` would turn the oracle's serial run into a device
+    launch. The proxy absorbs every string bracket (with the same warning
+    the build emits: the selector has no effect on the oracle) and forwards
+    every work-size bracket to the wrapped call unchanged, which is what
+    keeps `k[(1, 4)](...)` reaching the interpreter with the launch shape it
+    spelled.
+    """
+
+    _call: "_KernelCall"
+
+    def __init__(self, call: "_KernelCall") -> None:
+        self._call: "_KernelCall" = call
+
+    def __getitem__(self, item: object) -> "_PythonBracket":
+        if isinstance(item, str):
+            warnings.warn(
+                f"the selector {item!r} has no effect on the python oracle: "
+                f"the oracle runs the body serially, and the device is the "
+                f"top-level call's decision -- the selector is ignored",
+                GraphBodySelectorWarning, stacklevel=1)
+            return self
+        return _PythonBracket(self._call[item])
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        return self._call(*args, **kwargs)
+
+    def launch(self, *args: object, **kwargs: object) -> object:
+        return self._call.launch(*args, **kwargs)

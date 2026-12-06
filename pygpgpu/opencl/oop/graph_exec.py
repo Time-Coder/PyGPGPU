@@ -108,7 +108,12 @@ class GraphExecOpenCL:
         """
         for node in self.plan.nodes:
             dims: object = node._coverage_dims
-            if dims is None:
+            if dims is None or node.work_sizes is None:
+                # A bracket-less node compares nothing: its geometry was
+                # derived FROM its own domain at the warm-up (section 8.3),
+                # so any "supplied < needed" answer would be a number
+                # against itself -- and the derivation read THIS call's
+                # signature, which is what the executor cache keys on.
                 continue
             _node_coverage(node, dims, node._coverage_param_names,
                            node._coverage_member_names, values, instance)

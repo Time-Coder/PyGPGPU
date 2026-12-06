@@ -11,6 +11,7 @@ import pytest
 
 from pygpgpu import graph, kernel
 from pygpgpu.graph.plan import GraphPlan
+from pygpgpu.graph.build import GraphBodySelectorWarning
 from _helpers.test_graph_core_helpers import _plan
 
 
@@ -273,12 +274,17 @@ def test_unknown_names_are_refused():
         _plan(pipeline, np.zeros(4, np.float32))
 
 
-def test_a_backend_bracket_inside_the_body_is_refused():
+def test_a_backend_bracket_inside_the_body_warns_and_ignores():
+    """A body selector is not a refusal: it is ignored with a warning (8.3).
+
+    The device is the top-level call's decision (`pipeline['cuda'](...)`);
+    the node the body recorded is the same one a bracket-less call records.
+    """
     @graph
     def pipeline(x, out):
         copy["cuda"](x, out)
 
-    with pytest.raises(SyntaxError, match="cannot select a backend"):
+    with pytest.warns(GraphBodySelectorWarning, match="'cuda'"):
         _plan(pipeline, np.zeros(4, np.float32), np.zeros(4, np.float32))
 
 

@@ -61,6 +61,7 @@ walk does not recognize is refused at the first call, before any launch.
 | Statement | Status | Behaviour |
 |---|---|---|
 | `k[(1, n)](a, b)` | supported | A spine node: runs after everything recorded before it (one block of n threads) |
+| `k(a, b)` with no bracket | supported | A legal node: the geometry is derived from its own magic loop's domain at the warm-up and frozen per instantiation -- a differently-shaped call instantiates another executor |
 | `k[(bx, by)][(tx, ty)]`-style multi-axis pairs | supported | CUDA's pair spelling on every backend |
 | `fa = k[(1, n)].launch(a)` | supported | A free limb; `fa` is a token |
 | `fa.wait()` / `fa.result()` | supported | Every later node depends on `fa` |
@@ -71,7 +72,9 @@ walk does not recognize is refused at the first call, before any launch.
 | `tmp = np.zeros(4, dtype=np.float32)` | supported | A plan-owned buffer, see 2.4 |
 | `return a` / `return a, b` | supported | Hands back graph parameters, see 2.5 |
 | `pass`, comments | supported | Ignored |
-| `k(a)` with no bracket, `k[n]` / `k[(n,)]` (a bare count) | refused | The geometry is frozen: the build refuses a bracketless call, and a bracket states a CUDA launch `(blocks, threads)` -- a bare count does not say which launch |
+| `k[n]` / `k[(n,)]` (a bare count) | refused | A bracket states a CUDA launch `(blocks, threads)` -- a bare count does not say which launch; `k(a)` with no bracket is the automatic-size spelling |
+| `k["cuda"](...)`, `k["cuda"][(1, n)](...)`, `k[(1, n)]["cuda"](...)` | supported with a warning | A body bracket naming a device selector is IGNORED (`GraphBodySelectorWarning`): the device is the top-level call's decision (`pipeline['cuda'](...)` selects), and the work-size entry beside the selector, if any, is the node's bracket -- the same classification a device-side launch applies |
+| Two work-size brackets on one call | refused | "a kernel call carries one work-size bracket" |
 | `x = 1`, `x = a + b` | refused | Message names the host work the plan cannot carry |
 | `self.x = 1` | refused | Message names the receiver member store |
 | `global X` / `nonlocal X` | refused | |
@@ -98,8 +101,8 @@ walk does not recognize is refused at the first call, before any launch.
 | Another `@graph` | refused ([8.4](#84-a-graph-may-call-another-graph-as-an-inlined-subgraph) decides it becomes an inlined subgraph) |
 | An AD form (`k.grad()[...]`) | refused |
 | `(k1 if DEBUG else k2)[...]` | refused |
-| `k["cuda"](...)` | refused: select the backend on the graph object |
-| `k["cuda"][(1, n)](...)` | refused: the message names the backend refusal ([G-19](#g-19)) |
+| `k["cuda"](...)` | supported with a warning: the selector is ignored (`GraphBodySelectorWarning`), the geometry derives from the loop's domain |
+| `k["cuda"][(1, n)](...)` | supported with a warning: the selector is ignored, the `(1, n)` entry is the bracket |
 
 A node's kernel is also refused at build when it returns a value, launches
 another kernel from device code, has more than one magic loop, carries
@@ -109,9 +112,19 @@ module global), or is fed a python object through a graph parameter -- every
 shape whose compiled signature would carry hidden device parameters the
 node's argument mapping does not bind, refused at build with its reason.
 
-A device selector in the body is refused today;
-[8.3](#83-a-device-selector-in-the-body-is-ignored-with-a-warning-and-a-work-size-becomes-optional)
-decides it is ignored with a warning instead.
+A device selector in the body is ignored with a warning
+(`GraphBodySelectorWarning`, named for the device-side launch's own
+`NestedLaunchWarning`): the oracle's `["python"]` brackets ride a proxy that
+absorbs a selector the same way, so a body selector cannot re-decide the
+backend the serial reference runs on either. A bracket-less call's geometry is
+derived at the warm-up (`resolve_auto_work_sizes`, from the compiled entry's
+launch dimensions over the call's values, `utils.detect_work_size`'s own
+heuristic at the 256-per-group budget) and frozen on the node -- the plan is
+shared by every executor, so a differently-shaped call's warm-up re-derives
+from ITS values (the executor cache keys on the argument signature). A
+gid-style body states its domain with the bracket alone, so a bracket-less
+call of one refuses with the bracket spelling; a zero-length domain freezes
+`(1, 1)`, whose bounds guard skips it.
 
 ### 2.3 Arguments of a node call
 
@@ -202,7 +215,10 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
   argument types and receiver. A module-constant argument is re-read per call
   (a literal stays frozen).
 - One executor is built per backend, device and argument signature (dtypes and
-  shapes, plus receiver member shapes; on opencl also scalar values).
+  shapes, plus receiver member shapes; on opencl also scalar values). A node
+  whose call spelled no work-size bracket derives its geometry at the warm-up
+  of THAT instantiation, so a differently-shaped call instantiates another
+  executor whose warm-up re-derives the shape from its own values (8.3).
 - `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work.
 - Sixteen `launch()` calls in flight from one thread are correct; calls from
   several threads on one graph object are correct too (the executor's
@@ -441,46 +457,14 @@ call, and everything inside that call obeys the decision.** A graph's nodes run
 on the context the graph object selected; a kernel's device-side child launch
 runs on the device that is already executing it; a bracket inside a body cannot
 re-decide either, so it is ignored with a warning rather than honoured or
-refused. [8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
-is about how the top-level call resolves its device,
-[8.3](#83-a-device-selector-in-the-body-is-ignored-with-a-warning-and-a-work-size-becomes-optional)
-is about a body bracket that must not override it. One
-graph call runs on ONE device: the executor cache is keyed per
-`backend|device|signature`, so a node has no way to ask for another one, and a
-node kernel's own `@kernel(default_device=...)` is bypassed -- the graph passes
-the backend and the device to the warm-up's prepare explicitly.
-
-### 8.3 A device selector in the body is ignored with a warning, and a work size becomes optional
-
-Today: a device selector in the body is REFUSED, with no warning --
-`k["cuda"](...)` ("a graph body cannot select a backend"), `k["cuda"][(1, n)](...)`
-and `k["cuda"][(1, n)].launch(...)` (the [G-19](#g-19) message for the top-level
-graph call now names "a graph has no work size of its own"; a body spelling
-still refuses as a backend selection), `k[(1, n)]["cuda"](...)`. A call with no
-work-size bracket at all is refused too ("carries no work-size bracket", the
-G-12 shape).
-
-Decided: the rule a kernel's device-side launch already applies
-(`translator/nested_launch.py`): every bracket is peeled, a STRING entry is a
-selector the plan ignores with a `warnings.warn` naming it and the graph-object
-spelling that does select, and anything else is a work size. A node with NO
-work-size bracket derives its geometry the way a plain launch does -- from its
-own magic loop's domain -- instead of refusing, so `k["cuda"](a, out)` is a
-legal node: the selector is ignored (with the warning) and the size is automatic.
-
-Three consequences the change has to carry:
-
-1. **The oracle must ignore the selector too.** `_python_kernels()` binds
-   `kernel["python"]`, a `_KernelCall` whose `__getitem__` lets a later string
-   bracket OVERRIDE the backend, so a body selector would turn the serial run
-   into a device launch unless the oracle's binding absorbs it.
-2. **A node's geometry is still frozen per instantiation.** An automatic size is
-   derived at the plan's first build from that call's shapes (the executor cache
-   already keys on the argument signature), and the existing bracket-vs-domain
-   coverage check keeps guarding a STATED bracket.
-3. **A doubled work-size bracket still refuses** ("a kernel call carries one
-   work-size bracket"), now with the selector entries classified rather than
-   counted as work sizes.
+refused ([8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
+decided how the top-level call resolves its device; 8.3 is LANDED -- the body
+bracket cannot override it, a selector inside a body is ignored with a warning
+and a node's work size is optional). One graph call runs on ONE device: the
+executor cache is keyed per `backend|device|signature`, so a node has no way to
+ask for another one, and a node kernel's own `@kernel(default_device=...)` is
+bypassed -- the graph passes the backend and the device to the warm-up's prepare
+explicitly.
 
 ### 8.4 A graph may call another graph, as an inlined subgraph
 
@@ -519,11 +503,9 @@ What the change has to carry:
    positionally or by keyword to the parent's graph parameters, build-time
    scalars, creations and receiver members -- nothing else.
 2. **Brackets.** A graph has no work size of its own (`_GraphCall` already says
-   so), so a work-size bracket on a graph callee refuses; a backend selector
-   follows
-   [8.3](#83-a-device-selector-in-the-body-is-ignored-with-a-warning-and-a-work-size-becomes-optional)
-   -- ignored with a warning, because the device is the top-level call's
-   decision.
+   so), so a work-size bracket on a graph callee refuses; a backend selector is
+   ignored with a warning (the LANDED 8.3 rule), because the device is the
+   top-level call's decision.
 3. **A subgraph's return value has nowhere to go.** A body binds only
    `name = ....launch(...)` and a parent `return` names graph parameters only, so
    either a value-returning subgraph refuses or its value must be ignorable --

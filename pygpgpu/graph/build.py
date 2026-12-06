@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import ast
+import warnings
 from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
@@ -48,6 +49,17 @@ def _literal_value(node: ast.expr) -> Optional[object]:
     # attribute is reached through getattr so the spelling stays importable.
     legacy: object = getattr(node, "n", None)
     return legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else None
+
+
+class GraphBodySelectorWarning(Warning):
+    """A body bracket named a device selector, which a graph node cannot honour.
+
+    The device is the TOP-LEVEL call's decision (`pipeline['cuda'](...)`),
+    the same rule a kernel's device-side launch applies to a body selector:
+    the plan ignores it with this warning instead of refusing or honouring
+    it, so the spelling a reader carries over from a host launch site keeps
+    working.
+    """
 
 
 def _unwrap_slice(node: ast.expr) -> ast.expr:
@@ -264,18 +276,6 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         kernel: object
         work_sizes: Optional[object]
         kernel, work_sizes, func_name = self._resolve_callee(call.func)
-        if work_sizes is None:
-            # The geometry is frozen per node: a recording with no bracket
-            # would leave the executor's dispatch unanswered, which used to
-            # surface as a device-side ValueError at the first call (G-12)
-            # while the python backend ran the body -- both refuse here now,
-            # at build, where the mistake belongs.
-            self._refuse(call,
-                         f"the call of '{func_name}' carries no work-size bracket: "
-                         f"a graph freezes the launch geometry, so every kernel "
-                         f"call in a @graph body spells one "
-                         f"(`{func_name}[(blocks, threads)](...)` or "
-                         f"`{func_name}[total](...)`)")
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
         arg_created: Dict[str, str]
@@ -298,7 +298,17 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         return index
 
     def _resolve_callee(self, func: ast.expr) -> Tuple[PyKernel, Optional[object], str]:
-        """The kernel a call names, its literal bracket (if any), and the name."""
+        """The kernel a call names, its literal bracket (if any), and the name.
+
+        The bracket classification is the one a kernel's device-side launch
+        applies (`translator/nested_launch.py`): every bracket is peeled, a
+        STRING entry is a device selector the plan ignores with a warning
+        (the device is the top-level call's decision -- a body bracket
+        cannot re-decide it), and anything else is a work size. A call with
+        no work-size bracket is a legal node: its geometry is derived from
+        its own magic loop's domain at the first call (section 8.3). Two
+        work-size entries still refuse -- a kernel call carries one.
+        """
         work_sizes: Optional[object] = None
         target: ast.expr = func
         if isinstance(target, ast.Attribute):
@@ -325,10 +335,13 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
                              f"and a kernel_import kernel cannot be a node")
             target = target.value
         if isinstance(target, ast.Subscript):
-            work_sizes = self._bracket_of(target)
+            # Every bracket the call carries, classified in ONE walk: the
+            # string entries are selectors (warned and dropped), the work
+            # entries are at most one. `_bracket_of` peels them all.
+            work_sizes = self._bracket_of(target, func)
             target = target.value
-        if isinstance(target, ast.Subscript):
-            self._refuse(func, "a kernel call carries one work-size bracket")
+            while isinstance(target, ast.Subscript):
+                target = target.value
         if isinstance(target, ast.Attribute):
             # A method graph's receiver: `self.<kernel>(...)` records a node
             # whose kernel is the owner class's method kernel, and the
@@ -357,24 +370,77 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         kernel_of: object = self._kernel_of(name, func)
         return kernel_of, work_sizes, name
 
-    def _bracket_of(self, subscript: ast.Subscript) -> object:
-        try:
-            value: object = ast.literal_eval(_unwrap_slice(subscript.slice))
-        except (ValueError, TypeError, SyntaxError):
-            self._refuse(subscript,
-                         "the work-size bracket must be a literal: a number or a "
-                         "(blocks, threads) pair")
-        if isinstance(value, str):
-            self._refuse(subscript,
-                         "a graph body cannot select a backend: select on the graph "
-                         "object (`pipeline['cuda'](...)`)")
-        if not isinstance(value, int) and not (
-                isinstance(value, tuple) and _tuple_of_ints(value)):
-            self._refuse(subscript,
-                         "the bracket names a work size: a number or a "
-                         "(blocks, threads) pair")
-        return value
+    def _bracket_of(self, subscript: ast.Subscript,
+                    call: ast.expr) -> Optional[object]:
+        """Every bracket the call carries, classified outermost-first.
 
+        The device-side launch's own rule (`translator/nested_launch.py`):
+        ALL brackets are collected -- `k["cuda"][(1, 4)](...)` subscripts
+        twice -- and classified by entry, not by the first one's shape. A
+        STRING entry is a device selector the plan ignores with a warning
+        (the device is the TOP-LEVEL call's decision,
+        `pipeline['cuda'](...)` is the spelling that selects); a work-size
+        entry is a `(blocks, threads)` pair, CUDA's spelling every backend
+        takes, of which a call carries AT MOST ONE -- a selector and a work
+        size together is exactly one work size, not a refusal, the same
+        classification the nested launch applies. A call with no work-size
+        entry at all is a legal node whose geometry the warm-up derives
+        (section 8.3).
+        """
+        entries: List[ast.expr] = []
+        probe: ast.expr = subscript
+        while isinstance(probe, ast.Subscript):
+            entries.append(probe.slice)
+            probe = probe.value
+        # Peel a `.launch` attribute sitting between the brackets and the
+        # callee (`k[(1, 4)].launch(...)`) -- it was already handled above,
+        # and its position relative to the brackets is irrelevant here.
+        selectors: List[str] = []
+        work_pairs: List[Tuple[ast.expr, object]] = []
+        for entry in entries:
+            try:
+                value: object = ast.literal_eval(_unwrap_slice(entry))
+            except (ValueError, TypeError, SyntaxError):
+                self._refuse(entry,
+                             "the work-size bracket must be a literal: a "
+                             "(blocks, threads) pair")
+            if isinstance(value, str):
+                selectors.append(value)
+                continue
+            work_pairs.append((entry, value))
+        if selectors:
+            warnings.warn(
+                f"a body bracket of a graph node names the selector "
+                f"{', '.join(repr(selector) for selector in selectors)}, which "
+                f"has no effect there: the device is the top-level call's "
+                f"decision (`{self._func.__name__}[{selectors[0]!r}](...)` is "
+                f"the spelling that selects) -- the node's work size, if this "
+                f"call meant one, is the OTHER bracket",
+                GraphBodySelectorWarning, stacklevel=1)
+        if len(work_pairs) > 1:
+            self._refuse(call,
+                         "a kernel call carries one work-size bracket")
+        if not work_pairs:
+            return None
+        entry: ast.expr = work_pairs[0][0]
+        value_of: object = work_pairs[0][1]
+        if not isinstance(value_of, int) and not (
+                isinstance(value_of, tuple) and _tuple_of_ints(value_of)):
+            self._refuse(entry,
+                         "the bracket names a work size: a (blocks, threads) "
+                         "pair")
+        if isinstance(value_of, int) or (
+                isinstance(value_of, tuple) and len(value_of) == 1):
+            # A bare item count is not a work size: `k[(1, n)]` (one block of
+            # n threads) and `None` (the automatic size) are different
+            # launches, and a bare count does not say which the caller means
+            # -- the work-size contract's own refusal, with both named.
+            self._refuse(entry,
+                         "a work-size bracket states a CUDA launch: `[(blocks, "
+                         "threads)]`, or no bracket at all for the automatic "
+                         "size -- a bare count does not say which launch the "
+                         "caller means")
+        return value_of
     def _not_a_parameter(self, node: ast.expr, name: str) -> None:
         self._binder._not_a_parameter(node, name)
 

@@ -237,30 +237,50 @@ def test_g03_a_plain_call_still_runs_the_tail(gpu_backend):
 
 
 # ---------------------------------------------------------------------------
-# G-12: a node without a work-size bracket failed on the device only
+# G-12: a node without a work-size bracket failed on the device only. The
+# section 8.3 contract relaxed it -- a bracket-less call is now a legal node
+# whose geometry the warm-up derives from its own magic loop's domain; the
+# refusal that remains is a gid-style body's, whose domain the bracket alone
+# states (pinned in tests/test_graph_optional_brackets.py).
 # ---------------------------------------------------------------------------
 
 
-def test_g12_a_bare_call_is_refused_at_build():
-    """`k(a)` inside a graph body refuses at build, on every backend."""
+def test_g12_a_bare_call_derives_its_geometry(gpu_backend):
+    """`k(a)` inside a graph body now builds: the loop's domain is the geometry.
+
+    The geometry was frozen per node, and a recording with no bracket left
+    the executor's dispatch unanswered (G-12) -- the decided contract derives
+    it the way a plain launch does, from the magic loop's own domain, and
+    freezes THAT (the executor cache keys on the argument signature, so a
+    differently-shaped call instantiates another executor).
+    """
 
     @graph
     def pipeline(out):
         fill(out)
 
-    _build_raises(pipeline, np.zeros(4, np.float32),
-                  match="carries no work-size bracket")
+    backend: str = _device(gpu_backend)
+    out: np.ndarray = np.zeros(4, np.float32)
+    pipeline[backend](out)
+    assert pipeline._plan.nodes[0].work_sizes is not None
+    total: int = pipeline._plan.nodes[0].work_sizes[0] * \
+        pipeline._plan.nodes[0].work_sizes[1]
+    assert total >= 4
+    assert np.all(out == 1.0)
 
 
-def test_g12_a_bracketless_launch_is_refused_at_build():
+def test_g12_a_bracketless_launch_derives_its_geometry(gpu_backend):
     """The `.launch` spelling carries the same rule."""
 
     @graph
     def pipeline(out):
         fill.launch(out)
 
-    _build_raises(pipeline, np.zeros(4, np.float32),
-                  match="carries no work-size bracket")
+    backend: str = _device(gpu_backend)
+    out: np.ndarray = np.zeros(4, np.float32)
+    pipeline[backend](out)
+    assert pipeline._plan.nodes[0].work_sizes is not None
+    assert np.all(out == 1.0)
 
 
 def test_g12_a_bracketed_launch_still_builds():

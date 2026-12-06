@@ -90,19 +90,21 @@ def _dispatch_of(work_sizes: Optional[object], kernel: object) -> Tuple[Tuple[in
     `blocks` work items instead of `blocks * threads`, which the histogram
     shape exposed (four groups of four ran as one group of four).
 
-    The graph freezes the launch geometry, so a node's bracket is REQUIRED --
-    the automatic-size machinery reads argument shapes per call, and a shape
-    that changed between calls would either refuse or silently launch the old
-    grid. The graph path demands the bracket be spelled in the body.
+    The graph freezes the launch geometry, so a node's bracket is RESOLVED
+    before this runs: a call that spelled one is taken verbatim, and a
+    bracket-less call was derived from its own magic loop's domain at the
+    warm-up (section 8.3) -- `None` reaching here means the resolution never
+    ran, so the refusal is the safety net that names it, never the normal
+    path's answer.
     """
     from ...utils import blocks_to_global
     if work_sizes is None:
         raise ValueError(
             f"the graph node launching '{kernel.raw_func.__name__}' carries no "
-            f"work-size bracket: a graph freezes the launch geometry, so every "
-            f"kernel call inside a @graph body spells one "
-            f"(`kernel[(blocks, threads)](...)`) or "
-            f"`kernel[total](...)` for a bare item count")
+            f"work-size bracket and its geometry was never derived: the warm-up "
+            f"that precedes the instantiation freezes every bracket-less node's "
+            f"shape, so this is a wiring error, not a caller's -- a call in a "
+            f"@graph body spells `kernel[(blocks, threads)](...)` or none at all")
     sizes: object = work_sizes
     if isinstance(sizes, int) or (isinstance(sizes, tuple) and len(sizes) == 1):
         # A bare item count: one work item per item.

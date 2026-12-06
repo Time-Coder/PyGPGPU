@@ -80,6 +80,15 @@ class GraphNode:
         self._coverage_dims: Optional[object] = None
         self._coverage_param_names: Dict[int, str] = {}
         self._coverage_member_names: List[str] = []
+        # Whether the body's call spelled its work-size bracket (None means
+        # the geometry is DERIVED per warm-up, section 8.3). The plan is one
+        # object shared by every executor, so a derived bracket cannot live
+        # on the node alone: a second call of a different shape re-warms with
+        # ITS signature, and the derivation must answer THAT shape's
+        # geometry -- which is why the resolution RESETS `work_sizes` to None
+        # before deriving, instead of skipping on a leftover from the first
+        # call. A stated bracket never re-derives.
+        self.bracket_stated: bool = work_sizes is not None
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "
