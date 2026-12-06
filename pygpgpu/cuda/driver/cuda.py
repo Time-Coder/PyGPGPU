@@ -118,14 +118,13 @@ class CUDA(metaclass=MetaCUDA):
         # A runtime the machine does not have must not fail the import: the entries are
         # bound lazily anyway (Func.__call__ loads them on first use), so a missing DLL
         # here only means "nothing to pre-bind". The error is recorded for the diagnostic
-        # and the next real driver call fails with the same OSError it always raised.
+        # (last_init_error, which the device probe and _no_runtime_message read) and the
+        # next real driver call fails with the same OSError it always raised -- nothing
+        # is printed, because the probe walks every backend on machines that never ask
+        # for this one, and a missing runtime is not a warning.
         error = pre_bind_entry_points(MetaCUDA.dll, CUInfo.func_signatures)
         if error is not None:
             MetaCUDA.last_init_error = error
-            if CUDA.print_info:
-                print(f"warning: could not pre-bind the CUDA driver "
-                      f"({type(error).__name__}: {error}); "
-                      f"calls will fail when one is made.")
 
         # preheat -- through the raw dll, NOT through Func.__call__: init itself runs on
         # the background thread, and Func waits for init, so going through Func here

@@ -369,6 +369,12 @@ class Library(metaclass=MetaLibrary):
         DLL here only means "nothing to pre-bind". The error is recorded for the
         diagnostic and the next real call fails with the same OSError it always
         raised.
+
+        The failure is RECORDED, never printed: these classes are bound for the
+        backends' own use, and a machine that never loads this library does not
+        want a warning about it -- the same contract the drivers' ``init()`` keep
+        (the probe reads ``last_init_error``, and a real call surfaces the loader's
+        own error where it is used).
         """
         try:
             for func_name, func_info in cls._signatures.items():
@@ -381,10 +387,6 @@ class Library(metaclass=MetaLibrary):
                 func_info["dll_func"] = func
         except BaseException as error:
             cls.last_init_error = error
-            if cls.print_info:
-                print(f"warning: could not pre-bind {cls._library_name} "
-                      f"({type(error).__name__}: {error}); "
-                      f"calls will fail when one is made.")
 
         # preheat -- through the raw dll, NOT through Func.__call__: the binding
         # itself may run on a background thread, and Func waits for the binding, so

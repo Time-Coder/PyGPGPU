@@ -200,16 +200,14 @@ class HIP(metaclass=MetaHIP):
         A runtime the machine does not have must not fail the import: the entries are
         bound lazily anyway (`Func.__call__` loads them on first use), so a missing DLL
         here only means "nothing to pre-bind". The error is recorded for the diagnostic
-        and every real call then re-raises what the driver itself raises -- nothing can
-        make a broken runtime look usable.
+        (last_init_error) and every real call then re-raises what the driver itself
+        raises -- nothing can make a broken runtime look usable, and nothing is printed:
+        the device probe walks this backend on machines that never ask for HIP, and a
+        missing runtime is not a warning.
         """
         error = pre_bind_entry_points(MetaHIP.dll, func_signatures)
         if error is not None:
             MetaHIP.last_init_error = error
-            if HIP.print_info:
-                print(f"warning: could not pre-bind the HIP runtime "
-                      f"({type(error).__name__}: {error}); "
-                      f"calls will fail when one is made.")
 
         # preheat -- through the raw dll, NOT through Func.__call__: init itself runs on
         # the background thread, and Func waits for init, so going through Func here

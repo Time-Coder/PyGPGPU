@@ -133,3 +133,55 @@ def test_the_mechanism_is_not_part_of_the_public_surface():
         exec(f"from {package.__name__} import *", namespace)  # noqa: S102 - the package itself
         for name in namespace:
             assert not name.startswith("_start_"), f"{name} was exported publicly"
+
+
+def test_a_missing_runtime_probes_silently():
+    """A backend the probe walks and fails to load is RECORDED, never printed.
+
+    The device probe (`_probe_backend`) imports every backend package in the probe
+    order to enumerate its devices, so a machine with only OpenCL initializes the
+    CUDA, NVRTC and HIP drivers too -- and every one of them fails at its DLL load.
+    Their `init()` used to print a `warning: could not pre-bind ...` line under
+    `print_info` (the default), so every kernel decoration on an OpenCL-only machine
+    announced three backends the script never asked for. The contract is now the one
+    OpenCL and Metal always kept: the failure lands in `last_init_error` (which the
+    probe's `_probe_failure_of` and the all-backends-absent diagnostic read) and
+    nothing is printed -- a missing runtime is a fact about the machine, not a
+    warning about the user's script.
+
+    Runs in a subprocess with the CUDA/HIP/NVRTC loads simulated, so the shape is
+    exercised on a machine that really has the runtimes too.
+    """
+    completed = _run("""
+        import ctypes
+        real = ctypes.CDLL
+
+        def fake(name, *args, **kwargs):
+            if isinstance(name, str) and any(t in name.lower() for t in
+                    ("nvcuda", "libcuda.so", "amdhip64", "libamdhip64", "nvrtc")):
+                raise OSError("simulated: " + name + " not found")
+            return real(name, *args, **kwargs)
+
+        ctypes.CDLL = fake
+
+        import pygpgpu
+        from pygpgpu.kernel.decorator.devices import _probe_backend
+
+        # The probe is what a kernel decoration and every bracket-less launch run:
+        # it walks the whole order, importing each backend package.
+        assert _probe_backend("cuda") is None
+        assert _probe_backend("hip") is None
+
+        from pygpgpu.cuda.driver.cuda import MetaCUDA
+        from pygpgpu.cuda.driver.nvrtc import MetaNVRTC
+        from pygpgpu.hip.driver.hip import MetaHIP
+
+        # Every failure was recorded for the diagnostic, not dropped.
+        assert MetaCUDA.last_init_error is not None, "the CUDA failure was not recorded"
+        assert MetaNVRTC.last_init_error is not None, "the NVRTC failure was not recorded"
+        assert MetaHIP.last_init_error is not None, "the HIP failure was not recorded"
+        print("RECORDED-AND-QUIET")
+    """)
+    assert "RECORDED-AND-QUIET" in completed.stdout
+    assert "warning" not in completed.stdout.lower(), (
+        f"the probe printed a load warning:\n{completed.stdout}")
