@@ -165,7 +165,12 @@ class _Recording:
         self.nodes: List[object] = []
         self.persistent: Set[int] = set()
         self.scopes: List[Set[int]] = []
-        self.tokens: Dict[str, int] = {}
+        # name -> the node indexes the token covers: ONE index for a kernel
+        # launch, the whole BLOCK for a subgraph call (`fa.wait()` and
+        # `with fa:` connect every node of the block to what follows --
+        # section 8.4). A token bound inside a branch is forgotten when the
+        # branch ends, as before.
+        self.tokens: Dict[str, List[int]] = {}
 
 
 class GraphPlan:
@@ -210,6 +215,14 @@ class GraphPlan:
         # device contents are the FIRST writer's business: no node may
         # assume the fill is there).
         self.creation_fill: Dict[str, object] = {}
+        # The per-node constant folders (G-10): a spliced subgraph node's own
+        # constant expressions were spelled in the CALLEE's scope, while the
+        # call-site constants the parent passed were spelled in the PARENT'S
+        # -- the per-call re-read folds each through the folder of the scope
+        # its expression came from, falling back to `const_folder` for a
+        # node the parent spelled itself. Keyed by node name (unique per
+        # plan, prefix-deduplicated at the splice).
+        self.const_folders: Dict[str, object] = {}
 
     def children(self) -> List[Set[int]]:
         """The edge set inverted: the direct descendants of each node."""

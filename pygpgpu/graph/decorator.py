@@ -177,6 +177,12 @@ class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
         self._plan: Optional[GraphPlan] = None
         self._array_flags: Optional[List[bool]] = None
         self._kernel_map: Dict[str, PyKernel] = {}
+        # The graphs this body calls (section 8.4): the callee names the
+        # oracle binds, each to its own `["python"]` form -- the serial
+        # reference runs the callee's body through the same proxy a kernel's
+        # bracket rides, so a body selector on a subgraph call cannot
+        # re-decide the backend.
+        self._subgraph_map: Dict[str, object] = {}
         self._body_code_obj: Optional[CodeType] = None
         self._executors: Dict[str, object] = {}
 

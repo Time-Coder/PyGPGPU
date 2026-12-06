@@ -50,10 +50,10 @@ class CreationRecorder:
     """
 
     def __init__(self, folder: LiteralFolder, param_indexes: Dict[str, int],
-                 token_names: Dict[str, int], refuse_at) -> None:
+                 token_names: Dict[str, List[int]], refuse_at) -> None:
         self._folder: LiteralFolder = folder
         self._param_indexes: Dict[str, int] = param_indexes
-        self._token_names: Dict[str, int] = token_names
+        self._token_names: Dict[str, List[int]] = token_names
         self._refuse = refuse_at
         # The walk's LIVE record: name -> the plan's CreatedBuffer, plus
         # `np.full`'s fill values. A creation recorded before a call is

@@ -16,14 +16,22 @@ import numpy as np
 
 from ..futures import Future
 from ..kernel import PyKernel
-from .build import GraphBodySelectorWarning
+from .callees import GraphBodySelectorWarning
 from .plan import GraphPlan
 from .python_path import compile_body, launch_body, run_body
 
 if TYPE_CHECKING:
-    # An annotation-only name: the runtime import stays lazy (the kernel
-    # decorator's proxies are host objects, and the oracle only wraps one).
+    # Annotation-only names: the runtime imports stay lazy (the kernel
+    # decorator's proxies are host objects, and the oracle only wraps one;
+    # the graph host object is the module `decorator` -- importing it at
+    # the top level would close a cycle through `build`).
     from ..kernel.decorator.call_proxies import _KernelCall
+
+    class _GraphInvoke:
+        """The `_invoke`-carrying host object a subgraph proxy delegates to."""
+
+        def _invoke(self, *args: object, **kwargs: object) -> object:
+            raise NotImplementedError
 
 
 class _OraclePathMixin:
@@ -37,6 +45,7 @@ class _OraclePathMixin:
     _receiver_name: Optional[str]
     _params: List[str]
     _kernel_map: Dict[str, PyKernel]
+    _subgraph_map: Dict[str, object]
     _plan: Optional[GraphPlan]
     _body_code_obj: Optional[CodeType]
     raw_func: FunctionType
@@ -57,25 +66,35 @@ class _OraclePathMixin:
         names += list(self._params)
         names += [name for name in self._kernel_map
                   if name not in self._params and "." not in name]
+        names += [name for name in self._subgraph_map
+                  if name not in self._params]
         if self._plan is not None:
             names.extend(created.name for created in self._plan.created)
         return names
 
     def _python_kernels(self) -> List[object]:
-        """Every kernel the body names directly, as its `["python"]` bracket, in name order.
+        """Every callee the body names, as its serial form, in name order.
 
         A receiver kernel (`self.<kernel>`, a dotted key) is not here: the
         body never reads that key as a name, so the bracket travels on the
-        receiver value instead (`_python_receiver`). Each bracket rides the
-        `_PythonBracket` proxy: a body's device selector (`k["cuda"](...)`)
-        is ignored with the same warning the build emits -- the oracle stays
-        the serial, device-free reference, and the selector's presence cannot
-        re-decide the backend the oracle runs on (section 8.3's consequence
-        1).
+        receiver value instead (`_python_receiver`). Each kernel bracket
+        rides the `_PythonBracket` proxy, each GRAPH callee the
+        `_PythonSubgraph` proxy: a body's device selector
+        (`k["cuda"](...)`, `inner["cuda"](...)`) is ignored with the same
+        warning the build emits -- the oracle stays the serial,
+        device-free reference, and the selector's presence cannot re-decide
+        the backend the oracle runs on (section 8.3's consequence 1, and
+        the same rule at a subgraph boundary, 8.4). The order matches
+        `_kernel_names`'s: the body's kernels, then the subgraphs.
         """
-        return [_PythonBracket(self._kernel_map[name]["python"])
-                for name in self._kernel_map
-                if name not in self._params and "." not in name]
+        kernels: List[object] = [
+            _PythonBracket(self._kernel_map[name]["python"])
+            for name in self._kernel_map
+            if name not in self._params and "." not in name]
+        kernels.extend(_PythonSubgraph(callee)
+                       for name, callee in self._subgraph_map.items()
+                       if name not in self._params)
+        return kernels
 
     def _python_receiver(self, instance: object) -> object:
         """The receiver the oracle body sees: a method kernel reaches its `["python"]` bracket.
@@ -214,3 +233,44 @@ class _PythonBracket:
 
     def launch(self, *args: object, **kwargs: object) -> object:
         return self._call.launch(*args, **kwargs)
+
+
+class _PythonSubgraph:
+    """The serial form a subgraph callee's name answers in an oracle body.
+
+    The oracle runs the PARENT's body as written, and its `inner(x, out)`
+    statement calls the callee graph -- which must run serially too, not
+    probe for a device (the oracle is the serial, device-free reference).
+    The proxy delegates to the callee's own `backend="python"` invocation,
+    whose tokens are real futures, so the parent's waits join the callee's
+    own launches. A string bracket on the callee (`inner["cuda"](x, out)`)
+    is absorbed with the same warning `_PythonBracket` spells -- the device
+    is the top-level call's decision -- and a work-size bracket refuses with
+    the build's own message (the oracle must agree with the refusal).
+    """
+
+    _sub: "_GraphInvoke"
+
+    def __init__(self, subgraph: object) -> None:
+        self._sub: "_GraphInvoke" = subgraph  # ty: ignore[invalid-assignment]
+
+    def __getitem__(self, item: object) -> "_PythonSubgraph":
+        if isinstance(item, str):
+            warnings.warn(
+                f"the selector {item!r} has no effect on the python oracle: "
+                f"the oracle runs the body serially, and the device is the "
+                f"top-level call's decision -- the selector is ignored",
+                GraphBodySelectorWarning, stacklevel=1)
+            return self
+        raise SyntaxError(
+            "the work-size bracket on a subgraph call has no spelling: a "
+            "graph has no work size of its own -- the brackets belong to the "
+            "kernel calls inside its body")
+
+    def __call__(self, *args: object, **kwargs: object) -> object:
+        return self._sub._invoke(args, kwargs, nonblocking=False,
+                                 backend="python", device=None, instance=None)
+
+    def launch(self, *args: object, **kwargs: object) -> object:
+        return self._sub._invoke(args, kwargs, nonblocking=True,
+                                 backend="python", device=None, instance=None)

@@ -64,8 +64,9 @@ walk does not recognize is refused at the first call, before any launch.
 | `k(a, b)` with no bracket | supported | A legal node: the geometry is derived from its own magic loop's domain at the warm-up and frozen per instantiation -- a differently-shaped call instantiates another executor |
 | `k[(bx, by)][(tx, ty)]`-style multi-axis pairs | supported | CUDA's pair spelling on every backend |
 | `fa = k[(1, n)].launch(a)` | supported | A free limb; `fa` is a token |
-| `fa.wait()` / `fa.result()` | supported | Every later node depends on `fa` |
-| `with fa, fb:` | supported | Nodes inside the block depend on `fa` and `fb` |
+| `fa = sub.launch(x, out)` (a graph callee) | supported | The callee's whole plan is spliced as ONE block (section 8.4): `fa` covers EVERY node of it |
+| `fa.wait()` / `fa.result()` | supported | Every later node depends on `fa` -- for a subgraph limb, on every node of its block |
+| `with fa, fb:` | supported | Nodes inside the block depend on `fa` and `fb` (for a subgraph token, on every node of its block) |
 | `for i in range(3):` | supported | Unrolled at build; bounds must be literals or module constants |
 | `if DEBUG:` (build-time value) | supported | Folded at build; only the taken branch reaches the plan |
 | `if flag:` (graph parameter) | cuda only | A conditional node; hip/opencl refuse the plan |
@@ -98,7 +99,7 @@ walk does not recognize is refused at the first call, before any launch.
 | `module.kernel` (any attribute that is not the receiver) | refused |
 | A `kernel_import` kernel, by attribute or bound to a bare name | refused |
 | A plain python function, even one that only launches kernels | refused |
-| Another `@graph` | refused ([8.4](#84-a-graph-may-call-another-graph-as-an-inlined-subgraph) decides it becomes an inlined subgraph) |
+| Another `@graph` | supported: an inlined subgraph (section 8.4) |
 | An AD form (`k.grad()[...]`) | refused |
 | `(k1 if DEBUG else k2)[...]` | refused |
 | `k["cuda"](...)` | supported with a warning: the selector is ignored (`GraphBodySelectorWarning`), the geometry derives from the loop's domain |
@@ -403,9 +404,7 @@ body that needs python's raise must check on the host.
    argument is re-read per call; a literal stays frozen.
 4. **Python helpers in a graph body.** Refused, even if the helper only
    launches kernels.
-5. **A graph calling a graph.** Refused today;
-   [8.4](#84-a-graph-may-call-another-graph-as-an-inlined-subgraph) decides a
-   graph may call a graph as an inlined subgraph.
+5. **A graph calling a graph.** Supported: an inlined subgraph (section 8.4).
 6. **Creations other than arrays.** Only `np.zeros/ones/empty/full` with
    integer sizes and a keyword dtype; no scalars, no tuple shapes
    ([2.4](#24-creations)).
@@ -442,7 +441,10 @@ calls, an `Image` beside plain arrays and scalars on cuda/opencl in one process,
 fresh images per launch and repeated launches over the same image (the binding
 retries the array/surface/texture trio on fresh arrays, which is what the
 driver's intermittent refusal asks for -- K-37), AD (gradients,
-accumulation, branches, `abs` at 0, python backend), and `inline` blocks.
+accumulation, branches, `abs` at 0, python backend), `inline` blocks, and a
+`@graph` calling another `@graph` as an inlined subgraph (the spliced plan
+answering the oracle's numbers on cuda, hip and opencl, creations and
+constants crossing the boundary, and every 8.4 refusal).
 
 ## 8. Decided changes (not implemented yet)
 
@@ -460,64 +462,90 @@ re-decide either, so it is ignored with a warning rather than honoured or
 refused ([8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
 decided how the top-level call resolves its device; 8.3 is LANDED -- the body
 bracket cannot override it, a selector inside a body is ignored with a warning
-and a node's work size is optional). One graph call runs on ONE device: the
+and a node's work size is optional; 8.4 is LANDED -- a graph body may call
+another graph, and the callee is an inlined subgraph: the callee's own plan is
+built and its nodes are spliced into the parent's plan, so a body bracket on a
+subgraph call obeys the same top-level rule). One graph call runs on ONE device: the
 executor cache is keyed per `backend|device|signature`, so a node has no way to
 ask for another one, and a node kernel's own `@kernel(default_device=...)` is
 bypassed -- the graph passes the backend and the device to the warm-up's prepare
 explicitly.
 
-### 8.4 A graph may call another graph, as an inlined subgraph
+### 8.4 A graph may call another graph, as an inlined subgraph -- LANDED
 
-Today: a graph body may only call kernels, and a `@graph` callee is refused at
-build whatever the spelling -- `inner(x, out)`, `inner[(16, 256)](x, out)` and
-`inner.launch(x, out)` all answer "'inner' is not a @kernel function: a graph
-body may only call kernels" (the same message a plain python function gets,
-though [2.2](#22-callees) lists the two as separate rows), `inner["python"](x, out)`
-answers the backend-selector refusal before the callee is even resolved, and
-`fa = inner(x, out)` answers "only `name = kernel.launch(...)` binds a launch
-token". No test pins any of these. There is no subgraph plumbing to build on
-either: the CUDA and HIP graph bindings carry kernel nodes, conditional nodes and
-instantiate only -- `cuGraphAddChildGraphNode` / `hipGraphAddChildGraphNode` are
-not bound anywhere in the package, and OpenCL's command buffer has no
-child-buffer concept.
+A graph body may call another `@graph`, and the callee is a SUBGRAPH -- a
+reusable DAG fragment, inlined at plan build. The shape is NOT a CUDA/HIP
+child-graph node (`cuGraphAddChildGraphNode` stays unbound): an opaque child
+would need a new driver binding, a sub-executor per (subgraph, signature), a
+per-call parameter route `cuGraphExecKernelNodeSetParams` does not serve, an
+audit that cannot see through the child, and an OpenCL fallback that is the
+inlined shape anyway. The inlined expansion needs none of that: the warm-up,
+the coverage check and the executor cache need no new code, because a spliced
+node is an ordinary `GraphNode`.
 
-Decided: a graph may call another graph, and the callee is a SUBGRAPH -- a
-reusable DAG fragment, not a second execution path. The shape is an INLINED
-expansion at plan build: the callee's own plan is built (recursively) and its
-nodes are spliced into the parent's plan -- argument sources remapped onto the
-parent's scope, node names prefixed, internal edges preserved, and the whole
-block joining the parent's spine (a bare call) or becoming one limb
-(`fa = sub.launch(...)`). The audit then sees the subgraph's writes as the
-parent's own, so an ordering the body never declared across the boundary is
-refused, and the warm-up, the coverage check and the executor cache need no new
-code. A CUDA/HIP child-graph NODE (`cuGraphAddChildGraphNode`) is deliberately
-NOT the shape: it would need a new driver binding, a sub-executor per
-(subgraph, signature), a per-call parameter route that
-`cuGraphExecKernelNodeSetParams` does not serve, an audit that cannot see
-through an opaque child node, and an OpenCL fallback that is the inlined shape
-anyway.
+The mechanism (`pygpgpu/graph/subgraph.py` + `subgraph_sources.py`, composed
+into the body build):
 
-What the change has to carry:
+- **Resolution.** `_resolve_callee` (now `graph/callees.py`'s mixin) answers a
+  `GraphKernel` for a graph callee, and `_record_call` dispatches on the callee
+  kind: a kernel records ONE node, a graph expands to a BLOCK.
+- **Argument sources** (`SubgraphSources`, a `("kind", payload)` pair per
+  subgraph parameter): a parent graph parameter (by index), a parent body
+  creation (by name), a receiver member (by attribute, a method graph's call
+  site), or a build-time scalar (the call site's own text, snapshotted with its
+  expression for the per-call re-read). A name the build cannot evaluate
+  refuses exactly where a kernel call site's does.
+- **The callee's plan** builds once per callee through a nested `BodyBuilder`
+  whose expansion chain carries the parent's -- a callee already on the chain
+  refuses (recursion/cycles: A -> B -> A would recurse at build, and the
+  node-edge rule does not cover a subgraph cycle). The plan is audited per
+  expansion with the array flags the sources' values decide, the same
+  first-call fact a top-level graph derives.
+- **The splice** renames every node `f"{prefix}.{sub_name}"` (the call site's
+  own deduplicated name: `inner.fill`, `inner#2.fill` for a second call site),
+  re-indexes internal edges onto the parent's node list, and gives every ENTRY
+  node (no internal parent) the call site's own outer parents (the persistent
+  set plus the `with` scopes) -- which is what orders the block against
+  everything recorded before it. The callee's own creations are adopted
+  (`inner.tmp`), renamed so the dotted prefix cannot collide with a parent
+  creation's identifier.
+- **A token covers the whole block.** `_Recording.tokens` maps a token name to
+  a LIST of node indexes: `fa = sub.launch(...)` binds every spliced node, so
+  `fa.wait()` / `fa.result()` and `with fa:` connect EVERY node of the block to
+  what follows. A bare call's EXIT nodes (the block's nodes no internal edge
+  consumes) join the persistent set, the spine's own rule. `plan.reduce()` then
+  trims the direct edges the block's internal paths imply -- the reachability,
+  and only the reachability, is the contract.
+- **Constants travel per node.** `GraphPlan.const_folders` maps a node name to
+  the folder whose scope its own constant expressions were spelled in (the
+  callee's for spliced nodes, the parent's for the parent's own), and
+  `const_slot_value` reads it: a module constant inside the callee re-reads
+  against the callee's module, a call-site constant the parent passed re-reads
+  against the parent's.
+- **The audit sees through the boundary.** A spliced node's writes are the
+  parent's own: two free limbs whose subgraphs write one array refuse with the
+  same message a parent-level pair refuses with, and a limb write the parent's
+  own node reads refuses without a `fa.wait()`.
 
-1. **Argument mapping** follows the binder: the subgraph's own parameters bind
-   positionally or by keyword to the parent's graph parameters, build-time
-   scalars, creations and receiver members -- nothing else.
-2. **Brackets.** A graph has no work size of its own (`_GraphCall` already says
-   so), so a work-size bracket on a graph callee refuses; a backend selector is
-   ignored with a warning (the LANDED 8.3 rule), because the device is the
-   top-level call's decision.
-3. **A subgraph's return value has nowhere to go.** A body binds only
-   `name = ....launch(...)` and a parent `return` names graph parameters only, so
-   either a value-returning subgraph refuses or its value must be ignorable --
-   one of the two has to be chosen rather than left to the first caller.
-4. **Tokens stay inside, and a limb becomes a BLOCK.** The subgraph's own tokens
-   cannot escape it, the way a conditional body's cannot; from the parent's side
-   `fa.wait()` / `with fa:` must connect EVERY node of the block to what follows
-   (`_Recording.parents` is a set of node indexes today, so a block is a new
-   fact for it to carry).
-5. **The oracle** binds the subgraph's name to its own `["python"]` form and
-   builds and audits its plan too -- a subgraph node must not re-decide the
-   device (the rule a receiver node's oracle now follows, G-20 fixed).
-6. **Recursion and cycles refuse.** A graph that calls itself, or A -> B -> A,
-   would recurse at build; the node-edge rule ("edges only point at earlier
-   nodes, so the spelling cannot build a cycle") does not cover a subgraph cycle.
+The refusals, each at build with its reason: a work-size bracket on a graph
+callee (a graph has no work size of its own -- the brackets belong to the
+kernel calls inside its body); a backend selector is IGNORED with the 8.3
+warning, on the build and on the oracle; a METHOD graph as callee (the receiver
+flow does not cross the boundary); a value-returning subgraph (a subgraph's
+return has nowhere to go -- write into an array parameter instead); a subplan
+carrying a runtime conditional (one expansion level of branches is what the
+executors carry); and recursion/cycles. `*args`/`**kwargs` at a subgraph call
+site refuse; every parameter its signature declares must be bound.
+
+The oracle runs the subgraph through its own serial form: `_python_kernels`
+binds each subgraph name to a `_PythonSubgraph` proxy that absorbs a string
+bracket with the same warning, refuses a work-size bracket (agreeing with the
+build), and delegates to the callee's `["python"]` invocation -- a body selector
+on a subgraph call cannot re-decide the backend the oracle runs on, and the
+token waits are real blocking joins.
+
+Pinned by `tests/test_graph_subgraph.py` (33 tests: the splice's names, argument
+remapping and internal edges; creations adopted; constants snapshotted and
+re-read; the device answering the oracle's numbers on every backend; the block
+token covering every node; the audit's cross-boundary race refusals; and every
+refusal above, on the build and on the oracle).

@@ -24,19 +24,19 @@
 from __future__ import annotations
 
 import ast
-import warnings
 from types import FunctionType
-from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
+from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple, cast
 
 from ..kernel import PyKernel
 from ..kernel.translator.source_text import (_source_first_line,
                                              parse_kernel_body)
-from .vet import _lookup_name
+from .callees import _CalleeResolveMixin
 from .arguments import ArgumentBinder
 from .branch_walk import _BranchWalkMixin
 from .creation import CreationRecorder, is_creation_call
 from .literals import LiteralFolder
 from .statement_walks import _StatementWalkMixin
+from .subgraph import SubgraphExpander, _WalkState
 from .plan import CreatedBuffer, GraphNode, GraphPlan, _Recording
 from .vet import KernelVetMixin, _function_body
 
@@ -51,29 +51,8 @@ def _literal_value(node: ast.expr) -> Optional[object]:
     return legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else None
 
 
-class GraphBodySelectorWarning(Warning):
-    """A body bracket named a device selector, which a graph node cannot honour.
-
-    The device is the TOP-LEVEL call's decision (`pipeline['cuda'](...)`),
-    the same rule a kernel's device-side launch applies to a body selector:
-    the plan ignores it with this warning instead of refusing or honouring
-    it, so the spelling a reader carries over from a host launch site keeps
-    working.
-    """
-
-
-def _unwrap_slice(node: ast.expr) -> ast.expr:
-    """The expression a subscript's slice names, unwrapping 3.7/3.8's `ast.Index`."""
-    index_class: Optional[type] = getattr(ast, "Index", None)  # 3.7/3.8 only
-    if index_class is not None and isinstance(node, index_class):
-        value: object = getattr(node, "value", None)
-        if isinstance(value, ast.expr):
-            return value
-    return node
-
-
-class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
-                KernelVetMixin):
+class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin, KernelVetMixin,
+                  _CalleeResolveMixin):
     """Walks one `@graph` function's body, refusing or recording, statement by statement.
 
     The graph object owns one builder result per function (the plan is static);
@@ -105,13 +84,16 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         return self._contexts[-1].scopes
 
     @property
-    def _tokens(self) -> Dict[str, int]:
+    def _tokens(self) -> "Dict[str, List[int]]":
         """The top context's launch tokens (a token cannot escape its body)."""
         return self._contexts[-1].tokens
 
     def __init__(self, func: FunctionType, param_names: List[str],
                  receiver_name: Optional[str] = None,
-                 receiver_owner: Optional[object] = None) -> None:
+                 receiver_owner: Optional[object] = None,
+                 expanding: Optional[Set[int]] = None,
+                 bound_values: Tuple[object, ...] = (),
+                 bound_instance: object = None) -> None:
         self._func: FunctionType = func
         self._filename: str = getattr(func.__code__, "co_filename", "")
         # The method graph's receiver facts: the receiver PARAMETER's name
@@ -157,6 +139,29 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         self._binder: ArgumentBinder = ArgumentBinder(
             self._literals, self._param_indexes, self._refuse,
             self._created_index, self._receiver_name)
+        # The subgraph expansion (section 8.4): the callees this body names
+        # (`inner` -> the GraphKernel), the plans built for them (one per
+        # callee, cached), the chain of graphs this build is expanding (a
+        # callee already on it is a cycle), and the staging the splice fills
+        # (the callee's own creations, renamed into this plan; the per-node
+        # constant folders). `build()` merges the staging into the plan.
+        self.subgraphs: Dict[str, object] = {}
+        self._subgraph_plans: Dict[int, object] = {}
+        self._subgraph_folders: Dict[str, object] = {}
+        self._spliced_creations: List[CreatedBuffer] = []
+        self._spliced_fills: Dict[str, object] = {}
+        self._expanding: Set[int] = set(expanding or ())
+        self._expander: SubgraphExpander = SubgraphExpander(
+            cast("_WalkState", self))
+        # The first call's own values and receiver: what a subgraph
+        # argument's ARRAY-NESS is derived from (the callee plan's audit
+        # reads it, the same first-call fact the parent's audit reads) and
+        # what a member source reads. None until the device path's plan
+        # build passes them; a bare `builder.build()` answers a plan whose
+        # subgraph argument arrays are decided from the sources' shapes
+        # alone (a creation's buffer, a parameter's value).
+        self._bound_values: Tuple[object, ...] = bound_values
+        self._bound_instance: object = bound_instance
 
     def build(self) -> GraphPlan:
         """The plan of the whole body: nodes in creation order, edges as declared."""
@@ -178,8 +183,10 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
         for created in self._creations.created.values():
             if isinstance(created, CreatedBuffer):
                 created_list.append(created)
-        plan.created = created_list
+        plan.created = created_list + list(self._spliced_creations)
         plan.creation_fill = dict(self._creations.fill_values)
+        plan.creation_fill.update(self._spliced_fills)
+        plan.const_folders = dict(self._subgraph_folders)
         return plan
 
     # ---------- statements ----------
@@ -268,26 +275,50 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
             self._refuse(call,
                          "a graph body's wait/result take no arguments: the edge is "
                          "the whole declaration")
-        self._persistent.add(self._tokens[token_name])
+        self._persistent.update(self._tokens[token_name])
 
     # ---------- calls ----------
     def _record_call(self, call: ast.Call, spine: bool,
-                     token: Optional[str] = None) -> int:
-        kernel: object
+                     token: Optional[str] = None) -> object:
+        """Record one call as the plan's next node(s): a kernel, or a subgraph.
+
+        A kernel callee records ONE `GraphNode` and answers its index (a
+        token binding stores `[index]`); a GRAPH callee expands to a BLOCK
+        of spliced nodes and answers the block's index list -- the token
+        covering a block connects every node of it to what follows (section
+        8.4). The two callees share the bracket classification; a work-size
+        entry on a graph callee refuses there (a graph has no work size of
+        its own), while a selector entry is ignored with the same warning
+        both spellings carry.
+        """
+        callee: object
         work_sizes: Optional[object]
-        kernel, work_sizes, func_name = self._resolve_callee(call.func)
+        callee, work_sizes, func_name = self._resolve_callee(call.func)
+        if type(callee).__name__ != "PyKernel":
+            if work_sizes is not None:
+                self._refuse(call,
+                             f"the subgraph call '{func_name}' carries a "
+                             f"work-size bracket, and a graph has no work "
+                             f"size of its own: the brackets belong to the "
+                             f"kernel calls inside its body, spelled "
+                             f"`kernel[(blocks, threads)](...)` there")
+            graph_callee: object = callee
+            return self._expander.expand(
+                call, graph_callee,  # ty: ignore[invalid-argument-type]
+                spine, token, func_name)
+        kernel_callee: PyKernel = callee  # ty: ignore[invalid-assignment]
         arg_params: Dict[str, int]
         arg_consts: Dict[str, object]
         arg_created: Dict[str, str]
         arg_params, arg_consts, arg_created, arg_members, const_exprs = \
-            self._binder.bind_site(call, kernel, func_name)
+            self._binder.bind_site(call, kernel_callee, func_name)
         parents: Set[int] = set(self._persistent)
         for scope in self._scopes:
             parents |= scope
         name: str = self._node_name(func_name)
         index: int = len(self._nodes)
-        node: GraphNode = GraphNode(name, kernel, work_sizes, arg_params, parents,
-                                    token)
+        node: GraphNode = GraphNode(name, kernel_callee, work_sizes, arg_params,
+                                    parents, token)
         node.arg_consts = arg_consts
         node.const_exprs = const_exprs
         node.arg_created = arg_created
@@ -297,150 +328,6 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
             self._persistent.add(index)
         return index
 
-    def _resolve_callee(self, func: ast.expr) -> Tuple[PyKernel, Optional[object], str]:
-        """The kernel a call names, its literal bracket (if any), and the name.
-
-        The bracket classification is the one a kernel's device-side launch
-        applies (`translator/nested_launch.py`): every bracket is peeled, a
-        STRING entry is a device selector the plan ignores with a warning
-        (the device is the top-level call's decision -- a body bracket
-        cannot re-decide it), and anything else is a work size. A call with
-        no work-size bracket is a legal node: its geometry is derived from
-        its own magic loop's domain at the first call (section 8.3). Two
-        work-size entries still refuse -- a kernel call carries one.
-        """
-        work_sizes: Optional[object] = None
-        target: ast.expr = func
-        if isinstance(target, ast.Attribute):
-            if target.attr != "launch":
-                # The attribute spelling names its own cause: an attribute of
-                # a KERNEL has no `.foo` to call (the existing message), and
-                # an attribute of anything else (a module -- the route a
-                # kernel_import wrapper reaches through) is not a @kernel
-                # function object in the body's scope at all (the G-16 row's
-                # "a graph body calls kernels by name" named neither).
-                dotted: str = _dotted_name(target)
-                base: object = target.value
-                if isinstance(base, ast.Name) \
-                        and isinstance(_lookup_name(self._func, base.id), PyKernel):
-                    self._refuse(func,
-                                 f"'.{target.attr}' is not a launch: a graph body "
-                                 f"calls kernels, optionally bracketed and with "
-                                 f"`.launch()`")
-                self._refuse(func,
-                             f"'{dotted}' is not a @kernel function in the "
-                             f"graph's scope: a graph body calls kernels by bare "
-                             f"name (a method graph's receiver reaches its own "
-                             f"through `{self._receiver_name or 'self'}.<kernel>(...)`), "
-                             f"and a kernel_import kernel cannot be a node")
-            target = target.value
-        if isinstance(target, ast.Subscript):
-            # Every bracket the call carries, classified in ONE walk: the
-            # string entries are selectors (warned and dropped), the work
-            # entries are at most one. `_bracket_of` peels them all.
-            work_sizes = self._bracket_of(target, func)
-            target = target.value
-            while isinstance(target, ast.Subscript):
-                target = target.value
-        if isinstance(target, ast.Attribute):
-            # A method graph's receiver: `self.<kernel>(...)` records a node
-            # whose kernel is the owner class's method kernel, and the
-            # receiver's members travel for it per call. The receiver name
-            # must be spelled directly (`obj.self.<kernel>` refuses -- the
-            # callee's base is the receiver PARAMETER, not an outer name).
-            if isinstance(target.value, ast.Name) \
-                    and target.value.id == self._receiver_name:
-                kernel: object = self._receiver_kernel_of(target.attr, func)
-                return kernel, work_sizes, f"{self._receiver_name}.{target.attr}"
-            # A module attribute (`module.kernel`, the spelling a
-            # kernel_import wrapper reaches through) is not a @kernel
-            # function object in the body's scope -- the refusal names
-            # that, not a generic "call kernels by name" (the G-16 row).
-            self._refuse(func,
-                         f"'{_dotted_name(target)}' is not a @kernel function "
-                         f"in the graph's scope: a graph body calls kernels by "
-                         f"bare name (a method graph's receiver reaches its own "
-                         f"through `{self._receiver_name or 'self'}.<kernel>(...)`), "
-                         f"and a kernel_import kernel cannot be a node")
-        if not isinstance(target, ast.Name):
-            self._refuse(func, "a graph body calls kernels by name")
-        name: str = target.id
-        if name in self._tokens:
-            self._refuse(func, f"'{name}' is a launch token, not a kernel")
-        kernel_of: object = self._kernel_of(name, func)
-        return kernel_of, work_sizes, name
-
-    def _bracket_of(self, subscript: ast.Subscript,
-                    call: ast.expr) -> Optional[object]:
-        """Every bracket the call carries, classified outermost-first.
-
-        The device-side launch's own rule (`translator/nested_launch.py`):
-        ALL brackets are collected -- `k["cuda"][(1, 4)](...)` subscripts
-        twice -- and classified by entry, not by the first one's shape. A
-        STRING entry is a device selector the plan ignores with a warning
-        (the device is the TOP-LEVEL call's decision,
-        `pipeline['cuda'](...)` is the spelling that selects); a work-size
-        entry is a `(blocks, threads)` pair, CUDA's spelling every backend
-        takes, of which a call carries AT MOST ONE -- a selector and a work
-        size together is exactly one work size, not a refusal, the same
-        classification the nested launch applies. A call with no work-size
-        entry at all is a legal node whose geometry the warm-up derives
-        (section 8.3).
-        """
-        entries: List[ast.expr] = []
-        probe: ast.expr = subscript
-        while isinstance(probe, ast.Subscript):
-            entries.append(probe.slice)
-            probe = probe.value
-        # Peel a `.launch` attribute sitting between the brackets and the
-        # callee (`k[(1, 4)].launch(...)`) -- it was already handled above,
-        # and its position relative to the brackets is irrelevant here.
-        selectors: List[str] = []
-        work_pairs: List[Tuple[ast.expr, object]] = []
-        for entry in entries:
-            try:
-                value: object = ast.literal_eval(_unwrap_slice(entry))
-            except (ValueError, TypeError, SyntaxError):
-                self._refuse(entry,
-                             "the work-size bracket must be a literal: a "
-                             "(blocks, threads) pair")
-            if isinstance(value, str):
-                selectors.append(value)
-                continue
-            work_pairs.append((entry, value))
-        if selectors:
-            warnings.warn(
-                f"a body bracket of a graph node names the selector "
-                f"{', '.join(repr(selector) for selector in selectors)}, which "
-                f"has no effect there: the device is the top-level call's "
-                f"decision (`{self._func.__name__}[{selectors[0]!r}](...)` is "
-                f"the spelling that selects) -- the node's work size, if this "
-                f"call meant one, is the OTHER bracket",
-                GraphBodySelectorWarning, stacklevel=1)
-        if len(work_pairs) > 1:
-            self._refuse(call,
-                         "a kernel call carries one work-size bracket")
-        if not work_pairs:
-            return None
-        entry: ast.expr = work_pairs[0][0]
-        value_of: object = work_pairs[0][1]
-        if not isinstance(value_of, int) and not (
-                isinstance(value_of, tuple) and _tuple_of_ints(value_of)):
-            self._refuse(entry,
-                         "the bracket names a work size: a (blocks, threads) "
-                         "pair")
-        if isinstance(value_of, int) or (
-                isinstance(value_of, tuple) and len(value_of) == 1):
-            # A bare item count is not a work size: `k[(1, n)]` (one block of
-            # n threads) and `None` (the automatic size) are different
-            # launches, and a bare count does not say which the caller means
-            # -- the work-size contract's own refusal, with both named.
-            self._refuse(entry,
-                         "a work-size bracket states a CUDA launch: `[(blocks, "
-                         "threads)]`, or no bracket at all for the automatic "
-                         "size -- a bare count does not say which launch the "
-                         "caller means")
-        return value_of
     def _not_a_parameter(self, node: ast.expr, name: str) -> None:
         self._binder._not_a_parameter(node, name)
 
@@ -464,26 +351,3 @@ class BodyBuilder(_StatementWalkMixin, _BranchWalkMixin,
 
 def _body_statements(func: Callable) -> List[ast.stmt]:
     return _function_body(parse_kernel_body(func))
-
-
-def _dotted_name(target: ast.Attribute) -> str:
-    """The dotted spelling one attribute chain carries (`module.kernel`)."""
-    parts: List[str] = []
-    node: ast.expr = target
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
-def _tuple_of_ints(value: tuple) -> bool:
-    """Whether a bracket is (int...) at one or two ranks -- the work-size spellings."""
-    for item in value:
-        if isinstance(item, int) and not isinstance(item, bool):
-            continue
-        if isinstance(item, tuple) and _tuple_of_ints(item):
-            continue
-        return False
-    return True

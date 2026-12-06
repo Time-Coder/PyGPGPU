@@ -136,17 +136,25 @@ def const_slot_value(node: object, name: str, frozen: object,
     A literal argument stays frozen -- python would answer the same literal
     every call, because a literal cannot change. A module constant (or
     arithmetic over one) re-folds its own expression against the defining
-    module's CURRENT globals, through the plan's build-time folder: the same
-    lookup the python oracle performs by simply running the body, which is
-    what makes the device agree with it on a changed constant. The frozen
-    snapshot answers when the re-fold cannot (the name the expression carried
-    was deleted, or the folder is absent on a plan built before the fact).
+    module's CURRENT globals, through the folder of the scope the expression
+    was spelled in: a spliced subgraph node's own expressions were spelled in
+    the CALLEE's module, the call-site constants the parent passed in the
+    PARENT'S -- `plan.const_folders[node.name]` names the callee's folder
+    when the plan carries one for this node, and `plan.const_folder` (the
+    parent's own) is the fallback. The same lookup the python oracle performs
+    by simply running the body is what makes the device agree with it on a
+    changed constant. The frozen snapshot answers when the re-fold cannot
+    (the name the expression carried was deleted, or the folder is absent on
+    a plan built before the fact).
     """
     exprs: Dict[str, object] = getattr(node, "const_exprs", None) or {}
     expr: object = exprs.get(name)
     if expr is None or plan is None:
         return frozen
-    folder: object = getattr(plan, "const_folder", None)
+    folders: Dict[str, object] = getattr(plan, "const_folders", None) or {}
+    folder: object = folders.get(getattr(node, "name", None))
+    if folder is None:
+        folder = getattr(plan, "const_folder", None)
     if folder is None:
         return frozen
     value: object = folder.literal_object(expr)  # ty: ignore[unresolved-attribute]

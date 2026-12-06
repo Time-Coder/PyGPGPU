@@ -27,7 +27,7 @@ class _StatementWalkMixin:
     _receiver_name: Optional[str]
     _literals: LiteralFolder
     _param_indexes: Dict[str, int]
-    _tokens: Dict[str, int]
+    _tokens: Dict[str, List[int]]
     # The statement recursion the `with` and `for` walks drive (the
     # builder's own `_walk_body`, declared as a callable the pattern
     # `_BranchWalkMixin` established).
@@ -87,9 +87,14 @@ class _StatementWalkMixin:
                          f"'{targets[0].id} = ...' cannot be recorded: the right "
                          f"side is host work the plan cannot carry, and only "
                          f"`name = kernel.launch(...)` binds a launch token")
-        index: int = self._record_call(call, spine=False,
-                                       token=targets[0].id)
-        self._tokens[targets[0].id] = index
+        indexes: object = self._record_call(call, spine=False,
+                                            token=targets[0].id)
+        # A kernel launch answers one node index; a subgraph call answers
+        # the BLOCK it spliced (section 8.4). Either way the token covers a
+        # list, and a wait/scope connects every node of it to what follows.
+        self._tokens[targets[0].id] = (
+            indexes if isinstance(indexes, list)
+            else [indexes])  # ty: ignore[invalid-assignment]
 
     def _walk_with(self, statement: ast.With) -> None:
         entered = set()
@@ -106,7 +111,7 @@ class _StatementWalkMixin:
                 self._refuse(statement,
                              f"'{token_name}' is not a launch token: only a name bound "
                              f"to `kernel.launch(...)` can be entered")
-            entered.add(self._tokens[token_name])
+            entered.update(self._tokens[token_name])
         self._scopes.append(entered)
         try:
             self._walk_body(statement.body)
@@ -173,8 +178,12 @@ class _StatementWalkMixin:
         raise NotImplementedError  # BodyBuilder's own; declared for `self.`
 
     def _record_call(self, call: ast.Call, spine: bool,
-                     token: Optional[str] = None) -> int:
-        raise NotImplementedError  # BodyBuilder's own; declared for `self.`
+                     token: Optional[str] = None) -> object:
+        # BodyBuilder's own; declared for `self.` The answer is the node
+        # index a kernel launch recorded (an int), or the BLOCK a subgraph
+        # call spliced (a list of indexes -- section 8.4): a token covers
+        # one or the other, and a wait/scope connects every node of it.
+        raise NotImplementedError
 
 
 def _literal_value(node: ast.expr) -> Optional[object]:

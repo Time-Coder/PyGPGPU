@@ -280,7 +280,9 @@ class _DevicePathMixin:
                                   else type(instance))
             from .build import BodyBuilder
             builder: BodyBuilder = BodyBuilder(self.raw_func, self._params,
-                                               receiver_name, receiver_owner)
+                                               receiver_name, receiver_owner,
+                                               bound_values=bound,
+                                               bound_instance=instance)
             plan: GraphPlan = builder.build()
             from .audit import audit
             # The receiver members whose value is an ndarray (the first
@@ -302,6 +304,7 @@ class _DevicePathMixin:
             self._vet_object_arguments(plan, bound, self._params)
             self._plan = plan
             self._kernel_map = dict(builder.kernels)
+            self._subgraph_map = dict(builder.subgraphs)
         return self._plan
 
     def _probe(self) -> "Tuple[str, Optional[int]]":

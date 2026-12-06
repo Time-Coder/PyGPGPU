@@ -11,7 +11,7 @@ import pytest
 
 from pygpgpu import graph, kernel
 from pygpgpu.graph.plan import GraphPlan
-from pygpgpu.graph.build import GraphBodySelectorWarning
+from pygpgpu.graph.callees import GraphBodySelectorWarning
 from _helpers.test_graph_core_helpers import _plan
 
 

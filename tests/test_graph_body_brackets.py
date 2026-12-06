@@ -21,7 +21,7 @@ import pytest
 from pygpgpu import get_global_id, graph, kernel
 from _helpers.test_graph_defects_helpers import _device
 
-from pygpgpu.graph.build import GraphBodySelectorWarning
+from pygpgpu.graph.callees import GraphBodySelectorWarning
 
 
 @kernel
