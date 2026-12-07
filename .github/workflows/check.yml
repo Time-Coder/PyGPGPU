@@ -12,12 +12,14 @@
 #
 # The matrix covers the three operating systems and two maintained Python lines:
 # - ubuntu + windows at 3.12 are the primary pair (the author's references);
-# - macOS (arm64, an M1) exists for the platform differences the other two cannot
-#   see -- the Metal-first probe order, the darwin path handling -- AND for Metal
-#   itself: `macos-14` is real Apple silicon, `MTLCreateSystemDefaultDevice` returns
-#   a device there, so `pygpgpu.metal` probes available and the Metal smoke runs
-#   against a real GPU. This is the one hosted runner where a device backend is
-#   exercised rather than skipped.
+# - macOS (arm64, Apple silicon) exists for the platform differences the other two
+#   cannot see -- the Metal-first probe order, the darwin path handling -- AND for
+#   Metal itself: `macos-15` is real Apple silicon, `MTLCreateSystemDefaultDevice`
+#   returns a device there, so `pygpgpu.metal` probes available and the Metal smoke
+#   runs against a real GPU. This is the one hosted runner where a device backend is
+#   exercised rather than skipped. (The `macos-14` label predates it: GitHub retired
+#   that runner configuration in 2026 -- "The configuration 'macos-14-arm64-us-default'
+#   is not supported" -- which cancelled both macOS jobs from run #14 onward.)
 # - 3.13 at ubuntu-only is the "newer interpreter" line: one extra cell, cheap,
 #   catching a 3.13-only stdlib change before a user does.
 # The dev extra bundles PySide6 and scikit-image for the example scripts; the tests
@@ -46,7 +48,7 @@ jobs:
             python-version: "3.12"
           # macOS on Apple silicon: the Metal-first probe order, and the one real
           # GPU device backend a hosted runner can exercise (Metal's smoke path).
-          - os: macos-14
+          - os: macos-15
             python-version: "3.12"
           # One newer-interpreter cell: the next line after the maintained pair.
           - os: ubuntu-latest
@@ -72,7 +74,7 @@ jobs:
         # the primary pair keeps one canonical verdict instead of four that can
         # drift apart across OS/toolchain builds. The suite (next step) runs
         # everywhere.
-        if: matrix.os != 'macos-14' && matrix.python-version == '3.12'
+        if: matrix.os != 'macos-15' && matrix.python-version == '3.12'
         run: python check.py
       - name: Test suite (python backend + host-side structural suites)
         run: python -m pytest tests -q
@@ -87,8 +89,8 @@ jobs:
     # whose exit code is the contract -- 0 every check passed, 1 a check ran and
     # failed, 2 no device (which on an M1 runner would itself be a regression,
     # so it fails too).
-    name: metal on apple silicon (macos-14)
-    runs-on: macos-14
+    name: metal on apple silicon (macos-15)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -128,7 +130,11 @@ jobs:
         # tree's own imports resolve -- without them ty reports 33 error-level
         # unresolved-import diagnostics (numpy alone appeared 32 times on the first
         # numpy-less probe), which fail the run exactly like a syntax error would.
-        run: python -m pip install "ruff==0.15.5" "ty==0.0.81" numpy pygf
+        # numpy is PINNED to the version the four-warning baseline was recorded
+        # against: numpy 2.5.5's stubs deprecate the ndarray.resize overload this
+        # tree calls, which turned the baseline into seven warnings (four
+        # unsupported-base plus three numpy-stub deprecated notes).
+        run: python -m pip install "ruff==0.15.5" "ty==0.0.81" "numpy==2.4.4" pygf
       - name: Static 3.7 syntax/type probe (must equal the 3.12 baseline)
         # The baseline the set must equal is WARNING-level (the four factory-pattern
         # `unsupported-base` notes), and ty exits non-zero on warnings by default --
@@ -137,18 +143,20 @@ jobs:
         # surfaces as an error and fails here.
         run: |
           python -m ty check --python-version 3.7 --exit-zero-on-warning
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.7"
       - name: Real 3.7 interpreter installs and imports the package
+        # The hosted ubuntu image moved to 26.04, whose setup-python cache no
+        # longer carries 3.7 ("The version '3.7' with architecture 'x64' was not
+        # found for Ubuntu 26.04"), so the smoke runs in the official 3.7 container
+        # instead -- the interpreter is the image's own, and the repository is
+        # mounted into it. The imports this needs are numpy, typing_extensions and
+        # pygf (pygpgpu/__init__ pulls pygf, and the --no-deps install below skips
+        # every dependency); imageio and the tree-sitter grammars are lazy imports
+        # the smoke never reaches.
         run: |
-          python -m pip install "pip<24" "setuptools<70" wheel
-          # pygf is a hard runtime import (pygpgpu/__init__ pulls it), and the
-          # --no-deps install below skips every dependency -- so it is named here
-          # beside numpy and typing_extensions. imageio and the tree-sitter
-          # grammars are NOT needed: their imports are lazy, reached only by the
-          # image paths and the backend parsers the smoke never touches.
-          python -m pip install typing_extensions numpy pygf
-          python -m pip install --no-deps --no-build-isolation -e .
-          python -c "import pygpgpu; from pygpgpu.kernel import kernel; print('3.7 import ok')"
-          python -m compileall -q pygpgpu
+          docker run --rm -v "$PWD":/src -w /src python:3.7-bullseye bash -c "
+            pip install 'pip<24' 'setuptools<70' wheel &&
+            pip install typing_extensions numpy pygf &&
+            pip install --no-deps --no-build-isolation -e . &&
+            python -c \"import pygpgpu; from pygpgpu.kernel import kernel; print('3.7 import ok')\" &&
+            python -m compileall -q pygpgpu
+          "
