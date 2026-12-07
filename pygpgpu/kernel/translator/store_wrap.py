@@ -137,6 +137,16 @@ class _StoreWrapMixin:
                     # A float source takes the direct cast: the `(long long)` hop is the
                     # float-to-64-bit conversion PoCL's runtime lacks (K-21, see the docstring).
                     wrapped = f"(({device_type})({code}))"
+                elif bits >= 32 and self._metal_syntax:
+                    # MSL has no 64-bit integer at all ("'long long' is not supported in
+                    # Metal" -- the real xcrun metal compiler, on a store the hop never
+                    # reached on the dev machines because no Apple GPU was attached).
+                    # The element's own width performs the reduction, so the hop buys
+                    # nothing even where the type exists: an int32 element wraps the same
+                    # way through the direct cast, and a negative float source takes the
+                    # unsigned route above instead. This is the same shape K-21's
+                    # float-source branch spells, extended to every source on Metal.
+                    wrapped = f"(({device_type})({code}))"
                 else:
                     wrapped = (f"(({device_type})((long long)({code})))"
                                if bits >= 32 else

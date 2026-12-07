@@ -115,9 +115,14 @@ class _PrintRecordMixin:
                 words.append(f"_r[{cursor}] = (uint)({arg});")
                 cursor += 1
             elif kind in ("i64", "u64"):
-                words.append(f"_r[{cursor}] = (uint)((unsigned long long)({arg}));")
+                # MSL spells its 64-bit type `long`/`ulong` -- there is no `long long`
+                # (the real xcrun metal compiler rejects the spelling outright). A 64-bit
+                # value's two words are its bits through `as_type<uint2>`, the same
+                # reinterpretation the double path below takes: `ulong` is 8 bytes and
+                # `uint2` is 8 bytes, and little-endian puts the low word in `.x`.
+                words.append(f"_r[{cursor}] = as_type<uint2>((ulong)({arg})).x;")
                 words.append(f"_r[{cursor + 1}] = "
-                             f"(uint)(((unsigned long long)({arg})) >> 32);")
+                             f"as_type<uint2>((ulong)({arg})).y;")
                 cursor += 2
             else:
                 words.append(f"_r[{cursor}] = as_type<uint2>((double)({arg})).x;")

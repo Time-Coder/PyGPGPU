@@ -85,7 +85,7 @@ class PythonFrame:
 _POOL_LOCK = threading.Lock()
 
 
-_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_POOL = None  # type: Optional[concurrent.futures.ThreadPoolExecutor]
 
 
 

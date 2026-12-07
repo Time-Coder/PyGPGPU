@@ -80,7 +80,11 @@ def _return_value(raw:object, dtype:"np.dtype[Any]", kind:str)->object:
     body read the record -- raised. The layout alone cannot tell the two apart; being a
     record (``dtype.fields``) can.
     """
-    global _VEC_RETURN_TYPES
+    # No `global` here, on purpose: the function only MUTATES the table
+    # (`.setdefault`/`.get`), and a module-level ANNOTATED assignment of the same
+    # name plus this declaration is a compile-time SyntaxError on 3.7 ("annotated
+    # name ... can't be global") -- the real 3.7 interpreter caught what the ty
+    # probe's 3.7 mode does not model. Mutation does not need the declaration.
     from ..structs.layout import is_record as _is_record_dtype
     if _is_record_dtype(dtype):
         # A structure slot holds a record: the caller gets the record itself, and reads its

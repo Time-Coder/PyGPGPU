@@ -24,7 +24,7 @@ DTYPE_MAP:Dict[str, str] = {
 # each stands for. The package already reads ctypes classes this way for a vector component
 # (`_c_scalar_name`), so this is the same mapping given a caller-facing name: `_c_scalar_name`
 # is the vector component's *name*, and this is the advice of what a scalar argument becomes.
-CTYPES_SCALAR_TYPES:Dict[object, str] = {}
+CTYPES_SCALAR_TYPES = {}  # type: Dict[object, str]
 
 # The python type a width is requested for, and the only names a `type_map` may carry. Two
 # names only, because these are the two python builtins whose width is chosen rather than

@@ -9,16 +9,18 @@ import numpy as np
 _C_FIELD_TYPES:Dict[object, str] = {}
 
 # Declared here (and filled on first use) because importing the driver tables eagerly would
-# load a GPU runtime at `import pygpgpu` time.
-_VEC_REGISTRY:Dict[str, object]
+# load a GPU runtime at `import pygpgpu` time. The holder is bound at import and built on
+# the first call, and it carries a type COMMENT rather than a module-level annotation on
+# purpose: this name is REBOUND under a `global` declaration, and an annotated assignment
+# of the same name plus that declaration is a compile-time SyntaxError on 3.7 ("annotated
+# name ... can't be global"). The type is Dict[str, object].
+_VEC_REGISTRY = None  # type: Optional[Dict[str, object]]
 
 def _vec_registry()->Dict[str, object]:
     """vec type name -> ctypes class (e.g. float4), built lazily."""
     global _VEC_REGISTRY
-    try:
+    if _VEC_REGISTRY is not None:
         return _VEC_REGISTRY
-    except NameError:
-        pass
     from ...opencl.driver import CLInfo
     from .. import structs
 

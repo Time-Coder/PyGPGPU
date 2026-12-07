@@ -30,12 +30,12 @@ _MACOS_DEVICE_ORDER:Tuple[str, ...] = ("metal", "cuda", "hip", "opencl")
 DEFAULT_BACKEND_ORDER:Tuple[str, ...] = (
     _MACOS_DEVICE_ORDER if sys.platform == "darwin" else _DEFAULT_DEVICE_ORDER)
 
-_probed_backend:Optional[str] = None
+_probed_backend = None  # type: Optional[str]
 # Why each probed backend failed, for the one error a machine with no GPU runtime at
 # all deserves: without it, every backend's reason was swallowed and the launch died
 # deep in _resolve_device naming only the last backend ("no opencl devices found").
 _probe_failure_of:Dict[str, str] = {}
-_probe_all_failed:bool = False
+_probe_all_failed = False  # type: bool
 
 # The parsed shape of one default-device configuration: each entry is one selector with
 # the backend and the device parts it named, None where the selector left a part open (a
@@ -44,7 +44,7 @@ DefaultDeviceEntries = List[Tuple[Optional[str], Optional[str]]]
 
 # The selector list a bracket-less call walks, installed through ``config.default_device``.
 # None means "use DEFAULT_BACKEND_ORDER".
-_default_devices:Optional[DefaultDeviceEntries] = None
+_default_devices = None  # type: Optional[DefaultDeviceEntries]
 _default_device_lock = threading.Lock()
 
 

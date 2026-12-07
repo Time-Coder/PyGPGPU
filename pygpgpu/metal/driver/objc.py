@@ -20,7 +20,7 @@ from ctypes import (CDLL, CFUNCTYPE, Structure, c_bool, c_char_p, c_double,
 
 # The path is the macOS default; a nonstandard install is reached through
 # ctypes.util.find_library, tried once when the default does not exist.
-OBJC_PATH:str = "/usr/lib/libobjc.dylib"
+OBJC_PATH = "/usr/lib/libobjc.dylib"  # type: str
 
 
 class ObjC:

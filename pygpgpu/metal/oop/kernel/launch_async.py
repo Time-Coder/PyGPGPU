@@ -57,7 +57,7 @@ _Entries = List[_Entry]
 # The workers a launch waits on when the queue pool is full. The work is one
 # queue acquisition plus an enqueue, so a few workers serve every caller, and the
 # pool is process-wide rather than per context for the same reason.
-_deferred_workers:Optional[concurrent.futures.ThreadPoolExecutor] = None
+_deferred_workers = None  # type: Optional[concurrent.futures.ThreadPoolExecutor]
 _deferred_lock:threading.Lock = threading.Lock()
 
 

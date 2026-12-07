@@ -462,9 +462,14 @@ def _host_pointer(host: object) -> c_void_p:
 
 # The worker pool a stream-starved launch queues behind (shared by both
 # backends; the continuation work is one launch, so a few workers serve every
-# graph in the process).
+# graph in the process). No annotation on purpose: this name is REBOUND inside
+# `_deferred_workers` under a `global` declaration, and a module-level ANNOTATED
+# assignment of the same name plus that declaration is a compile-time SyntaxError
+# on 3.7 ("annotated name ... can't be global") -- the real 3.7 interpreter caught
+# what the ty probe's 3.7 mode does not model. The type is object; the executor is
+# created on first use.
 
-_WORKERS: Optional[object] = None
+_WORKERS = None
 
 
 def _deferred_workers() -> object:

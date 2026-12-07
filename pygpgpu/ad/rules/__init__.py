@@ -92,7 +92,7 @@ def collect_injects()->Dict[str, object]:
     return merged
 
 
-RULES_VERSION:str = ""
+RULES_VERSION = ""  # type: str
 
 
 def seal() -> str:

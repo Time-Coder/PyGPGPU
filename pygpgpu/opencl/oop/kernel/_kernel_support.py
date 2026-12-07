@@ -72,7 +72,7 @@ def _element_dtype(content_type: object) -> object:
 
 
 
-_async_executor:Optional[concurrent.futures.ThreadPoolExecutor] = None
+_async_executor = None  # type: Optional[concurrent.futures.ThreadPoolExecutor]
 
 
 

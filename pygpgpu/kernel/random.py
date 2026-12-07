@@ -195,7 +195,7 @@ _NUMPY_SPELLINGS: Dict[str, RandomSpelling] = {
 # The callable -> spelling table, built once on first use. It is keyed by the *object*
 # `random.random` and `np.random.random` are, not by their spelling, so `import random
 # as rnd`, `from random import random` and the package path all resolve to the same draw.
-_TABLE: Optional[Dict[object, RandomSpelling]] = None
+_TABLE = None  # type: Optional[Dict[object, RandomSpelling]]
 _TABLE_LOCK: threading.Lock = threading.Lock()
 
 
@@ -310,7 +310,7 @@ def include_line(widths: Iterable[str], backend: str, directory: str) -> str:
 # successive launches draw different numbers while the whole sequence is reproducible
 # from the host generator's own seed.
 _BASE_SEEDS: Dict[str, int] = {}
-_LAUNCHES: int = 0
+_LAUNCHES = 0  # type: int
 _SEED_LOCK: threading.Lock = threading.Lock()
 
 # The step successive launch seeds are spaced by: the golden ratio's 32-bit fraction,

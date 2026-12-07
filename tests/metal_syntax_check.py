@@ -82,8 +82,14 @@ namespace metal {
 
     struct atomic_uint { unsigned value; };
     struct atomic_int { int value; };
-    enum memory_order { memory_order_relaxed, memory_order_acquire,
-                        memory_order_release, memory_order_acq_rel };
+    // MSL's atomic functions accept `memory_order_relaxed` ONLY ("For atomic operations
+    // other than atomic_thread_fence, memory_order_relaxed is the only enumeration
+    // value" -- MSL spec 6.16.1; acquire/release/acq_rel arrived with Metal 4.1 and the
+    // real xcrun metal compiler rejected the earlier `memory_order_acq_rel` emission as
+    // an undeclared identifier). The stub spells the REAL surface, so a generated source
+    // that names an order the toolchain does not declare fails this check the same way
+    // it fails on the device.
+    enum memory_order { memory_order_relaxed };
 
     // `as_type<U>(v)` reinterprets a value's bits as the type U of the same
     // size -- the record writer splits a double into two words with it. The

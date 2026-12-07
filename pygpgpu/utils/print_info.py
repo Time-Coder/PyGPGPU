@@ -22,7 +22,7 @@ _PRINT_INFO_MODULES:Tuple[str, ...] = (
 # the modules already loaded left a quiet setting at the top of a script with no effect: the
 # class did not exist yet, and it then defaulted to verbose. Each module now takes its initial
 # value from here, which is what makes the order of the two calls irrelevant.
-_PRINT_INFO_ENABLED:bool = True
+_PRINT_INFO_ENABLED = True  # type: bool
 
 
 def initial_print_info() -> bool:

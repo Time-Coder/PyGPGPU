@@ -1,11 +1,15 @@
 # The host and device classes of the vector types: the registry the packing
 # reads and the device-side class a vector is carried as.
 from __future__ import annotations
-from typing import Optional
 
 
 
-_HOST_CLASSES: Optional[dict[str, type]] = None
+# The holder is bound at import and filled on first use; it carries a type COMMENT
+# rather than a module-level annotation on purpose: this name is REBOUND under a
+# `global` declaration, and an annotated assignment of the same name plus that
+# declaration is a compile-time SyntaxError on 3.7 ("annotated name ... can't be
+# global"). The comment's names still resolve the way any annotation does.
+_HOST_CLASSES = None  # type: Optional[dict[str, type]]
 
 
 def _host_classes()->dict[str, type]:

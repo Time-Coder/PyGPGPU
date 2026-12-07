@@ -49,7 +49,7 @@ if TYPE_CHECKING:
 # was only parsing or dispatching another backend. The driver's contract is that a
 # missing runtime is recorded and surfaces at first *use*, so the handle is built
 # where it is used and only there.
-_LIB_SYSTEM:"Optional[ctypes.CDLL]" = None
+_LIB_SYSTEM = None  # type: "Optional[ctypes.CDLL]"
 
 
 def _lib_system()->"ctypes.CDLL":

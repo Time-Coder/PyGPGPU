@@ -15,7 +15,7 @@ from ..translator import (
 # when a kernel is decorated: a mapping is part of what that kernel means, so changing it
 # afterwards cannot change a kernel that already exists (its `type_map` is a snapshot, and it
 # is in its cache key). That is also what keeps `config.type_map` honest across a warm cache.
-_type_map_default:Optional[Dict[str, str]] = None
+_type_map_default = None  # type: Optional[Dict[str, str]]
 _type_map_lock = threading.Lock()
 
 

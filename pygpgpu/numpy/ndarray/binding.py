@@ -136,7 +136,7 @@ def _queue_backend(cmd_queue: object) -> str:
 
 
 # Filled in on first use by _queue_classes (see why it is lazy there).
-_QUEUE_CLASSES: Optional[Dict[type, str]] = None
+_QUEUE_CLASSES = None  # type: Optional[Dict[type, str]]
 
 
 def _queue_classes() -> Dict[type, str]:
