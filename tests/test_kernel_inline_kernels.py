@@ -223,17 +223,6 @@ def _twice(value:float)->float:
     return value + value
 
 
-def test_a_return_in_a_block_answers_through_the_as_target(backend)->None:
-    out:np.ndarray = np.zeros(4, dtype=np.float32)
-    a:np.ndarray = np.arange(4, dtype=np.float32)
-    with inline as result, kernel(default_device=backend):
-        for i in range(out.shape[0]):
-            out[i] = a[i]
-        return 42
-    _close(out, a)
-    assert result.value == 42
-
-
 # ---------------------------------------------------------------------------
 # Launching a child kernel from inside a block
 # ---------------------------------------------------------------------------

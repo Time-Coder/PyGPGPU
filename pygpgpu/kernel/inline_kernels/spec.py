@@ -20,7 +20,7 @@ Options:
 `domain=` is deliberately **not** here. An inline block states its domain with a magic loop
 in the body (`for i in range(x.shape[0])`), because the extent it iterates is already in
 scope at the launch site; a gid-style body would have to name the domain outside the body,
-and `@kernel(domain=...)` is that spelling. See `site._refuse_a_gid_style_body`.
+and `@kernel(domain=...)` is that spelling. See `refusals._refuse_a_gid_style_body`.
 """
 from __future__ import annotations
 

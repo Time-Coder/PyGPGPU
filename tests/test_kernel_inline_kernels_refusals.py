@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import inline, kernel
-from pygpgpu.kernel.inline_kernels import site
+from pygpgpu.kernel.inline_kernels import refusals
 
 
 def test_a_block_inside_a_kernel_body_is_refused()->None:
@@ -111,6 +111,59 @@ def test_inline_must_come_first()->None:
             out[0] = 1.0
 
 
+def test_a_return_in_a_block_is_refused()->None:
+    """A block's `return` would read two ways, so the block refuses it.
+
+    The block is launched when its `with` statement exits; python reading the same text as
+    ordinary code would return from the enclosing function at that statement. CPython has no
+    way for a `with` to make the enclosing function return (`__exit__` runs inside the
+    statement, and neither returning nor raising from it delivers a value to the enclosing
+    function's caller), so one statement would mean the kernel's claim AND the enclosing
+    function's return -- and the block refuses rather than pick one. The answer travels
+    through what the body writes instead: an array element, a captured object's member, or
+    a module `global`.
+    """
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with pytest.raises(SyntaxError, match="return"):
+        with inline, kernel(default_device="python"):
+            for i in range(out.shape[0]):
+                out[i] = 1.0
+            return 42
+
+
+def test_a_return_inside_the_magic_loop_is_refused()->None:
+    """The device claim spelling (`return` in the loop, first work item wins) refuses too."""
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with pytest.raises(SyntaxError, match="return"):
+        with inline, kernel(default_device="python"):
+            for i in range(out.shape[0]):
+                out[i] = float(i)
+                return i
+
+
+def test_a_bare_return_is_refused()->None:
+    """A `return` with no value would mean 'the enclosing function returns None' -- refused."""
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with pytest.raises(SyntaxError, match="return"):
+        with inline, kernel(default_device="python"):
+            for i in range(out.shape[0]):
+                out[i] = 1.0
+            return
+
+
+def test_an_as_target_on_the_inline_item_is_refused()->None:
+    """`with inline as result` bound the slot a block's `return` filled; returns are refused.
+
+    Nothing writes the slot any more, so the `as` target would always hold the same
+    placeholder -- the silent kind -- and the refusal names the channels that work.
+    """
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with pytest.raises(SyntaxError, match="binds nothing"):
+        with inline as _slot, kernel(default_device="python"):
+            for i in range(out.shape[0]):
+                out[i] = 1.0
+
+
 def test_a_nonlocal_in_a_block_is_refused()->None:
     holder:int = 0
 
@@ -140,7 +193,7 @@ def test_a_one_line_block_is_refused()->None:
                      if isinstance(n, ast.With)][-1]
     assert node.body[0].lineno == node.lineno
     with pytest.raises(SyntaxError, match="own lines"):
-        site._refuse_a_one_line_body(node)  # type: ignore[attr-defined]
+        refusals._refuse_a_one_line_body(node)  # type: ignore[attr-defined]
 
 
 def test_a_shape_domain_on_the_decorator_is_refused()->None:

@@ -44,11 +44,13 @@ Four consequences, each load-bearing:
   `inline.__exit__` for the `with inline:` alone case).
 - **The launch happens in `__exit__`, exactly once.** `InlineBlock.consumed` guards a
   re-raise; without it a body could be launched twice.
-- **The result slot is per thread and stacked.** `with inline as result, kernel(...):` binds
-  the kernel's return value. The slot cannot live on the singleton (`__enter__` returns it,
-  `__exit__` needs it) without two concurrent launches sharing one object, so it is pushed on
-  a `threading.local()` stack. `with` statements nest, so the stack is required even
-  single-threaded.
+- **There is no result slot.** A `with` has no value of its own, and a block's `return` is
+  refused (`site._refuse_a_return`): CPython has no way for `__exit__` to make the enclosing
+  function return, so a block's `return` would read two ways -- the kernel's claim, and the
+  enclosing function's return -- and the block refuses rather than pick one.
+  `with inline as result` is refused with it (`site._refuse_an_as_target`): it used to bind
+  the slot the return filled, and there is nothing left for it to hold. The answer travels
+  through what the body writes.
 - **`kernel(...)` had to become context-manager-shaped.** The overload that carries options
   returns `_KernelSpec`, which is callable (so `@kernel(domain="x")` is unchanged) *and* is a
   real context manager. Declaring `-> object` instead made `ty` reject every block with
@@ -170,7 +172,8 @@ translator error about syntax the user never wrote:
 | no magic loop, or a gid-style body | the domain has to come from the body itself; `get_global_id` reads a work item whose extent a block cannot declare. This is the one place a block is deliberately narrower than `@kernel` |
 | `domain=` on the head | the loop already states the domain; `domain=` is the decorator's spelling |
 | a one-line body | no text of its own to rebuild from |
-| `return` | a `with` has no value; answer through `with inline as result` instead |
+| `return` | the block runs as a device launch when the `with` exits, and CPython has no way for a `with` to make the enclosing function return -- python reading the same block as ordinary code would return from the enclosing function, so the statement would read two ways. The answer travels through what the body writes (an array element, a captured object's member, a module `global`) |
+| an `as` target on the `inline` item (`with inline as result`) | it used to bind the slot a block's `return` filled; returns are refused, so it would hold a placeholder nothing ever writes |
 | a top-level `break`/`continue` | they would target the caller's loop, which the block never enters; inside the block's own loop they keep their device meaning |
 | `nonlocal` | the rebuilt block is module-level, so there is no enclosing scope to write; capture a one-element array |
 | `await`/`yield` | this launch is synchronous |
@@ -180,9 +183,10 @@ translator error about syntax the user never wrote:
 
 | module | owns |
 | --- | --- |
-| `inline.py` | the `inline` singleton, its `__exit__`, the per-thread result slots |
+| `inline.py` | the `inline` singleton and its `__exit__` |
 | `spec.py` | `_KernelSpec`: the `with`-item head, the decorator half, the option refusals |
-| `site.py` | finding the `ast.With`, capture, the capture-time refusals (gid body included), the generated text |
+| `site.py` | finding the `ast.With`, capture, the capture list, the generated text |
+| `refusals.py` | the capture-time refusals (one function per spelling a block cannot carry) |
 | `rebuild.py` | the generated `def` text and the rebuilt function object |
 | `launch.py` | the per-site cache, the `PyKernel` build, the launch call |
 

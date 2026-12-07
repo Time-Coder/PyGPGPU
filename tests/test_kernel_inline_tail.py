@@ -4,8 +4,8 @@ The block is translated as a kernel body, so the statements after its last magic
 loop are the host tail -- run in the launch's own namespace, where a plain-name
 assignment binds a local the caller's frame never sees, while python reading the
 same block as ordinary code would bind it. The refusal names the spellings that
-reach the caller; a tail that carries a value-returning `return` stays allowed,
-because that return is what reads the tail's own namespace.
+reach the caller; a block's `return` is refused outright (see
+`test_kernel_inline_kernels_refusals.py`), so the tail has no second channel out.
 """
 from __future__ import annotations
 
@@ -39,19 +39,6 @@ def test_an_augmented_tail_assignment_is_refused_too()->None:
                 out[i] = 1.0
             total += 1.0
     assert total == 0.0
-
-
-def test_a_tail_that_returns_its_local_stays_allowed()->None:
-    """The return machinery owns the tail's namespace: its locals are what it reads."""
-
-    out:np.ndarray = np.zeros(4, dtype=np.float32)
-    a:np.ndarray = np.arange(4, dtype=np.float32)
-    with inline as result, kernel(default_device="python"):
-        for i in range(out.shape[0]):
-            out[i] = a[i]
-        total = 5.0
-        return total
-    assert result.value == 5.0
 
 
 def test_a_tail_element_store_still_reaches_the_caller(backend)->None:

@@ -288,22 +288,24 @@ with inline, kernel():
         out[i] = a[i] * 2.0
 ```
 
-**A `return` answers through the object `inline` binds,** because a `with` statement has no value of its own:
+**A `return` in the block is refused.** The block runs as a device launch when the `with` statement exits, and CPython has no way for a `with` to make the enclosing function return — python reading the same block as ordinary code would return from the enclosing function, so the statement would read two ways. The answer reaches your frame through what the body writes:
 
 ```python
-with inline as result, kernel():
+with inline, kernel():
     for i in range(out.shape[0]):
-        out[i] = a[i]
-    return 42                 # the same return a @kernel body writes
+        out[i] = a[i] * 2.0
+    answer[0] = a[0]          # an array element, a captured object's member, or a module `global`
 
-print(result.value)           # 42
+print(answer[0])              # the value the body wrote
 ```
+
+A launch that answers a value is a `@kernel` function's call — `with inline as result` is refused too, since the slot it bound was the return answer's carrier.
 
 **`inline` must come first.** The block is suppressed by raising from the head and catching that signal in `inline.__exit__`, so `with kernel(...), inline:` enters the head before the catcher exists — that order is refused with a message saying so. `with inline:` on its own is refused too, since there would be nothing to launch.
 
 **A block is one kernel per site.** Executing one block inside a loop builds its translation once and launches the same `PyKernel` each time, exactly as a decorated kernel does.
 
-**What the spelling cannot mean is refused before translation.** A gid-style body (`get_global_id`) or a body with no magic loop at all, a `domain=` option, a `nonlocal` (the block is translated as a kernel body, so there is no enclosing scope to write — capture a one-element array instead), a top-level `break`/`continue` (they would target the caller's loop, which the block never enters), a one-line body, and an `await`/`yield` all raise a `SyntaxError` naming the fix. A reported error inside the body points at the block's own file and line, with the real source text under the caret.
+**What the spelling cannot mean is refused before translation.** A gid-style body (`get_global_id`) or a body with no magic loop at all, a `domain=` option, a `return` (a `with` cannot make the enclosing function return, so the statement would read two ways), a `nonlocal` (the block is translated as a kernel body, so there is no enclosing scope to write — capture a one-element array instead), a top-level `break`/`continue` (they would target the caller's loop, which the block never enters), a one-line body, and an `await`/`yield` all raise a `SyntaxError` naming the fix. A reported error inside the body points at the block's own file and line, with the real source text under the caret.
 
 ## Random numbers
 

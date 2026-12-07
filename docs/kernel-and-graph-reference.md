@@ -367,7 +367,7 @@ what was observed.
 | One kernel called from 8 threads | correct on every backend and every device: each thread's output is its own |
 | One kernel called with six dtypes in turn | correct |
 | AD: `grad`, accumulation, `abs` at 0, branches, python backend | correct; a gather with repeated indices is refused by name |
-| `inline` blocks: capture, re-capture per execution, `return` via `inline as` | correct |
+| `inline` blocks: capture, re-capture per execution; a `return` in a block refused (a `with` cannot return from the enclosing function), and the `inline as` slot with it | correct |
 | An `inline` block assigning a local after its loop | refused: the tail binds a local in the launch's own namespace, not the caller's |
 
 ## 5. `@kernel`: defects

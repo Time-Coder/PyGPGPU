@@ -35,14 +35,20 @@ array itself or a shape tuple, because there is no later call to bind a name aga
 `blocks_per_grid=` / `threads_per_block=` state the work size directly, in the same
 ``(blocks, threads)`` spelling a bracket uses.
 
-**A `return` in the block answers through the object `inline` binds.** A `with` statement has
-no value of its own, so `with inline as result, kernel(...):` puts the kernel's answer on
-`result.value`.
+**A `return` in the block is refused.** The block runs as a device launch when the `with`
+statement exits, and CPython has no way for a `with` to make the enclosing function return --
+`__exit__` runs inside the statement, so neither returning nor raising from it delivers a
+value to the enclosing function's caller. A `return` written in the block would therefore
+read two ways (the kernel's claim, and the enclosing function's return), so the block refuses
+it and names the channels that work: the answer travels through what the body writes -- an
+array element, a captured object's member, or a module `global` -- and a launch that answers
+a value is a `@kernel` function's call. `with inline as result` is refused with it, because
+the slot it bound was the return answer's carrier.
 
 Both scopes are refused rather than guessed at: a `nonlocal` (the rebuilt block is
 module-level, so there is no enclosing scope to write), a top-level `break`/`continue` (they
-would target the caller's loop, which the block never enters), a one-line body, and an
-`await`/`yield`.
+would target the caller's loop, which the block never enters), a one-line body, a `return`,
+and an `await`/`yield`.
 
 The modules below hold the pieces: `inline` the singleton and its `__exit__`, `spec` the
 `kernel(...)` head, `site` the capture and the refusals, `rebuild` the generated `def`,
@@ -50,7 +56,7 @@ The modules below hold the pieces: `inline` the singleton and its `__exit__`, `s
 """
 from __future__ import annotations
 
-from .inline import INLINE, _InlineResult, inline
+from .inline import INLINE, inline
 from .spec import _KernelSpec
 
-__all__ = ["INLINE", "inline", "_InlineResult", "_KernelSpec"]
+__all__ = ["INLINE", "inline", "_KernelSpec"]

@@ -288,22 +288,24 @@ with inline, kernel():
         out[i] = a[i] * 2.0
 ```
 
-**`return` 通过 `inline` 绑定的对象传回结果,** 因为 `with` 语句本身没有值:
+**块里的 `return` 会被拒绝。** 块在 `with` 语句退出时作为设备发射运行, 而 CPython 没有任何办法让 `with` 使外层函数 return——按普通 python 阅读同一段代码, 这条 `return` 会从外层函数返回, 所以一条语句会读出两种意思。答案通过函数体写出的东西到达你的帧:
 
 ```python
-with inline as result, kernel():
+with inline, kernel():
     for i in range(out.shape[0]):
-        out[i] = a[i]
-    return 42                 # 与 @kernel 函数体里写的 return 相同
+        out[i] = a[i] * 2.0
+    answer[0] = a[0]          # 数组元素、捕获对象的成员, 或模块 `global`
 
-print(result.value)           # 42
+print(answer[0])              # 函数体写出的值
 ```
+
+要得到一个带返回值的发射, 写成 `@kernel` 函数调用——`with inline as result` 也一并被拒绝, 因为它绑定的 slot 正是原来承载 return 答案的地方。
 
 **`inline` 必须写在前面。** 压制函数体的方式是从头部抛出内部信号、由 `inline.__exit__` 捕获; 所以 `with kernel(...), inline:` 会在捕获者存在之前就进入头部——这种顺序会被拒绝并说明原因。只有 `with inline:` 也会被拒绝, 因为没有东西可发射。
 
 **一个块在一个位置只编译一个 kernel。** 在循环里执行同一个块, 只翻译一次, 之后每次发射同一个 `PyKernel`, 与装饰过的 kernel 完全一样。
 
-**这套拼写表达不了的东西在翻译之前就被拒绝。** gid 风格的函数体(`get_global_id`)或完全没有 magic loop 的函数体、`domain=` 选项、`nonlocal`(块作为 kernel 函数体翻译, 没有外层作用域可写——改用单元素数组捕获)、顶层的 `break`/`continue`(它们会指向调用者的循环, 而块根本不在那里运行)、单行函数体、`await`/`yield`, 都会抛出 `SyntaxError` 并指出改法。函数体内部报出的错误则指向块自己所在的文件和行号, 并显示真实的源码文本与插入符位置。
+**这套拼写表达不了的东西在翻译之前就被拒绝。** gid 风格的函数体(`get_global_id`)或完全没有 magic loop 的函数体、`domain=` 选项、`return`(`with` 无法让外层函数 return, 一条语句会读出两种意思)、`nonlocal`(块作为 kernel 函数体翻译, 没有外层作用域可写——改用单元素数组捕获)、顶层的 `break`/`continue`(它们会指向调用者的循环, 而块根本不在那里运行)、单行函数体、`await`/`yield`, 都会抛出 `SyntaxError` 并指出改法。函数体内部报出的错误则指向块自己所在的文件和行号, 并显示真实的源码文本与插入符位置。
 
 ## 随机数
 

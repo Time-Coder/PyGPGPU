@@ -1,5 +1,5 @@
 # Finding the block a `with inline, kernel(...)` head opened, and reading its scope.
-"""The two questions asked at capture time, before anything is translated.
+"""The capture: where the block is, what it reads, and the text it is rebuilt from.
 
 `inline` is entered before the block manager exists, so it is the manager's `__enter__` that
 records what the site is: the `ast.With` node, the caller's frame, and the caller's file.
@@ -13,10 +13,9 @@ and `def add(a, b, out)` and a block that reads `a`, `b`, `out` reach the device
 way. A module global needs no parameter, because the rebuilt function's globals dictionary
 is the module's own.
 
-Nothing here decides what the body *means*: that is the translator's job, unchanged. What
-is refused is the spellings a `with` block cannot carry -- a one-line body, a top-level
-`break`/`continue` (they would target the caller's loop), a `nonlocal` (there is no enclosing
-scope to write), and an `await`/`yield` (this launch is synchronous).
+Nothing here decides what the body *means*: that is the translator's job, unchanged. What a
+block cannot carry is refused before any of this runs -- the spellings and their reasons
+live in `refusals.py`, which `capture` walks in order.
 """
 from __future__ import annotations
 
@@ -25,15 +24,20 @@ import sys
 from types import FrameType
 from typing import Dict, List, Optional, Tuple
 
+from .refusals import (
+    _refuse_a_block_inside_a_kernel_body,
+    _refuse_a_domain_option,
+    _refuse_an_as_target,
+    _refuse_a_gid_style_body,
+    _refuse_a_nonlocal,
+    _refuse_a_one_line_body,
+    _refuse_a_return,
+    _refuse_a_tail_local_assignment,
+    _refuse_a_top_level_jump,
+    _refuse_await_and_yield,
+)
+
 from .rebuild import block_body_lines, block_name, block_text
-
-from ..translator.dispatch_domain import _INDEX_ID_CALLS
-
-
-# The device builtins that mean "this body reads a work item of its own" are
-# `dispatch_domain._INDEX_ID_CALLS`: the same table decides that a body is gid-style (so it
-# has no dispatch loop) and that an inline block may not be one (it has no place to state a
-# domain outside its body). One table, because two would drift.
 
 
 class InlineBlock(Exception):
@@ -120,169 +124,6 @@ def _find_with(frame:FrameType, inline_object:object)->Tuple[ast.With, List[str]
     return max(candidates, key=lambda found: found.lineno), source_lines, filename
 
 
-def _refuse_a_one_line_body(node:ast.With)->None:
-    """A one-line body (`with ...: out[i] = x`) has no text of its own to rebuild from."""
-    if node.body[0].lineno == node.lineno:
-        raise SyntaxError(
-            "an inline kernel block has to be written on its own lines, below the `with` "
-            "head: `with inline, kernel(...):` and then the body indented under it")
-
-
-def _inside_a_block_loop(body:List[ast.stmt], target:ast.AST)->bool:
-    """True when `target` sits inside a loop written *in the block*."""
-    for statement in body:
-        if isinstance(statement, (ast.For, ast.While, ast.AsyncFor)):
-            for child in ast.walk(statement):
-                if child is target:
-                    return True
-    return False
-
-
-def _refuse_a_top_level_jump(node:ast.With)->None:
-    """A top-level `break`/`continue` targets the caller's loop, which the block never enters."""
-    for child in ast.walk(ast.Module(body=node.body, type_ignores=[])):
-        if not isinstance(child, (ast.Break, ast.Continue)):
-            continue
-        if _inside_a_block_loop(node.body, child):
-            continue
-        keyword:str = "break" if isinstance(child, ast.Break) else "continue"
-        raise SyntaxError(
-            f"a top-level `{keyword}` cannot appear in an inline kernel block: it would "
-            f"target a loop of the enclosing function, and the block does not run there. "
-            f"Put it inside the block's own `for` loop, where it keeps its device meaning")
-
-
-def _refuse_a_nonlocal(node:ast.With)->None:
-    """The rebuilt block is module-level, so `nonlocal` has no enclosing scope to write."""
-    for child in ast.walk(node):
-        if isinstance(child, ast.Nonlocal):
-            names:str = ", ".join(child.names)
-            raise SyntaxError(
-                f"`nonlocal {names}` cannot appear in an inline kernel block: the block is "
-                f"translated as a kernel body, which has no enclosing scope to write. "
-                f"Capture a one-element array and write through it instead")
-
-
-def _refuse_await_and_yield(node:ast.With)->None:
-    """v1 launches synchronously; an `await`/`yield` would need a second execution model."""
-    for child in ast.walk(node):
-        if isinstance(child, (ast.Await, ast.Yield, ast.YieldFrom)):
-            keyword:str = "await" if isinstance(child, ast.Await) else "yield"
-            raise SyntaxError(
-                f"`{keyword}` cannot appear in an inline kernel block: the block is "
-                f"launched synchronously, so it is neither a coroutine nor a generator")
-
-
-def _magic_loops(node:ast.With)->List[ast.For]:
-    """The block's dispatches: every top-level `for` of the block.
-
-    Same rule as a `@kernel` body (see `dispatch_domain`): the position decides, so the
-    block's domain is its first top-level loop and each later one is another pass. An
-    inline block never has a gid-style body -- `_refuse_a_gid_style_body` says so by name --
-    so there is no exception to apply here.
-    """
-    return [statement for statement in node.body if isinstance(statement, ast.For)]
-
-
-def _launches_a_child_kernel(node:ast.With)->bool:
-    """True when the block's body hands the work to a kernel it launches from the device.
-
-    A body that launches a child with a bracket (`child[(n,)](...)`) does not need a magic loop
-    of its own: the *child* is what divides the work, and the block is the single work item
-    that launches it. This is the device-side launch CUDA calls dynamic parallelism, and it is
-    the reason the two spellings coexist -- the loop states a domain, a launch delegates one.
-    """
-    return any(
-        isinstance(child, ast.Call) and isinstance(child.func, ast.Subscript)
-        for child in ast.walk(ast.Module(body=node.body, type_ignores=[])))
-
-
-def _refuse_a_gid_style_body(node:ast.With)->None:
-    """An inline block must state its domain with a magic loop, not with `get_global_id`.
-
-    A block is written at the launch site, so the extent it iterates is already in scope --
-    a magic loop says the domain in the body itself, and the work size follows from the
-    array it names. A gid-style body states the domain *outside* the body, and a block has
-    nowhere to write that: `domain=` on the head would be a second, silent spelling of the
-    thing the loop already says. So the body has to carry its own loop, and a block that
-    reads `get_global_id` is refused with the loop it should write instead.
-
-    The one other way a body states where its work goes is by launching a child kernel
-    (`child[(n,)](...)`): then the child's launch is the work size, and the block is the
-    single work item that starts it. That is a legitimate body, so it is let through.
-    """
-    if _magic_loops(node) or _launches_a_child_kernel(node):
-        return
-    uses_gid:bool = any(
-        isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
-        and child.func.id in _INDEX_ID_CALLS
-        for child in ast.walk(node))
-    if not uses_gid:
-        raise SyntaxError(
-            "an inline kernel block needs a magic loop to state its work size -- "
-            "`for i in range(<array>.shape[0]):` -- because a block is launched where it is "
-            "written and has no other place to declare the domain. Put the body inside that "
-            "loop, launch a child kernel (`child[(n,)](...)`) to divide the work instead, or "
-            "write it as a @kernel function with `domain=`")
-    raise SyntaxError(
-        "an inline kernel block does not support a gid-style body: `get_global_id` reads a "
-        "work item, but the work size has to come from the body itself. Write the domain as a "
-        "magic loop instead -- `for i in range(<array>.shape[0]):` -- and index with `i`; "
-        "the loop bound IS the work size. A gid-style body is a @kernel function's spelling, "
-        "where `@kernel(domain=\"...\")` can name the array beside the body")
-
-
-def _refuse_a_tail_local_assignment(node:ast.With)->None:
-    """A plain-name assignment after the block's last magic loop is lost tail code (K-08).
-
-    The block is translated as a kernel body, so the statements after its last magic loop
-    are the host tail -- run once, in the launch's own namespace, where a plain-name
-    assignment binds a local the caller's frame never sees. The same block reads as
-    ordinary python at the launch site, where the name WOULD bind -- so the two disagree
-    silently. The value reaches the caller through the block's `return` (delivered on the
-    object `with inline as result, ...` binds), through an array element, or through a
-    captured object's member; a bare local refuses, the same way the block already refuses
-    `nonlocal`. A tail that carries a value-returning `return` is the return machinery's
-    own namespace -- its locals are what the return reads -- so it stays allowed.
-    """
-    loops:List[ast.For] = _magic_loops(node)
-    if not loops:
-        return
-    last:ast.For = loops[-1]
-    tail:List[ast.stmt] = node.body[node.body.index(last) + 1:]
-    if not tail:
-        return
-    tail_module:ast.Module = ast.Module(body=tail, type_ignores=[])
-    if any(isinstance(child, ast.Return) and child.value is not None
-           for child in ast.walk(tail_module)):
-        return
-    # A name the block declares `global` reaches the module's own namespace -- the rebuilt
-    # function's globals dictionary is the module's own -- so a tail assignment to one is
-    # exactly what python means, and the module test pins it.
-    module_globals:set = {name for child in ast.walk(node)
-                          if isinstance(child, ast.Global)
-                          for name in child.names}
-    for child in ast.walk(tail_module):
-        name:str = ""
-        if isinstance(child, ast.Assign) and child.targets:
-            if isinstance(child.targets[0], ast.Name):
-                name = child.targets[0].id
-        elif isinstance(child, (ast.AnnAssign, ast.AugAssign)) \
-                and isinstance(child.target, ast.Name):
-            name = child.target.id
-        if not name or name in module_globals:
-            continue
-        spelling:str = ast.unparse(child)
-        raise SyntaxError(
-            f"`{spelling}` after the block's magic loop is the kernel's host tail, and the "
-            f"assignment binds a local in the launch's own namespace -- your frame never "
-            f"sees it, while python reading the same block as ordinary code would bind "
-            f"`{name}`, so the two disagree silently. Return the value instead (`with "
-            f"inline as result, kernel(...):` and `return {name}` as the tail's last "
-            f"statement delivers it on `result.value`), write it into an array element or "
-            f"a captured object's member, or compute it outside the block")
-
-
 def _bound_in_the_block(body:List[ast.stmt])->set:
     """The names the block itself binds, which are therefore not captured from the frame."""
     bound:set = set()
@@ -347,64 +188,23 @@ def captured_names(node:ast.With, frame:FrameType)->List[str]:
     return names
 
 
-def _refuse_a_domain_option(spec:object)->None:
-    """`domain=` is a decorator's spelling; a block states its domain with the loop itself.
-
-    An inline block is written where it is launched, so the array whose shape gives the work
-    size is already in scope -- the magic loop names it directly. Carrying `domain=` as well
-    would be a second, silent spelling of that same fact, so it is refused and the body's own
-    loop is named as the fix.
-    """
-    domain:object = getattr(spec, "domain", None)
-    if domain is None:
-        return
-    raise SyntaxError(
-        "an inline kernel block does not take `domain=`: the block is written where it is "
-        "launched, so its body states the domain itself with a magic loop -- "
-        "`for i in range(<array>.shape[0]):` -- and the work size follows from the array that "
-        "loop names. `@kernel(domain=\"...\")` is the decorator's spelling, used where the body "
-        "is written away from the array it runs over")
-
-
-def _refuse_a_block_inside_a_kernel_body()->None:
-    """A block may not be written inside a `@kernel` body: that body is device code.
-
-    The two backends used to disagree here, and the disagreement was silent. A device backend
-    translates the body and refuses the `with` (`unsupported statement: With`), because a
-    device has no `with`; the interpreter backend *runs* the body, so the block launched
-    inside the outer loop and the outer kernel answered a different number. One spelling has
-    to mean one thing everywhere, so it is refused where it can be caught on both: while the
-    `with` head is entered, which happens inside the kernel's own execution.
-
-    The python backend installs its launch frame for exactly the duration of a kernel call
-    (`host_runtime.set_host_frame`), which is what makes that observable. A device backend
-    never runs the body, so it never reaches here -- its translator reports the same thing in
-    its own words, and both refuse rather than one computing.
-    """
-    from ..host_runtime import get_host_frame
-
-    if get_host_frame() is not None:
-        raise SyntaxError(
-            "an inline kernel block cannot be written inside a @kernel body: that body is "
-            "already device code, so it has no `with` statement and no second launch. Write "
-            "the block at the launch site (in ordinary python, outside every @kernel), or "
-            "make this a device helper the kernel calls from inside its loop")
-
-
 def capture(spec:object, inline_object:object)->InlineBlock:
     """Turn the caller's `with` statement into the block the launch will translate.
 
     Everything refused here is refused *before* translation, because the alternative is a
-    translator message about syntax the user never believed they wrote.
+    translator message about syntax the user never believed they wrote. The refusals live in
+    `refusals.py`; the order below is the one their docstrings describe.
     """
     _refuse_a_block_inside_a_kernel_body()
     _refuse_a_domain_option(spec)
     frame:FrameType = _caller_frame()
     node, _source, filename = _find_with(frame, inline_object)
+    _refuse_an_as_target(node)
     _refuse_a_one_line_body(node)
     _refuse_a_top_level_jump(node)
     _refuse_a_nonlocal(node)
     _refuse_await_and_yield(node)
+    _refuse_a_return(node)
     _refuse_a_gid_style_body(node)
     _refuse_a_tail_local_assignment(node)
     return InlineBlock(spec, node, frame, filename, captured_names(node, frame))

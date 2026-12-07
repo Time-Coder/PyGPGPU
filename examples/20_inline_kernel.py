@@ -99,20 +99,6 @@ def working_size(backend:str)->None:
     print(f"  blocks_per_grid=2, threads_per_block=4 on {backend}: {out[:4]}...")
 
 
-def the_result(backend:str)->None:
-    """A `with` has no value, so a kernel's return lands on the object `inline` binds."""
-    out = np.zeros(4, dtype=np.float32)
-    a = np.arange(4, dtype=np.float32)
-
-    with inline as result, kernel(default_device=backend):
-        for i in range(out.shape[0]):
-            out[i] = a[i]
-        return 42
-
-    assert result.value == 42, result
-    print(f"  return through `as result` on {backend}: result.value={result.value}")
-
-
 def one_kernel_per_site(backend:str)->None:
     """A block in a loop translates once: the site keeps its kernel, like a decorated one."""
     from pygpgpu.kernel.inline_kernels.launch import _SITES
@@ -153,6 +139,14 @@ def refusals(backend:str)->None:
     except SyntaxError as error:
         print(f"  gid-style body -> SyntaxError: {str(error).splitlines()[0]}")
 
+    try:
+        with inline, kernel(default_device=backend):
+            for i in range(out.shape[0]):
+                out[i] = 1.0
+            return 42
+    except SyntaxError as error:
+        print(f"  return in a block -> SyntaxError: {str(error).splitlines()[0]}")
+
 
 def main()->None:
     # The interpreter backend always works, plus one real device when this machine has any.
@@ -166,7 +160,6 @@ def main()->None:
         two_passes(backend)
         a_host_region(backend)
         working_size(backend)
-        the_result(backend)
         one_kernel_per_site(backend)
         refusals(backend)
     print("ok")

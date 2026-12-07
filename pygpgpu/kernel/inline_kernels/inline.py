@@ -10,30 +10,21 @@ returning True here means the caller's frame never executes a line of device cod
 `inline` must therefore come **first**. `with kernel(...), inline:` enters the manager first,
 so its exception escapes before this catcher is on the stack -- the failure its own `__exit__`
 names. `inline` alone is refused too, because the block would otherwise silently do nothing.
+
+There is no result slot. A `with` statement has no value of its own, and a block's `return`
+is refused (`refusals._refuse_a_return`: CPython has no way for `__exit__` to make the
+enclosing function return, so a block's `return` would read two ways and the block refuses
+rather than pick one), which leaves nothing for `__enter__` to hand out -- it answers None,
+and `with inline as result` is refused at capture (`refusals._refuse_an_as_target`). The
+answer reaches the caller's frame through what the body writes: an array element, a captured
+object's member, or a module `global`.
 """
 from __future__ import annotations
 
-import threading
 from types import TracebackType
-from typing import List, Optional, Type
+from typing import Optional, Type
 
 from .site import InlineBlock
-
-
-class _InlineResult:
-    """What `with inline as result, kernel(...):` binds.
-
-    A kernel body may claim a result (`return value` inside its magic loop, or a host
-    `return` after it), exactly as a `@kernel` body may. A `with` statement has no value of
-    its own, so the answer is delivered on the object this binds: `result.value` is the
-    kernel's return value once the statement has finished.
-    """
-
-    def __init__(self)->None:
-        self.value:object = None
-
-    def __repr__(self)->str:
-        return f"<inline kernel result: {self.value!r}>"
 
 
 class _Inline:
@@ -41,23 +32,16 @@ class _Inline:
 
     Fixed, not a factory: it is entered before the block manager exists, and its only job is
     to be the outermost catcher of the block signal.
-
-    `__enter__` returns the result slot the block fills. It cannot live on `self` and be read
-    back in `__exit__` -- two threads launching at once would share it -- so it is kept on a
-    per-thread stack, pushed by `__enter__` and popped by `__exit__`. The stack is per thread
-    and `with` statements nest, so one thread's slots are never another's.
     """
 
-    def __enter__(self)->_InlineResult:
-        slot:_InlineResult = _InlineResult()
-        _slots().append(slot)
-        return slot
+    def __enter__(self)->None:
+        # Nothing to bind: a block's `with` carries no value, and `with inline as result`
+        # is refused at capture with the channels that work instead.
+        return None
 
     def __exit__(self, exc_type:Optional[Type[BaseException]],
                  exc:Optional[BaseException],
                  traceback:Optional[TracebackType])->bool:
-        stack:List[_InlineResult] = _slots()
-        slot:Optional[_InlineResult] = stack.pop() if stack else None
         if exc_type is InlineBlock:
             site:object = exc
             assert site is not None
@@ -65,13 +49,11 @@ class _Inline:
                 return True
             site.consumed = True
             try:
-                value:object = _launch_site(site)
+                _launch_site(site)
             finally:
                 # The frame is only needed to read this call's captured values; holding it
                 # afterwards would keep a finished caller alive for the rest of the process.
                 site.frame = None
-            if slot is not None:
-                slot.value = value
             return True
         if exc_type is None:
             raise SyntaxError(
@@ -86,18 +68,6 @@ def _launch_site(site:InlineBlock)->object:
     from .launch import launch_block
 
     return launch_block(site)
-
-
-_SLOTS_BY_THREAD = threading.local()
-
-
-def _slots()->List[_InlineResult]:
-    """This thread's stack of result slots, created on first use."""
-    stack:Optional[List[_InlineResult]] = getattr(_SLOTS_BY_THREAD, "stack", None)
-    if stack is None:
-        stack = []
-        _SLOTS_BY_THREAD.stack = stack
-    return stack
 
 
 # The singleton. It is exported from `pygpgpu` and `pygpgpu.kernel`, and it must be the one
