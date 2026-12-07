@@ -1,6 +1,6 @@
 import numpy as np
 from numpy.typing import NDArray
-from pygpgpu import kernel, threadIdx
+from pygpgpu import list_devices, kernel, threadIdx
 
 
 def broadcast_spec(a: NDArray, b: NDArray) -> NDArray:
@@ -25,14 +25,19 @@ def broadcast_test2(a: NDArray, b: NDArray, out: NDArray)->None:
 
 
 if __name__ == "__main__":
+
+    # A device backend runs the brackets for real; a machine with none (the
+    # Tier-0 GPU-less runners) runs the same brackets on the interpreter backend,
+    # where the asserts below are still the spec.
+    pick = (lambda k: k["python"]) if not list_devices() else (lambda k: k)
     SIZE = 2
     a = np.arange(SIZE).reshape(SIZE, 1)
     b = np.arange(SIZE).reshape(1, SIZE)
 
     out2 = np.zeros((SIZE, SIZE))
-    broadcast_test2[(1, 1), (3, 3)](a, b, out2)
+    pick(broadcast_test2)[(1, 1), (3, 3)](a, b, out2)
 
-    out1 = broadcast_test1[(1, 1), (3, 3)](a, b)
+    out1 = pick(broadcast_test1)[(1, 1), (3, 3)](a, b)
 
     out_spec = broadcast_spec(a, b)
 

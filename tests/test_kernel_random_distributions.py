@@ -224,7 +224,11 @@ CASES = [
     ("lognormvariate", d_lognormvariate, np.exp(0.5), 0.12, 0.0, None),
     ("triangular", d_triangular, 0.5, 0.08, 0.0, 1.0),
     ("vonmisesvariate", d_vonmisesvariate, 3.14159, 0.30, 0.0, 6.2832),
-    ("paretovariate", d_paretovariate, 2.0, 0.20, 0.0, None),
+    # The two pareto spellings sit at alpha = 2.0, where the mean exists but the
+    # variance is INFINITE: a mean over 8192 draws is not a stable fact (one honest
+    # CI draw answered 1.28 against the true 1.0, well inside the distribution's
+    # own fluctuation). These two check the MEDIAN instead -- see below.
+    ("paretovariate", d_paretovariate, None, 0.20, 0.0, None),
     ("weibullvariate", d_weibullvariate, 2 * np.sqrt(np.pi) / 2, 0.10, 0.0, None),
     ("exponential", d_exponential, 2.0, 0.10, 0.0, None),
     ("standard_exponential", d_standard_exponential, 1.0, 0.10, 0.0, None),
@@ -246,7 +250,7 @@ CASES = [
     ("gumbel", d_gumbel, 0.5772, 0.20, None, None),
     ("laplace", d_laplace, 0.0, 0.15, None, None),
     ("logistic", d_logistic, 0.0, 0.15, None, None),
-    ("pareto", d_pareto, 1.0, 0.20, 0.0, None),
+    ("pareto", d_pareto, None, 0.20, 0.0, None),
     ("power", d_power, 2.0 / 3.0, 0.08, 0.0, 1.0),
     ("rayleigh", d_rayleigh, np.sqrt(np.pi / 2), 0.10, 0.0, None),
     ("vonmises", d_vonmises, 0.0, 0.35, -8.0, 8.0),
@@ -276,6 +280,29 @@ def test_a_draw_has_its_distributions_shape(backend, name, draw, mean, tolerance
     if mean is not None:
         assert float(out.mean()) == pytest.approx(
             float(mean), rel=tolerance, abs=tolerance), name
+
+
+#: The two pareto spellings at alpha = 2.0: the mean exists, the variance does not,
+#: so the sample mean over COUNT draws wanders (one honest CI draw answered 1.28
+#: against the true 1.0). The median has a bounded sampling variance for ANY
+#: distribution, and it pins the same shape: Pareto I (xm=1) has median 2^(1/alpha),
+#: and numpy's Lomax (shifted by the support) has 2^(1/alpha) - 1.
+HEAVY_TAIL_MEDIANS = {
+    "paretovariate": 2.0 ** 0.5,
+    "pareto": 2.0 ** 0.5 - 1.0,
+}
+
+
+@pytest.mark.parametrize("name,draw", [(case[0], case[1]) for case in CASES
+                                       if case[0] in HEAVY_TAIL_MEDIANS],
+                         ids=[case[0] for case in CASES
+                              if case[0] in HEAVY_TAIL_MEDIANS])
+def test_a_heavy_tail_draw_concentrates_on_its_median(backend, name, draw):
+    out = np.zeros(COUNT, dtype=np.float32)
+    draw[backend](out)
+    assert np.all(np.isfinite(out)), name
+    assert float(np.median(out)) == pytest.approx(
+        HEAVY_TAIL_MEDIANS[name], rel=0.15), name
 
 
 def test_every_spelling_is_registered():

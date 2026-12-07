@@ -17,6 +17,8 @@ import subprocess
 import sys
 import textwrap
 
+from conftest import requires_backend
+
 BACKEND_MODULES = {
     "opencl": "pygpgpu.opencl.driver.cl",
     "cuda": "pygpgpu.cuda.driver.cuda",
@@ -79,6 +81,7 @@ def test_a_launch_prints_nothing_once_silenced(tmp_path):
     itself produced are counted. The script runs from a file rather than `-c`, because the
     cache it clears is keyed on the script's own path.
     """
+    requires_backend("opencl")
     script = tmp_path / "quiet_launch.py"
     script.write_text(textwrap.dedent("""
         import shutil
@@ -110,6 +113,7 @@ def test_a_launch_prints_nothing_once_silenced(tmp_path):
 
 def test_a_launch_still_prints_when_it_is_on(tmp_path):
     """The other direction, so the test above cannot pass by never printing at all."""
+    requires_backend("opencl")
     script = tmp_path / "verbose_launch.py"
     script.write_text(textwrap.dedent("""
         import shutil

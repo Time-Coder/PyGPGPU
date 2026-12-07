@@ -113,8 +113,7 @@ jobs:
     #   known four (the factory-pattern `unsupported-base` warnings).
     # - a real 3.7 interpreter imports the package and compiles every first-party module
     #   with compileall -- the grammar's own verdict, which no static checker substitutes.
-    name: python 3.7 floor (ubuntu)
-    runs-on: ubuntu-latest
+    name: python 3.7 floor (ubuntu)    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -123,8 +122,12 @@ jobs:
       - name: Install the dev tools
         # Same pins as the matrix job's install step: the 3.7 probe's diagnostic set
         # is version-sensitive exactly the same way (the baseline it must equal was
-        # recorded against these versions).
-        run: python -m pip install "ruff==0.15.5" "ty==0.0.81"
+        # recorded against these versions). numpy and pygf are installed beside them
+        # because the probe's baseline was recorded in an environment where the
+        # tree's own imports resolve -- without them ty reports 33 error-level
+        # unresolved-import diagnostics (numpy alone appeared 32 times on the first
+        # numpy-less probe), which fail the run exactly like a syntax error would.
+        run: python -m pip install "ruff==0.15.5" "ty==0.0.81" numpy pygf
       - name: Static 3.7 syntax/type probe (must equal the 3.12 baseline)
         # The baseline the set must equal is WARNING-level (the four factory-pattern
         # `unsupported-base` notes), and ty exits non-zero on warnings by default --
@@ -139,7 +142,12 @@ jobs:
       - name: Real 3.7 interpreter installs and imports the package
         run: |
           python -m pip install "pip<24" "setuptools<70" wheel
-          python -m pip install typing_extensions numpy
+          # pygf is a hard runtime import (pygpgpu/__init__ pulls it), and the
+          # --no-deps install below skips every dependency -- so it is named here
+          # beside numpy and typing_extensions. imageio and the tree-sitter
+          # grammars are NOT needed: their imports are lazy, reached only by the
+          # image paths and the backend parsers the smoke never touches.
+          python -m pip install typing_extensions numpy pygf
           python -m pip install --no-deps --no-build-isolation -e .
           python -c "import pygpgpu; from pygpgpu.kernel import kernel; print('3.7 import ok')"
           python -m compileall -q pygpgpu

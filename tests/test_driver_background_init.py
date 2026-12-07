@@ -11,12 +11,17 @@ Three things are pinned here:
 
 The tests run in subprocesses: the driver state is per-process and the import hook is
 installed once, so a fresh process is the only honest way to observe the import timing.
+The first two need the runtime itself (the background thread only stays observable while
+a real driver load is in flight, and `Devices[0]` is a real device), so they guard with
+requires_backend; the third simulates the missing runtime itself and runs everywhere.
 """
 from __future__ import annotations
 
 import subprocess
 import sys
 import textwrap
+
+from conftest import requires_backend
 
 
 def _run(script:str, timeout:int=300)->subprocess.CompletedProcess:
@@ -35,8 +40,12 @@ def test_the_import_does_not_wait_for_the_driver():
     Timing alone cannot pin this -- a machine whose module loading is slower than its
     driver load shows a large import either way, and a synchronously initialized driver
     shows a large import too -- so the assertion is on the mechanism: the thread exists,
-    it is not the caller, and it is the one that owns the initialization.
+    it is not the caller, and it is the one that owns the initialization. The mechanism
+    is only observable while a real driver load is in flight (a load that fails in
+    milliseconds leaves the thread dead before the first enumerate), so this needs the
+    runtime; the no-runtime contract is the next test's, which simulates it.
     """
+    requires_backend("cuda")
     completed = _run("""
         import threading
         import pygpgpu.cuda
@@ -57,6 +66,7 @@ def test_a_call_waits_for_the_initialization_and_works():
     The deadlock this guards against is the obvious one: the background thread runs the
     initialization, and the initialization itself must not wait for the background thread.
     """
+    requires_backend("cuda")
     completed = _run("""
         import pygpgpu.cuda
         from pygpgpu.cuda.oop.devices import Devices

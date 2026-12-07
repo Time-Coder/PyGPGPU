@@ -248,14 +248,17 @@ def test_a_missing_library_still_imports_and_fails_at_the_call():
 
 
 def test_a_missing_dll_names_the_package_that_provides_it():
-    """K-36: the loader's FileNotFoundError names the FILE; the hint names the PACKAGE.
+    """K-36: the loader's OSError names the FILE; the hint names the PACKAGE.
 
     On a machine with the NVIDIA driver but no toolkit -- the configuration the
     install table calls sufficient -- every `cuda_libraries` call failed with
     "Could not find module 'cublas64_12.dll' ...", which is true and of no use:
     nothing said which package provides the file. Each CUDA library declares the
     hint, and the machinery appends it to the loader's own message, so the file
-    stays named first and the package follows.
+    stays named first and the package follows. The loader's own error class is
+    ctypes': FileNotFoundError on Windows, a plain OSError on Linux (where the
+    message is "cannot open shared object file"), so the contract is the base
+    class both raise.
     """
     from pygpgpu.cuda.libraries._base import CUDA_TOOLKIT_HINT, Library
 
@@ -265,7 +268,7 @@ def test_a_missing_dll_names_the_package_that_provides_it():
         _load_hint = CUDA_TOOLKIT_HINT
         _signatures = {}
 
-    with pytest.raises(FileNotFoundError) as caught:
+    with pytest.raises(OSError) as caught:
         _Missing.dll()
     message = str(caught.value)
     assert "cublas64_12.dll" in message, message     # the loader's own truth, first

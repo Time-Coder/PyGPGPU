@@ -1,6 +1,6 @@
 import numpy as np
 from numpy.typing import NDArray
-from pygpgpu import kernel, threadIdx, blockIdx, blockDim
+from pygpgpu import list_devices, kernel, threadIdx, blockIdx, blockDim
 
 
 def map_block2D_spec(a: NDArray) -> NDArray:
@@ -25,12 +25,17 @@ def map_block2D_test2(a: NDArray, out: NDArray)->None:
 
 
 if __name__ == "__main__":
+
+    # A device backend runs the brackets for real; a machine with none (the
+    # Tier-0 GPU-less runners) runs the same brackets on the interpreter backend,
+    # where the asserts below are still the spec.
+    pick = (lambda k: k["python"]) if not list_devices() else (lambda k: k)
     SIZE = 5
     out2 = np.zeros((SIZE, SIZE))
     a = np.ones((SIZE, SIZE))
 
-    out1 = map_block2D_test1[(2, 2), (3, 3)](a)
-    map_block2D_test2[(2, 2), (3, 3)](a, out2)
+    out1 = pick(map_block2D_test1)[(2, 2), (3, 3)](a)
+    pick(map_block2D_test2)[(2, 2), (3, 3)](a, out2)
 
     out_spec = map_block2D_spec(a)
 

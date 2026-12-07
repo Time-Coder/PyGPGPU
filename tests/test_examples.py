@@ -20,11 +20,14 @@
 #   at the output (shadertoy/), and 17/18, whose whole subject is Metal (refused
 #   off Apple silicon, exit 2 by design).
 #
-# A script that names a backend explicitly (06/07 name opencl, 10 names opencl) still
-# runs everywhere: it either finds the runtime (the dev machines, the Tier-1 hardware
-# runners) or fails with the backend's own missing-runtime error, which IS the honest
-# smoke answer for this machine. The interpreter-only scripts (11_python_backend,
-# GPU-Puzzles) run on every machine, including Tier-0's GPU-less CI.
+# A script that needs a device cannot reach its own point on a GPU-less runner: the
+# launch dies at the driver load, before the tour's content runs. The guard is the
+# same requires_backend contract the bracket-pinned kernel tests call, named per
+# script (see SCRIPT_BACKENDS below): the opencl tours (06/07/10/16) need an OpenCL
+# device, 01 launches cuda AND opencl by name (so both must probe a device), 19
+# picks hip or opencl, and everything else launches through the default probe, so
+# any one device backend carries it. The adaptive scripts (02/08/13/15/20) and the
+# interpreter-backend script (11_python_backend) run on every machine.
 from __future__ import annotations
 
 import os
@@ -33,6 +36,9 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from conftest import requires_backend
+from pygpgpu.kernel.decorator import _probe_backend
 
 EXAMPLES_DIR = Path(__file__).parent.parent / "examples"
 
@@ -64,8 +70,12 @@ SCRIPTS = [
 ]
 
 #: The GPU-Puzzles exercises: ten standalone puzzles, each asserting its own answer
-#: against a serial spec (`map_spec`) -- the interpreter backend carries them on any
-#: machine, a device backend exercises them for real.
+#: against a serial spec (`map_spec`). The stateless ones (1-7) pick the interpreter
+#: backend when this machine has no device, so they run on every machine; the
+#: shared-memory ones (8-10) need a device -- their magic-loop variants read other
+#: work items' slots of the group's shared array, and the serial answer to that is
+#: not the device's (a slot a later item writes is not there yet), so the interpreter
+#: would assert a wrong answer rather than skip honestly.
 PUZZLES = [
     "GPU-Puzzles/Puzzle1_Map.py",
     "GPU-Puzzles/Puzzle2_Zip.py",
@@ -101,6 +111,50 @@ VERDICTS = {
 TIMEOUT_SECONDS = 900
 
 
+#: What each script launches on, beyond the default probe. 01 names cuda AND
+#: opencl (so both must probe a device here -- all-of); 06/07/10/16 name opencl;
+#: 19 picks hip or opencl (any-of). A script not named here launches through the
+#: default probe, so any one device backend carries it -- the any-of-4 default.
+NAMED_BACKENDS = {
+    "01_basic_kernel.py": ("cuda", "opencl"),
+    "06_handwritten_kernels.py": ("opencl",),
+    "07_low_level_oop.py": ("opencl",),
+    "10_async_launch.py": ("opencl",),
+    "16_scientific_math.py": ("opencl",),
+}
+
+ONE_OF_BACKENDS = {
+    "19_device_resident_arrays.py": ("hip", "opencl"),
+}
+
+#: The puzzles that cannot run on the interpreter (see PUZZLES above).
+DEVICE_ONLY_PUZZLES = {
+    "GPU-Puzzles/Puzzle8_Shared.py",
+    "GPU-Puzzles/Puzzle9_Pooling.py",
+    "GPU-Puzzles/Puzzle10_DotProduct.py",
+}
+
+
+def _requires_backends(script: str) -> None:
+    """Skip when this machine cannot run the script's launches.
+
+    The launch dies at the driver load before the script's own point is reached --
+    the same shape the bracket-pinned kernel tests guard with requires_backend, so
+    the same probe decides. A script that NAMES backends explicitly needs those
+    exact ones (all-of: 01 launches both cuda and opencl by name); a script that
+    picks among named backends needs at least one (19); everything else takes the
+    default probe contract, any one device backend.
+    """
+    named = NAMED_BACKENDS.get(script)
+    if named is not None:
+        missing = [name for name in named if not _probe_backend(name)]
+        if missing:
+            pytest.skip(f"{script} launches on {', '.join(named)} by name; "
+                        f"this machine lacks: {', '.join(missing)}")
+        return
+    requires_backend(*ONE_OF_BACKENDS.get(script, ("cuda", "hip", "opencl", "metal")))
+
+
 def _run(script: str) -> subprocess.CompletedProcess:
     """Run one example script, from the repo root, with a bounded wait."""
     return subprocess.run(
@@ -117,6 +171,7 @@ def _run(script: str) -> subprocess.CompletedProcess:
 
 @pytest.mark.parametrize("script", SCRIPTS)
 def test_the_script_runs_and_prints_its_verdict(script: str) -> None:
+    _requires_backends(script)
     result = _run(script)
     assert result.returncode == 0, (
         f"{script} exited {result.returncode}\n--- stdout tail ---\n"
@@ -129,6 +184,8 @@ def test_the_script_runs_and_prints_its_verdict(script: str) -> None:
 
 @pytest.mark.parametrize("script", PUZZLES)
 def test_the_puzzle_passes_its_own_asserts(script: str) -> None:
+    if script in DEVICE_ONLY_PUZZLES:
+        requires_backend("cuda", "hip", "opencl", "metal")
     result = _run(script)
     assert result.returncode == 0, (
         f"{script} exited {result.returncode}\n--- stdout tail ---\n"
