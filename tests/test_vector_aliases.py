@@ -7,6 +7,7 @@ import pytest
 import pygpgpu
 import pygf
 from pygpgpu import color3f, kernel, point3f
+from conftest import requires_backend
 
 
 ALL_ALIASES = [
@@ -43,6 +44,7 @@ def alias_kernel(out: np.ndarray, c: color3f, p: point3f):
 
 def test_a_kernel_builds_and_takes_aliases_without_importing_pygf() -> None:
     """`color3f`/`point3f` work as parameter types and constructors, on the device."""
+    requires_backend('cuda')
     out = np.zeros(2)
     alias_kernel["cuda"](out, color3f(0.25, 0.5, 0.75), point3f(1.0, 2.0, 3.0))
     np.testing.assert_allclose(out, [2.0, 0.75])

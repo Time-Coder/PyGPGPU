@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 def wrapped(x: int) -> int:
@@ -125,6 +126,7 @@ def test_the_bare_assignment_converts_and_answers():
     """`r = f(...)` with `return 0` after it: the suspension is the constant
     return, which the k-loop re-assigns every pass -- the answer is the same
     constant either way, so the conversion succeeds."""
+    requires_backend('cuda')
     out = np.zeros(1, dtype=np.int32)
     k_bare["cuda"](out, np.int32(3))
     assert int(out[0]) == 0

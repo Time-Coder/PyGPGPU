@@ -10,6 +10,7 @@ import pytest
 
 import pygpgpu.numpy as gnp
 from pygpgpu import Tape, kernel
+from conftest import requires_backend
 
 
 def _host(value: object) -> np.ndarray:
@@ -89,6 +90,7 @@ def test_member_store_refused():
 
 
 def test_unflagged_member_scalar_read_is_a_constant():
+    requires_backend("cuda", "hip", "opencl")
     """A member scalar nobody flagged is a constant to the adjoint: the tracked gradient
     carries its factor and the member's own (unrequested) gradient is dropped."""
     x = _tracked()
@@ -110,6 +112,7 @@ def test_unflagged_member_scalar_read_is_a_constant():
 
 
 def test_outer_array_refused_naming_the_parameter_spelling():
+    requires_backend("cuda", "hip", "opencl")
     """An enclosing-scope array is refused with the pass-it-as-a-parameter message."""
     x = _tracked()
     out = gnp.zeros(8, np.float32)
@@ -127,6 +130,7 @@ def test_outer_array_refused_naming_the_parameter_spelling():
 
 
 def test_outer_scalar_contributes_no_dead_slot():
+    requires_backend("cuda", "hip", "opencl")
     """An outer scalar's gradient was not requested: dropped, and the tracked gradient
     stays correct."""
     x = _tracked()
@@ -145,6 +149,7 @@ def test_outer_scalar_contributes_no_dead_slot():
 
 
 def test_multi_pass_body_differentiates_through_the_intermediate():
+    requires_backend("cuda", "hip", "opencl")
     """Two passes chained by a caller-passed intermediate: forward in order, adjoints in
     reverse, the intermediate's cotangent buffer connecting them."""
     @kernel
@@ -166,6 +171,7 @@ def test_multi_pass_body_differentiates_through_the_intermediate():
 
 
 def test_multi_pass_grad_through_loss_array():
+    requires_backend("cuda", "hip", "opencl")
     """`loss="name"` on a two-pass body: the loss accumulation lives in the last pass."""
     @kernel
     def two_pass_sse(x, scratch, loss):
@@ -185,6 +191,7 @@ def test_multi_pass_grad_through_loss_array():
 
 
 def test_multi_pass_refusals():
+    requires_backend("cuda", "hip", "opencl")
     """The shapes the multi-pass form cannot carry, each with its reason."""
     x = _tracked()
     scratch = gnp.zeros(8, np.float32)

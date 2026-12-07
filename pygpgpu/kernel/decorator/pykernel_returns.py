@@ -5,6 +5,7 @@ if TYPE_CHECKING:
     from ..translator import ReturnSiteLayout
 import ast
 from typing import (
+    Any,
     Dict,
     List,
     Optional,
@@ -135,7 +136,10 @@ class _PykernelReturnsMixin:
                     except (IndexError, TypeError):
                         values.append(shared_slot)
             else:
-                dtype:object = returns["slot_types"][entry["slot"]]
+                # `slot_types` entries are numpy dtypes (`return_slot_dtype` builds them);
+                # the declared type is what keeps `np.dtype` below inside numpy 2.5.5's
+                # narrowed stubs -- a bare `object` there no longer has an overload match.
+                dtype:"np.dtype[Any]" = returns["slot_types"][entry["slot"]]
                 kind:str = returns["slot_kinds"][entry["slot"]]
                 values.append(_return_value(return_state["buffers"][entry["slot"]][0], dtype, kind))
         return tuple(values) if layout["is_tuple"] else values[0]

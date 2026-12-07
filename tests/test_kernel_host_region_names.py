@@ -10,6 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 def make_tail_reader():
@@ -29,6 +30,7 @@ def make_tail_reader():
 
 def test_a_closure_cell_is_visible_in_the_tail():
     """The tail reads `factor` the way the function body would."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     got = make_tail_reader()["cuda"](values)
     # The loop wrote [1, 2, 3, 4]; the tail set result[0] = result[0] * 3.
@@ -50,6 +52,7 @@ def make_gap_writer():
 
 def test_a_nonlocal_write_in_a_host_region_travels_back():
     """`count += 1` after the loop updates the enclosing scope, once."""
+    requires_backend('cuda')
     writer, get_count = make_gap_writer()
     values = np.arange(1, 5, dtype=np.int32)
     out = np.zeros(4, dtype=np.int32)
@@ -74,6 +77,7 @@ def make_above_reader():
 
 def test_a_closure_cell_is_visible_above_the_loop():
     """The oldest path: a creation's dependency read from the enclosing scope."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     out = np.zeros(4, dtype=np.int32)
     make_above_reader()["cuda"](values, out)

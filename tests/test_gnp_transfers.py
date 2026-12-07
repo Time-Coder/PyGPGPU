@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from conftest import requires_backend
 import pygpgpu
 import pygpgpu.numpy as gnp
 from pygpgpu import kernel
@@ -309,6 +310,7 @@ def test_the_newest_device_wins_after_two_writes(gpu_backend):
 
 @pytest.mark.parametrize("backend", ["opencl"])
 def test_opencl_refuses_zero_copy_by_name(backend):
+    requires_backend(backend)
     a = gnp.arange(64, dtype=np.float32)
     supported, reason = gnp.zero_copy_support(f"{backend}:0")
     assert not supported

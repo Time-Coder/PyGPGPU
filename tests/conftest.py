@@ -48,6 +48,31 @@ def runner(backend):
     return launch
 
 
+def requires_backend(*names: str) -> None:
+    """Skip unless at least one of the named backends has a device here.
+
+    The suite's default guard is the `gpu_backend` fixture, which parameterizes and
+    skips; some tests instead pin ONE backend through a hardcoded bracket
+    (`k["cuda"](...)`, the refusal messages, the printf stream) and cannot take the
+    fixture without losing the pin. Those call this at their top: a machine without
+    the runtime cannot reach the point the test is about -- the launch fails at the
+    driver load, before the translator runs, and the expected refusal or output never
+    appears. A single tuple argument is accepted beside plain names, so both
+    `requires_backend("cuda")` and `requires_backend(("cuda", "hip"))` spell it. The
+    skip names the reason, so an all-skipped CI run reads as such.
+    """
+    from pygpgpu.kernel.decorator import _probe_backend
+
+    flat: "list[str]" = []
+    for name in names:
+        if isinstance(name, (tuple, list)):
+            flat.extend(name)
+        else:
+            flat.append(name)
+    if not any(_probe_backend(name) for name in flat):
+        pytest.skip("needs one of the device backends: " + ", ".join(flat))
+
+
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     """Name the device backends this run actually exercised.
 

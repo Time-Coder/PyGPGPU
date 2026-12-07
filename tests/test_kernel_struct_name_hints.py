@@ -11,6 +11,7 @@ import numpy as np
 
 from pygpgpu import kernel
 from pygpgpu.kernel import structs
+from conftest import requires_backend
 
 
 class PointXY:
@@ -54,6 +55,7 @@ def use_w(p: PointXW, out: np.ndarray):
 
 
 def test_same_name_layouts_stay_distinct():
+    requires_backend('cuda')
     """Three layouts named `Point` keep three distinct C names, and all of them work."""
     values = np.zeros(4, dtype=np.float32)
     use_point["cuda"](PointXY(1.0, 2.0), values)
@@ -70,6 +72,7 @@ def test_same_name_layouts_stay_distinct():
 
 
 def test_a_structure_is_named_after_its_class_plus_a_hash():
+    requires_backend('cuda')
     """`Point_<hash>`: readable, and still one name per layout.
 
     The keys are the canonical dtypes (fields sorted by name, which is what

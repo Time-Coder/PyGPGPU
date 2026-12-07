@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from conftest import requires_backend
 
 from pygpgpu import (
     atomic_add,
@@ -178,6 +179,7 @@ def test_a_shared_buffer_must_be_indexed_by_its_group(gpu_backend):
 
 def test_a_shared_buffer_cannot_be_used_without_a_group():
     """Naming the buffer itself (`out[i] = slots`) is refused: it is a mapping on the host."""
+    requires_backend('cuda')
 
     @kernel(domain="out")
     def bare(out: np.ndarray):

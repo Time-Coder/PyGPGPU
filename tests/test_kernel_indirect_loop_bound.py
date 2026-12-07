@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -24,6 +25,7 @@ def direct_bound(img: np.ndarray, amount: float) -> None:
 
 @pytest.mark.parametrize("size", [64, 4096, 2211840])
 def test_indirect_and_direct_bounds_agree(size):
+    requires_backend(("cuda", "hip", "opencl"))
     a = np.zeros(size, dtype=np.float32)
     indirect_bound(a, 1.0)
     expected = 0.014

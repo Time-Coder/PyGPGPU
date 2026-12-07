@@ -386,8 +386,12 @@ def _scalar_slot(base_type: str) -> object:
 # 64 bits on every backend this table serves (the CUDA C spelling that makes
 # it 32 bits is rewritten to `long long` before it reaches a kernel's
 # parameter list -- see `translator._CUDA_TYPE_NAMES`).
+# The value is the ctypes scalar class each name binds, and the dtype is taken from an
+# *instance*: numpy 2.5.5's stubs narrowed `dtype.__new__` and refuse a bare ctypes class
+# argument, while `np.dtype(instance)` stays accepted -- and at runtime both spellings
+# answer the same dtype (`np.dtype(c_int8) is np.dtype(c_int8())` -> int8).
 _PTR_ELEMENT_DTYPES: Dict[str, np.dtype] = {
-    name: np.dtype(cls) for name, cls in _SCALAR_SLOT_TYPES.items()
+    name: np.dtype(cls()) for name, cls in _SCALAR_SLOT_TYPES.items()
 }
 
 

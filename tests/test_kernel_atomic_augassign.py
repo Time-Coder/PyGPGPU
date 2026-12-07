@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from conftest import requires_backend
 
 from pygpgpu import kernel
 
@@ -149,6 +150,7 @@ def _kernel_body(source: str, kernel_name: str) -> str:
 
 @pytest.mark.parametrize("backend", ["opencl", "cuda"])
 def test_the_safe_case_emits_no_atomic(gpu_backend, runner, backend):
+    requires_backend('cuda', 'hip', 'opencl')
     if backend != gpu_backend:
         pytest.skip(f"generated code is checked on the {backend} backend")
     x = np.arange(4, dtype=np.float32)
@@ -165,6 +167,7 @@ def test_the_safe_case_emits_no_atomic(gpu_backend, runner, backend):
 
 @pytest.mark.parametrize("backend", ["opencl", "cuda"])
 def test_the_racy_case_does_emit_an_atomic(gpu_backend, runner, backend):
+    requires_backend('cuda', 'hip', 'opencl')
     if backend != gpu_backend:
         pytest.skip(f"generated code is checked on the {backend} backend")
     image = np.zeros((2, 2, 3), dtype=np.uint8)

@@ -14,6 +14,7 @@ import pytest
 
 from pygpgpu import graph, kernel
 from _helpers.test_graph_defects_helpers import _build_raises, _device
+from conftest import requires_backend
 
 
 @kernel
@@ -181,6 +182,7 @@ def test_g16_a_host_assignment_names_the_host_work():
 
 def test_g16_a_receiver_member_store_names_the_member():
     """`self.x = 1` refuses with the member store named (a method graph)."""
+    requires_backend('cuda')
     @kernel
     def fills_local(out):
         for i in range(out.shape[0]):

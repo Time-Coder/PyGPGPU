@@ -8,6 +8,7 @@ import numpy as np
 
 from pygpgpu import graph, kernel
 from _helpers.test_graph_defects_helpers import _device
+from conftest import requires_backend
 
 
 @kernel
@@ -31,6 +32,7 @@ def test_g09_omitted_scalar_default_reaches_the_device(gpu_backend):
 
 def test_g09_python_backend_answers_the_same():
     """The oracle reads the same snapshot -- the two backends agree."""
+    requires_backend(("cuda", "hip", "opencl"))
     @graph
     def pipeline(out):
         fill_defaulted[(1, 4)](out)

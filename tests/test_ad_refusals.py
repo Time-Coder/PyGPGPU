@@ -10,6 +10,7 @@ import pytest
 
 import pygpgpu.numpy as gnp
 from pygpgpu import atomic_add, kernel
+from conftest import requires_backend
 
 
 @pytest.fixture
@@ -106,6 +107,7 @@ def test_per_work_item_return_refused(tracked):
 
 def test_in_place_write_into_tracked_refused(tracked):
     """The adjoint needs the pre-state a store overwrites: refused by name."""
+    requires_backend(("cuda", "hip", "opencl"))
     out = gnp.zeros(8, np.float32)
 
     @kernel
@@ -123,6 +125,7 @@ def test_in_place_write_into_tracked_refused(tracked):
 
 def test_non_loss_atomic_refused(tracked):
     """The only supported atomic is `atomic_add` into the `loss=` parameter."""
+    requires_backend(("cuda", "hip", "opencl"))
     out = gnp.zeros(8, np.int32)
 
     @kernel
@@ -138,6 +141,7 @@ def test_non_loss_atomic_refused(tracked):
 
 def test_integer_wrt_refused_in_reverse(tracked):
     """A gradient through an integer array is not representable."""
+    requires_backend(("cuda", "hip", "opencl"))
     ints = gnp.ones(8, np.int32)
     ints.requires_grad = True
     out = gnp.zeros(8, np.float32)
@@ -155,6 +159,7 @@ def test_integer_wrt_refused_in_reverse(tracked):
 
 def test_complex_wrt_refused_by_name(tracked):
     """Complex AD needs the Wirtinger convention settled: refused, pointing at the split."""
+    requires_backend(("cuda", "hip", "opencl"))
     complex_x = gnp.ones(4, np.complex64)
     complex_x.requires_grad = True
     out = gnp.zeros(4, np.float32)
@@ -172,6 +177,7 @@ def test_complex_wrt_refused_by_name(tracked):
 
 def test_device_helper_without_adjoint_refused(tracked):
     """A helper the walk cannot differentiate is a dead end until one is registered."""
+    requires_backend(("cuda", "hip", "opencl"))
     out = gnp.zeros(8, np.float32)
 
     def my_scale(v):
@@ -190,6 +196,7 @@ def test_device_helper_without_adjoint_refused(tracked):
 
 def test_host_region_read_of_tracked_array_refused(tracked):
     """A host statement computing from a tracked array has no adjoint in v1."""
+    requires_backend(("cuda", "hip", "opencl"))
     out = gnp.zeros(8, np.float32)
     scale = gnp.ones(8, np.float32)
     scale.requires_grad = True

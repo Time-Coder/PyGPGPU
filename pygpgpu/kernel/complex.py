@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import ctypes
 import os
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 
@@ -96,19 +96,56 @@ _DTYPES:Dict[str, np.dtype] = {"complex64": np.dtype(np.complex64),
 _REAL_NAMES:Dict[str, str] = {"complex64": "float", "complex128": "double"}
 
 
+def _as_dtype(dtype:object) -> Optional[np.dtype]:
+    """The argument as a numpy dtype, or None when numpy has no dtype for it.
+
+    One narrow-and-convert for the dozen sites below that accept "a dtype, a numpy
+    scalar type, or a spelling of one" as `object`: numpy 2.5.5's stubs narrowed
+    `dtype.__new__` and refuse an `object` argument, so the isinstance check must
+    precede the call -- here, once, instead of copy-pasted at every site. The
+    non-dtype forms are spelled through the classes numpy's stubs accept (a scalar
+    type, a python scalar class, a spelling string); anything else answers None,
+    exactly as the refused `np.dtype(object)` call did.
+    """
+    if isinstance(dtype, np.dtype):
+        return dtype
+    converted:Optional["np.dtype[Any]"] = None
+    if isinstance(dtype, str):
+        try:
+            converted = np.dtype(dtype)
+        except (TypeError, ValueError):
+            converted = None
+    elif isinstance(dtype, type):
+        # A python scalar class (`int`, `float`) or a numpy scalar type: the stubs
+        # accept both. A ctypes class is answered by its numpy mirror below.
+        try:
+            converted = np.dtype(dtype)
+        except (TypeError, ValueError):
+            converted = None
+    elif isinstance(dtype, np.generic):
+        converted = np.dtype(dtype)
+    elif dtype is None:
+        converted = np.dtype(None)
+    if converted is not None:
+        return converted
+    # A ctypes scalar class (the structure layers pass those): its numpy mirror is
+    # the dtype the old direct call answered. Anything else is refused.
+    numpy_type = getattr(dtype, "type", None)
+    if isinstance(numpy_type, type) and issubclass(numpy_type, np.generic):
+        return np.dtype(numpy_type)
+    return None
+
+
 def is_complex(dtype:object) -> bool:
     """True when a dtype is one of the two complex widths this package supports."""
-    if not isinstance(dtype, np.dtype):
-        try:
-            dtype = np.dtype(dtype)
-        except (TypeError, ValueError):
-            return False
-    return dtype.name in _TYPE_NAMES
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    return resolved is not None and resolved.name in _TYPE_NAMES
 
 
 def complex_dtype_of(dtype:object) -> Optional[np.dtype]:
     """The complex dtype itself, when `dtype` is one; None otherwise."""
-    return np.dtype(dtype) if is_complex(dtype) else None
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    return resolved if resolved is not None and resolved.name in _TYPE_NAMES else None
 
 
 def complex_type_name(dtype:object) -> Optional[str]:
@@ -117,9 +154,10 @@ def complex_type_name(dtype:object) -> Optional[str]:
     A complex value gets a name the header already knows instead of the content hash every
     other structure gets, which is what lets the header declare it.
     """
-    if not is_complex(dtype):
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is None or resolved.name not in _TYPE_NAMES:
         return None
-    return _TYPE_NAMES[np.dtype(dtype).name]
+    return _TYPE_NAMES[resolved.name]
 
 
 def dtype_for_type_name(name:object) -> Optional[np.dtype]:
@@ -139,9 +177,10 @@ def is_complex_type(type_name:object) -> bool:
 
 def needs(dtype:object) -> Optional[str]:
     """The macro a generated source defines to compile this complex width's block."""
-    if not is_complex(dtype):
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is None or resolved.name not in _TYPE_NAMES:
         return None
-    return _NEED_MACROS[np.dtype(dtype).name]
+    return _NEED_MACROS[resolved.name]
 
 
 def mixed_needs() -> tuple:
@@ -171,7 +210,8 @@ def wider(first:object, second:object) -> Optional[np.dtype]:
 
 def _is_wide(dtype:object) -> bool:
     """True for a complex128."""
-    return is_complex(dtype) and np.dtype(dtype).name == "complex128"
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    return resolved is not None and resolved.name == "complex128"
 
 
 def _any_double(first:object, second:object) -> bool:
@@ -179,11 +219,10 @@ def _any_double(first:object, second:object) -> bool:
     for candidate in (first, second):
         if candidate is None:
             continue
-        try:
-            name:str = np.dtype(candidate).name
-        except (TypeError, ValueError):
+        resolved:Optional[np.dtype] = _as_dtype(candidate)
+        if resolved is None:
             continue
-        if name == "complex128" or name == "float64":
+        if resolved.name == "complex128" or resolved.name == "float64":
             return True
     return False
 
@@ -200,9 +239,10 @@ def member_names() -> tuple:
 
 def scalar_width(dtype:object) -> Optional[str]:
     """The translator's scalar type name of one component (`float` / `double`)."""
-    if not is_complex(dtype):
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is None or resolved.name not in _TYPE_NAMES:
         return None
-    return _REAL_NAMES[np.dtype(dtype).name]
+    return _REAL_NAMES[resolved.name]
 
 
 def is_complex_record(dtype:object) -> bool:
@@ -240,7 +280,10 @@ def record_complex_type_name(dtype:object) -> Optional[str]:
     """The fixed C name for a complex-shaped *record* dtype, or None."""
     if not is_complex_record(dtype):
         return None
-    width:Optional[str] = _record_width(np.dtype(dtype))
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is None:
+        return None
+    width:Optional[str] = _record_width(resolved)
     return _TYPE_NAMES.get(width) if width is not None else None
 
 
@@ -282,16 +325,18 @@ def member_class(dtype:object) -> Optional[type]:
     form by the caller's `float=` mapping before it reaches here, so this accepts either the
     numpy complex dtype or the record layout.
     """
-    if is_complex(dtype):
-        return _MEMBER_CLASSES[_TYPE_NAMES[np.dtype(dtype).name]]
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is not None and resolved.name in _TYPE_NAMES:
+        return _MEMBER_CLASSES[_TYPE_NAMES[resolved.name]]
     fixed:Optional[str] = record_complex_type_name(dtype)
     return _MEMBER_CLASSES[fixed] if fixed is not None else None
 
 
 def member_dtype(dtype:object) -> Optional[np.dtype]:
     """The numpy complex dtype a member of this class (or dtype) holds."""
-    if is_complex(dtype):
-        return np.dtype(dtype)
+    resolved:Optional[np.dtype] = _as_dtype(dtype)
+    if resolved is not None and resolved.name in _TYPE_NAMES:
+        return resolved
     fixed:Optional[str] = record_complex_type_name(dtype)
     if fixed is None:
         return None

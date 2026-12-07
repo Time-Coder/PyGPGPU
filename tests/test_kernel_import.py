@@ -29,6 +29,7 @@ import pytest
 
 from pygpgpu import kernel_import
 from pygpgpu.kernel.decorator import _probe_backend
+from conftest import requires_backend
 
 # The sources live in examples/kernel_import; the hook resolves a name against a parent
 # package's __path__, so importing through the package keeps the stub next to the sources.
@@ -70,6 +71,7 @@ def test_same_sources_resolve_per_backend(vecops):
 
 def test_bare_call_runs_the_default_backend(vecops):
     """No bracket: the documented probe order supplies the implementation."""
+    requires_backend('cuda', 'hip', 'opencl')
     n = 1024
     a = np.random.rand(n).astype(np.float32)
     b = np.random.rand(n).astype(np.float32)
@@ -211,6 +213,7 @@ def test_a_wrong_dtype_pointer_argument_is_refused(vecops):
 
 def test_the_matching_dtype_still_launches(vecops):
     """The dtype the declaration names keeps working, in place."""
+    requires_backend('opencl')
 
     values:np.ndarray = np.array([1.0, 2.0, -3.0], np.float32)
     vecops.negate["opencl"](values, 3)

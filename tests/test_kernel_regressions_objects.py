@@ -40,6 +40,7 @@ from regressions.subclass_calls_module_helper import scaled
 from regressions.subclass_kernel_identity import Base as SubclassIdentityBase
 from regressions.super_call import CallsSuper
 from regressions.vector_component_store import ComponentStore as _ComponentStore
+from conftest import requires_backend
 
 # ---------------------------------------------------------------------------
 # Group 5 -- a subclass override and the helpers it calls
@@ -237,6 +238,7 @@ def test_a_rendered_frame_reaches_the_image_the_painter_blits():
     must overwrite that same wrapper's bytes; a wrapper built once and never refreshed is a
     black window, which is what this pins.
     """
+    requires_backend(("cuda", "hip", "opencl"))
     import importlib
     import os
     import sys

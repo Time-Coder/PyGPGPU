@@ -14,7 +14,8 @@ from ..translator import (
 
 def _outer_slot_dtype(t:DeviceType)->"np.dtype[Any]":
     """The numpy dtype of a one-element buffer carrying a declared outer scalar."""
-    return np.dtype(_SCALAR_SLOT_DTYPES[t])
+    dtype:"np.dtype[Any]" = _SCALAR_SLOT_DTYPES[t]
+    return dtype
 
 
 def _scalar_slot_value(value:object, t:DeviceType)->object:
@@ -43,7 +44,11 @@ def _outer_scope_value(raw:object, t:DeviceType)->object:
 # One table, derived: the numpy half of the translator's RETURN_SLOT_TYPES IS this
 # mapping -- a second spelling of thirteen entries is how the two drift apart. The
 # complex-value comment lives on the source table (see the translator).
-_SCALAR_SLOT_DTYPES:Dict[str, object] = {
+# The value is the numpy dtype each translated slot carries (the second element of the
+# slot's `Translated` pair): named as what it is, so `np.dtype` receives a dtype instance
+# -- numpy 2.5.5's stubs narrowed `dtype.__new__` and refuse an `object` there, which the
+# bare `object` annotation used to smuggle past on 2.4.
+_SCALAR_SLOT_DTYPES:Dict[str, "np.dtype[Any]"] = {
     name: np_dtype for name, (_spelling, np_dtype)
     in FunctionTranslator.RETURN_SLOT_TYPES.items()
 }
@@ -62,7 +67,7 @@ def _kernel_scalar_argument(value:object, t:DeviceType)->object:
     return value
 
 
-def _return_value(raw:object, dtype:object, kind:str)->object:
+def _return_value(raw:object, dtype:"np.dtype[Any]", kind:str)->object:
     """One value slot's stored element as the python value it represents.
 
     ``kind`` is the translator's type name for the returned position, which is how a
@@ -99,7 +104,7 @@ def _return_value(raw:object, dtype:object, kind:str)->object:
 
         for name, cls in _host_classes().items():
             _VEC_RETURN_TYPES.setdefault(str(np.dtype(cls.numpy_dtype())), cls)
-    vector:object = _VEC_RETURN_TYPES.get(str(np.dtype(dtype)))
+    vector:object = _VEC_RETURN_TYPES.get(str(dtype))
     if vector is not None:
         return vector.from_buffer_copy(np.asarray(raw).tobytes())
     if kind == "c64" or kind == "c128":

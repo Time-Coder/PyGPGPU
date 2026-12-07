@@ -30,6 +30,7 @@ import pytest
 import pygpgpu
 from pygpgpu import get_global_id, inline, kernel
 from pygpgpu.kernel.inline_kernels.launch import _SITES
+from conftest import requires_backend
 
 
 def _close(actual:object, expected:object)->None:
@@ -278,6 +279,7 @@ def test_a_child_kernel_launched_from_a_block_gets_its_extent()->None:
 
 def test_a_backend_without_device_side_launch_says_so()->None:
     """OpenCL has no nested-launch statement, so the block reports it by backend name."""
+    requires_backend('opencl')
     a:np.ndarray = np.arange(4, dtype=np.float32)
     out:np.ndarray = np.zeros(4, dtype=np.float32)
     with pytest.raises(SyntaxError, match="dynamic parallelism"):

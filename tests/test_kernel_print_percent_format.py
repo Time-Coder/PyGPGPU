@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from conftest import requires_backend
 
 from pygpgpu import kernel
 from pygpgpu.kernel.decorator import infer_ctype
@@ -186,6 +187,7 @@ def test_the_opencl_source_casts_the_integer_to_its_own_width():
 
 @pytest.mark.parametrize("backend", ["cuda", "opencl"])
 def test_the_launch_succeeds_on_the_printing_backends(backend):
+    requires_backend('cuda', 'hip', 'opencl')
     """The launch is run too, so a malformed emission that still compiled would show up."""
     a = np.array([1.5, 2.5], dtype=np.float32)
     percent_formats_kernel[backend](a)

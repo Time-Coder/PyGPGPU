@@ -9,6 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -31,6 +32,7 @@ def test_a_host_write_between_launches_reaches_the_device():
     second launch adds `values` into what is on the device -- which must be the host's
     version, [21, 23, 25, 27], not the pool's stale contents.
     """
+    requires_backend('cuda')
     values = np.arange(10, 14, dtype=np.int32)
     result = np.zeros(4, dtype=np.int32)
     fill["cuda"](values, result)
@@ -42,6 +44,7 @@ def test_a_host_write_between_launches_reaches_the_device():
 
 def test_two_launches_chain_without_host_writes():
     """Even with no host write, the second launch must see the first one's result."""
+    requires_backend('cuda')
     values = np.arange(10, 14, dtype=np.int32)
     result = np.zeros(4, dtype=np.int32)
     fill["cuda"](values, result)

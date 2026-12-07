@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from conftest import requires_backend
 
 from pygpgpu import kernel
 
@@ -175,6 +176,7 @@ def _generated_source(backend: str) -> str:
 
 @pytest.mark.parametrize("backend", ["opencl", "cuda"])
 def test_clip_uses_the_backend_native_form(gpu_backend, runner, backend):
+    requires_backend('opencl')
     """OpenCL has a real `clamp` builtin; CUDA does not, so it needs min/max."""
     if backend != gpu_backend:
         pytest.skip(f"generated code is checked on the {backend} backend")

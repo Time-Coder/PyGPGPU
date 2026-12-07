@@ -24,6 +24,7 @@ import ctypes
 
 import numpy as np
 import pytest
+from conftest import requires_backend
 
 from pygpgpu import kernel
 from pygpgpu.kernel.structs import field_type
@@ -257,6 +258,7 @@ def sys_modules_cleanup(name: str) -> None:
 
 @pytest.mark.parametrize("value", [3, 255, 0], ids=["3", "255", "0"])
 def test_a_handwritten_scalar_accepts_a_value_that_fits(narrow_kernel, value):
+    requires_backend('opencl')
     out = np.zeros(4, dtype=np.float32)
     narrow_kernel["opencl"](value, out, np.int32(4))
     assert out[0] == float(value)

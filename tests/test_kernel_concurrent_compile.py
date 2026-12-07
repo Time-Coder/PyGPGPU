@@ -33,6 +33,7 @@ import pytest
 
 from pygpgpu import kernel
 from pygpgpu.kernel import source_paths
+from conftest import requires_backend
 
 
 BACKEND = "opencl"
@@ -178,6 +179,7 @@ def test_a_killed_holders_lock_is_released(cold_cache):
     corpse. That is exactly what happened before this test existed, so the timeout here is
     shortened and the elapsed time is what is asserted.
     """
+    requires_backend('opencl')
     source = source_paths.source_path(__file__, __file__, BACKEND)
     os.makedirs(os.path.dirname(source + ".lock"), exist_ok=True)
 

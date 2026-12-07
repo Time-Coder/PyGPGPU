@@ -2,6 +2,7 @@
 import numpy as np
 
 from pygpgpu import kernel, get_global_id
+from conftest import requires_backend
 
 
 @kernel
@@ -53,5 +54,6 @@ def test_k12_a_zero_length_tail_still_runs(gpu_backend):
 
 def test_k12_python_answers_the_same():
     """The oracle skips the loop the same way."""
+    requires_backend(("cuda", "hip", "opencl"))
     out = np.zeros(0, np.float32)
     assert fill(out) is None

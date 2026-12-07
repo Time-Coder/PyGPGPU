@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 # ---------------------------------------------------------------------------
@@ -186,6 +187,7 @@ def test_a_class_member_store_comes_home(runner):
 
 
 def test_the_member_store_survives_a_non_blocking_launch():
+    requires_backend('cuda', 'hip', 'opencl', 'metal')
     instance = _InstanceWriter()
     out = np.zeros(4, dtype=np.float32)
     instance.run.launch(out).result()

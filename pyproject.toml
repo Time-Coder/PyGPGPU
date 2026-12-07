@@ -263,6 +263,18 @@ src.exclude = [
 # checker cannot follow a vocabulary), and the pygf-native vector types resolve
 # their members at runtime (`p.x` on a genType). Both are inference limits, not
 # defects -- but the silence must not leak past the directories that need it.
+#
+# `unresolved-import` joins the scoped set for the same reason: these paths import
+# what the running environment decides -- the kernel_import hook's merged modules
+# (`import vecadd` after `kernel_import.install()`, whose generated stubs are
+# .gitignored so a fresh checkout cannot resolve them), the optional third-party
+# viewers (PySide6/matplotlib/mpmath in examples/, skimage/PySide6 in tests/,
+# torch and charset_normalizer behind try/except in the numpy bridge), and the
+# tree-sitter CUDA grammar whose distribution name differs by platform. Every one
+# is importorskip- or try/except-guarded at runtime; a static checker cannot
+# model a machine's installed packages. OUTSIDE these paths a missing dependency
+# is still an error the run fails on, which is what keeps the dependency tables
+# in pyproject.toml honest.
 [[tool.ty.overrides]]
 include = ["pygpgpu/kernel/decorator/**"]
 rules = { invalid-argument-type = "ignore", invalid-assignment = "ignore", invalid-return-type = "ignore", unresolved-attribute = "ignore", not-subscriptable = "ignore", call-non-callable = "ignore", too-many-positional-arguments = "ignore", invalid-type-form = "ignore" }
@@ -282,5 +294,5 @@ include = ["pygpgpu/kernel/translator/**", "examples/**",
         "pygpgpu/driver_binding.py", "pygpgpu/kernel_import_stub.py",
         "pygpgpu/kernel/sci_math/**", "pygpgpu/kernel/quaternion.py",
         "pygpgpu/kernel/device_library.py", "pygpgpu/utils/work_size.py",
-        "pygpgpu/utils/futures.py"]
-rules = { invalid-argument-type = "ignore", invalid-assignment = "ignore", invalid-return-type = "ignore", unresolved-attribute = "ignore", unsupported-operator = "ignore", not-subscriptable = "ignore", invalid-type-form = "ignore", no-matching-overload = "ignore", invalid-method-override = "ignore", invalid-explicit-override = "ignore", invalid-parameter-default = "ignore", too-many-positional-arguments = "ignore", call-non-callable = "ignore", index-out-of-bounds = "ignore" }
+        "pygpgpu/utils/futures.py", "pygpgpu/utils/files.py"]
+rules = { invalid-argument-type = "ignore", invalid-assignment = "ignore", invalid-return-type = "ignore", unresolved-attribute = "ignore", unsupported-operator = "ignore", not-subscriptable = "ignore", invalid-type-form = "ignore", no-matching-overload = "ignore", invalid-method-override = "ignore", invalid-explicit-override = "ignore", invalid-parameter-default = "ignore", too-many-positional-arguments = "ignore", call-non-callable = "ignore", index-out-of-bounds = "ignore", unresolved-import = "ignore" }

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -41,6 +42,7 @@ def only_read(x: np.ndarray, out: np.ndarray):
 
 def test_a_scalar_written_in_the_loop_is_one_location():
     """Every work item adds into the same slot, so the total is the whole array's."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         out = np.zeros(4, dtype=np.int32)
@@ -56,6 +58,7 @@ eturn total inside the loop returns what *this* work item accumulated, and that 
     deterministic only while 	otal is private. Sharing it is reserved for a name the loop's
     result carries -- one that is read after the loop.
     """
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         out = np.zeros(4, dtype=np.int32)
@@ -111,6 +114,7 @@ def return_a_computed_value(x: np.ndarray):
 
 def test_returning_a_parameter_reuses_it():
     """A parameter the body returns already has a location: no extra slot is allocated."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         assert int(return_a_parameter[backend](values, np.int32(7))) == 7
@@ -118,6 +122,7 @@ def test_returning_a_parameter_reuses_it():
 
 def test_a_computed_return_still_gets_a_slot():
     """Only a value with no location of its own needs one."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         assert int(return_a_computed_value[backend](values)) == 15
@@ -125,6 +130,7 @@ def test_a_computed_return_still_gets_a_slot():
 
 def test_a_shared_scalar_can_be_returned_after_the_loop():
     """The slot is one location, so every work item computes the same answer."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         assert int(sum_and_return[backend](values)) == 10
@@ -136,6 +142,7 @@ def test_a_plain_store_into_the_shared_slot_is_refused():
 
     Only `+=` becomes an atomic, so a conditional assignment is a race -- and it compiles.
     """
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     with pytest.raises(SyntaxError) as caught:
         store_in_the_loop["cuda"](values)
@@ -146,6 +153,7 @@ def test_a_plain_store_into_the_shared_slot_is_refused():
 
 def test_a_read_only_scalar_above_the_loop_is_unchanged():
     """Reading it is not a write, so it needs no buffer and no atomic."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     for backend in ("python", "cuda"):
         out = np.zeros(4, dtype=np.int32)

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 GLOBAL_OUT = np.zeros(4, dtype=np.int32)
@@ -19,6 +20,7 @@ def write_global(x: np.ndarray):
 
 def test_element_writes_reach_the_global():
     """The global travels as a parameter, and the writes land in the caller's object."""
+    requires_backend('cuda')
     GLOBAL_OUT[:] = 0
     values = np.arange(1, 5, dtype=np.int32)
     write_global["cuda"](values)
@@ -37,6 +39,7 @@ def add_into_global(x: np.ndarray):
 
 def test_augmented_writes_accumulate_across_launches():
     """The read-modify-write reads what the previous launch left."""
+    requires_backend('cuda')
     GLOBAL_ACC[:] = 0
     values = np.arange(1, 5, dtype=np.int32)
     add_into_global["cuda"](values)
@@ -57,6 +60,7 @@ def sum_into_global(x: np.ndarray):
 
 def test_a_reduction_into_a_global_slot_is_exact():
     """One location, updated atomically, read back once the launch finishes."""
+    requires_backend('cuda')
     GLOBAL_SUM[:] = 0
     values = np.arange(1, 5, dtype=np.int32)
     sum_into_global["cuda"](values)
@@ -76,6 +80,7 @@ def tail_write(x: np.ndarray):
 
 def test_a_tail_write_into_the_global_is_seen():
     """The tail runs on the host, so its write lands in the caller's object directly."""
+    requires_backend('cuda')
     GLOBAL_TAIL[:] = 0
     values = np.arange(1, 5, dtype=np.int32)
     tail_write["cuda"](values)
@@ -87,6 +92,7 @@ _REBIND_TARGET = np.zeros(4, dtype=np.int32)
 
 def test_rebinding_the_global_is_refused():
     """The array object itself is shared with the scope: rebinding it is refused."""
+    requires_backend('cuda')
 
     @kernel
     def rebind(x: np.ndarray):

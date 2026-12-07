@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import graph, kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -105,6 +106,7 @@ def test_the_class_form_of_a_method_graph_keeps_the_receiver_explicit():
     so the graph strips it before binding -- and the body runs with the
     graph's own parameters, which is what the numbers here prove.
     """
+    requires_backend('cuda', 'hip', 'opencl')
     holder: _MethodGraphs = _MethodGraphs()
     out = np.zeros(4, dtype=np.float32)
     _MethodGraphs.instance(holder, out, np.float32(7.5))

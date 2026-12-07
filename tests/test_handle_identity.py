@@ -17,6 +17,7 @@ import pytest
 from pygpgpu.cuda.oop.cuobject import CUObject as CudaObject
 from pygpgpu.hip.oop.hipobject import HIPObject
 from pygpgpu.opencl.oop.clobject import CLObject
+from conftest import requires_backend
 
 
 class _CudaHandle(CudaObject):
@@ -118,6 +119,7 @@ def test_constructing_with_a_null_id_does_not_raise():
     (a stale binary's missing kernel, an argument that could not be bound) would otherwise
     crash with a message about `__hash__` -- nowhere near the real cause.
     """
+    requires_backend('cuda', 'hip', 'opencl')
     handle = _CudaHandle(c_void_p(None))
     assert hash(handle) == 0
 

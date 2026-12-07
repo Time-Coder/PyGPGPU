@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -21,6 +22,7 @@ def tail_reduces(x: np.ndarray, out: np.ndarray):
 
 def test_a_tail_statement_only_the_host_can_run():
     """np.sum has no device form: the tail ran on the host, after the launch."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     out = np.zeros(4, dtype=np.int32)
     tail_reduces["cuda"](values, out)
@@ -38,6 +40,7 @@ def tail_indexes_the_result(x: np.ndarray, out: np.ndarray):
 
 def test_a_tail_statement_indexes_the_loops_result():
     """out[3] is the loop's final value by the time the tail runs."""
+    requires_backend('cuda')
     values = np.arange(1, 5, dtype=np.int32)
     out = np.zeros(4, dtype=np.int32)
     tail_indexes_the_result["cuda"](values, out)
@@ -58,5 +61,6 @@ def tail_uses_a_carried_value(x: np.ndarray):
 
 def test_a_tail_return_uses_the_carried_value():
     """The shared slot's final value is what the tail's return hands back."""
+    requires_backend('cuda')
     values = np.array([1, 3, 6, 7], dtype=np.int32)
     assert int(tail_uses_a_carried_value["cuda"](values)) == 1

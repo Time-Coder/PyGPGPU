@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -26,6 +27,7 @@ def selector_probe(x, out):
 
 def test_a_misspelled_backend_names_both_facts():
     """The message must say the string is not a backend AND that it was read as a device."""
+    requires_backend(("cuda", "hip", "opencl"))
     with pytest.raises(ValueError) as caught:
         selector_probe["cuuda"](np.arange(4, dtype=np.float32),
                                 np.zeros(4, dtype=np.float32))
@@ -36,6 +38,7 @@ def test_a_misspelled_backend_names_both_facts():
 
 def test_a_misspelled_backend_still_refuses():
     """The refusal itself must not change: nothing matches, so the call raises."""
+    requires_backend(("cuda", "hip", "opencl"))
     with pytest.raises(ValueError):
         selector_probe["nosuchbackend"](np.arange(4, dtype=np.float32),
                                         np.zeros(4, dtype=np.float32))

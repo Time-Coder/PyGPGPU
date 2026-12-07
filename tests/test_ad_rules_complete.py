@@ -21,6 +21,7 @@ from pygpgpu.ad.rules import (
 from pygpgpu.kernel import sci_math
 from pygpgpu.kernel.builtin_registry import BUILTIN_FUNCTIONS
 from pygpgpu.kernel.translator import _MATH_FUNCS
+from conftest import requires_backend
 
 
 def test_every_builtin_is_ruled_or_refused():
@@ -79,6 +80,7 @@ def test_rules_version_is_stable_and_changes_with_the_table():
 
 def test_user_registered_adjoint_differentiates():
     """A black-box helper with a @grad_for adjoint differentiates against the walk."""
+    requires_backend(("cuda", "hip", "opencl"))
     from pygpgpu import kernel as kernel_factory
     import pygpgpu.numpy as gnp
 

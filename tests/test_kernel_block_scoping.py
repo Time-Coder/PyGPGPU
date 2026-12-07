@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import kernel
+from conftest import requires_backend
 
 
 @kernel
@@ -125,6 +126,7 @@ def test_the_interpreter_reads_the_same_names() -> None:
 def test_statements_python_has_no_device_form_are_refused_wholesale() -> None:
     """`try`/`with`/comprehensions are a feature gap, not a scoping question: the walk
     refuses the statement itself, so no binding question can arise."""
+    requires_backend('cuda')
 
     @kernel
     def uses_try(out: np.ndarray):

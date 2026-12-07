@@ -15,6 +15,7 @@ import pytest
 
 from pygpgpu import config, graph, kernel
 from pygpgpu.graph import decorator as gd
+from conftest import requires_backend
 
 GRAPH_BACKENDS = ("cuda", "hip", "opencl")
 
@@ -66,6 +67,7 @@ def test_config_default_device_decides_a_bare_graph_call(invoke_trace):
 
 
 def test_the_config_list_falls_through_in_order(invoke_trace):
+    requires_backend('cuda')
     """`["cuda", "python"]` tries cuda and runs the oracle only if cuda is gone.
 
     The same explicit fallback chain a kernel call walks -- each entry used
@@ -97,6 +99,7 @@ def test_launch_walks_the_same_path(invoke_trace):
 
 
 def test_a_per_graph_list_overrides_the_process_setting(invoke_trace):
+    requires_backend('cuda')
     """`@graph(default_device=...)` walks its own list, like `@kernel` does.
 
     A graph that named one never consults `config.default_device`; a
