@@ -113,7 +113,8 @@ jobs:
     #   known four (the factory-pattern `unsupported-base` warnings).
     # - a real 3.7 interpreter imports the package and compiles every first-party module
     #   with compileall -- the grammar's own verdict, which no static checker substitutes.
-    name: python 3.7 floor (ubuntu)    runs-on: ubuntu-latest
+    name: python 3.7 floor (ubuntu)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
