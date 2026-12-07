@@ -138,17 +138,16 @@ namespace metal {
     // The MSL atomics deduce the atomic type from the pointer (the generated
     // sources cast it to `(device atomic_uint*)` / `(threadgroup atomic_uint*)`
     // explicitly), and the value answers the wrapper's `value` member. The
-    // three-argument spelling is what `emit_atomic` emits; the spin barrier's
-    // four-argument calls (with `mem_flags`, see metal_codegen.barrier) are
-    // covered by the overloads after them.
+    // arities below are the REAL toolchain surface, deliberately: the macOS 15
+    // CI toolchain (Xcode 16.4, metal 32023) declares the three-argument fetch
+    // forms and the two-argument load/store ONLY -- the `mem_flags` overloads
+    // arrived with Metal 4.1 and its earlier use here failed on the device with
+    // "no matching function for call to". A generated source that names an
+    // arity the header does not declare must fail this check the same way it
+    // fails at compile time, so no mem_flags overload is spelled.
     template<typename T> auto atomic_fetch_add_explicit(T *p, unsigned v,
                                                      memory_order o) -> decltype(p->value) {
         (void)o;
-        decltype(p->value) old = p->value; p->value += v; return old;
-    }
-    template<typename T> auto atomic_fetch_add_explicit(T *p, unsigned v,
-                                                     memory_order o, mem_flags f) -> decltype(p->value) {
-        (void)f;
         decltype(p->value) old = p->value; p->value += v; return old;
     }
     // `atomic_load_explicit` answers the VALUE (an `unsigned`, not the atomic
@@ -158,11 +157,6 @@ namespace metal {
         (void)o;
         return p->value;
     }
-    template<typename T> auto atomic_load_explicit(T *p, memory_order o, mem_flags f)
-            -> decltype(p->value) {
-        (void)o; (void)f;
-        return p->value;
-    }
     template<typename T> void atomic_store_explicit(T *p, unsigned v,
                                                     memory_order o) {
         (void)p; (void)v; (void)o;
@@ -170,10 +164,6 @@ namespace metal {
     template<typename T> bool atomic_compare_exchange_weak_explicit(
         T *p, int *expected, int desired, memory_order a, memory_order b) {
         (void)p; (void)expected; (void)desired; (void)a; (void)b; return false;
-    }
-    template<typename T> bool atomic_compare_exchange_weak_explicit(
-        T *p, int *expected, int desired, memory_order a, memory_order b, mem_flags f) {
-        (void)p; (void)expected; (void)desired; (void)a; (void)b; (void)f; return false;
     }
     template<typename T> auto atomic_fetch_sub_explicit(T *p, unsigned v,
                                                      memory_order o) -> decltype(p->value) {
@@ -209,15 +199,6 @@ namespace metal {
                                                     memory_order o) -> decltype(p->value) {
         (void)o;
         decltype(p->value) old = p->value; p->value = v; return old;
-    }
-    template<typename T> auto atomic_exchange_explicit(T *p, unsigned v,
-                                                    memory_order o, mem_flags f) -> decltype(p->value) {
-        (void)f;
-        decltype(p->value) old = p->value; p->value = v; return old;
-    }
-    template<typename T> void atomic_store_explicit(T *p, unsigned v,
-                                                    memory_order o, mem_flags f) {
-        (void)p; (void)v; (void)o; (void)f;
     }
 }
 """

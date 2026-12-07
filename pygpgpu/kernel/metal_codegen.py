@@ -142,21 +142,23 @@ def barrier()->str:
     form is what makes the slot monotone across a body's many barriers (a
     reduction tree barriers once per step) without a reset -- and without the
     reset, no thread can race ahead into the next barrier and release the group
-    prematurely. Both atomics are `memory_order_relaxed`: the MSL spec names
-    relaxed as the only order the atomic FUNCTIONS accept ("For atomic operations
-    other than atomic_thread_fence, memory_order_relaxed is the only enumeration
-    value"; acquire/release/acq_rel arrived on atomic functions only with Metal
-    4.1) -- the real `xcrun metal` compiler rejected `memory_order_acq_rel` here
-    with "use of undeclared identifier", while every `relaxed` call in the same
-    file compiled. The threadgroup barrier itself is what orders the group's
-    threadgroup memory; the spin keeps the device-memory slot monotone.
+    prematurely. Both atomics are `memory_order_relaxed` and both take the
+    three/two-argument forms: the MSL spec names relaxed as the only order the
+    atomic FUNCTIONS accept ("For atomic operations other than
+    atomic_thread_fence, memory_order_relaxed is the only enumeration value"),
+    and the `mem_flags` overloads arrived with Metal 4.1 -- the macOS 15 CI
+    toolchain (Xcode 16.4, metal 32023) declares the three-argument
+    `atomic_fetch_add_explicit` and the two-argument `atomic_load_explicit`
+    ONLY, so the earlier four-argument spelling failed with "no matching
+    function for call to". The threadgroup barrier itself is what orders the
+    group's threadgroup memory; the spin keeps the device-memory slot monotone.
     """
     return ("{ uint _bc = atomic_fetch_add_explicit(&_barrier_counter[get_group_id(0)], "
-            "1u, memory_order_relaxed, mem_flags::mem_device);"
+            "1u, memory_order_relaxed);"
             "uint _width = (uint)get_local_size(0);"
             "uint _target = ((_bc / _width) + 1u) * _width;"
             "while (atomic_load_explicit(&_barrier_counter[get_group_id(0)], "
-            "memory_order_relaxed, mem_flags::mem_device) < _target) {} }")
+            "memory_order_relaxed) < _target) {} }")
 
 
 def barrier_helpers()->List[str]:
