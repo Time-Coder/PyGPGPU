@@ -43,7 +43,7 @@ def _cond_set_function(context: object) -> object:
     from ...kernel.decorator.cuda_link import _cuda_toolkit, _cuda_tool
     from ..driver import CUDA
 
-    device_name: str = context.device.name  # ty: ignore[unresolved-attribute]
+    device_name: str = context.device.name
     cached: Optional[object] = _CACHE.get(device_name)
     if cached is not None:
         return cached
@@ -56,8 +56,8 @@ def _cond_set_function(context: object) -> object:
             "has to be LINKED in: NVRTC cannot do that, so nvcc is required -- set "
             "CUDA_PATH to a CUDA Toolkit install (or put nvcc on PATH) and try "
             "again")
-    device_obj: object = context.device  # ty: ignore[unresolved-attribute]
-    arch: str = (f"sm_{device_obj.compute_capability_major}"  # ty: ignore[unresolved-attribute]
+    device_obj: object = context.device
+    arch: str = (f"sm_{device_obj.compute_capability_major}"
                  f"{device_obj.compute_capability_minor}")
 
     # The build artifacts live in a cache directory keyed by the device (one
@@ -103,7 +103,7 @@ def _cond_set_function(context: object) -> object:
             f"the linked image of the condition-setter kernel could not be "
             f"extracted from the nvcc build:\n{detail[:900]}")
 
-    context.make_current()  # ty: ignore[unresolved-attribute]
+    context.make_current()
     module = c_void_p()
     blob: bytes = images[0].read_bytes()
     buffer = create_string_buffer(blob, len(blob))

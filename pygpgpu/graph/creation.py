@@ -35,7 +35,7 @@ def is_creation_call(value: ast.expr) -> bool:
             and isinstance(value.func, ast.Attribute)
             and isinstance(value.func.value, ast.Name)
             and value.func.value.id == "np"
-            and value.func.attr in CREATION_FUNCTIONS)  # ty: ignore[unresolved-attribute]
+            and value.func.attr in CREATION_FUNCTIONS)
 
 
 class CreationRecorder:

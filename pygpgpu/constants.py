@@ -85,7 +85,12 @@ class IntEnum(enum.IntEnum):
 class IntFlag(enum.IntFlag):
 
     def __str__(self)->str:
-        if len(list(self)) < 2:
+        # A single member (or zero) renders NAME(value); a composite renders Flag's own
+        # spelling. The power-of-two test replaces `len(list(self))`: the 3.7 typeshed
+        # declares no `__iter__` on IntFlag, so the 3.7 probe (the floor's guard) refused
+        # the iteration as an error -- and at runtime the two spellings answer the same
+        # thing, because a flag's member count equals its set-bit count.
+        if (self.value & (self.value - 1)) == 0:
             return f"{self.name}({self.value})"
         else:
             return enum.Flag.__str__(self)

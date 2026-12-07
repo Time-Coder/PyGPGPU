@@ -117,11 +117,11 @@ class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
         self._is_classmethod: bool = False
         self._is_method: bool = False
         if isinstance(func, classmethod):
-            func = func.__func__  # ty: ignore[unresolved-attribute]
+            func = func.__func__
             self._is_classmethod = True
             self._is_method = True
         elif isinstance(func, staticmethod):
-            func = func.__func__  # ty: ignore[unresolved-attribute]
+            func = func.__func__
         else:
             arg_names: List[str] = list(
                 func.__code__.co_varnames[:func.__code__.co_argcount])

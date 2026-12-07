@@ -267,7 +267,7 @@ class MetalKernel:
                     if self.type_checked:
                         arg_info.check_type(argument)
                     sampler_spec:Tuple[object, object] = \
-                        argument  # ty: ignore[invalid-assignment]
+                        argument
                     filter_spec, _address_spec = sampler_spec
                     state = cmd_queue.context.get_sampler(str(filter_spec),
                                                           str(_address_spec))

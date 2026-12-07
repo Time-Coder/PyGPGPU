@@ -57,9 +57,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install the package and the dev tools
+        # ruff and ty are version-sensitive: a new release can flip the whole-repo
+        # check's verdict overnight -- ty 1.2.0 (released 2026-12-05) reports 163
+        # error-level diagnostics on a tree the pinned version accepts clean, which
+        # turned every run red with no code change. The pins mirror the dev machine's
+        # verified pair (the one the AGENTS.md baselines were recorded against);
+        # upgrade them deliberately, together with a review of the diagnostic set the
+        # new version surfaces -- never through an unpinned range.
         run: |
           python -m pip install -e .
-          python -m pip install "pytest>=8" "ruff>=0.9" "ty>=0.0.60"
+          python -m pip install "pytest>=8" "ruff==0.15.5" "ty==0.0.81"
       - name: Whole-repo check (ruff, ty, the three budgets)
         # ruff and ty are version-sensitive tools; pinning the whole-repo check to
         # the primary pair keeps one canonical verdict instead of four that can
@@ -114,10 +121,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install the dev tools
-        run: python -m pip install "ruff>=0.9" "ty>=0.0.60"
+        # Same pins as the matrix job's install step: the 3.7 probe's diagnostic set
+        # is version-sensitive exactly the same way (the baseline it must equal was
+        # recorded against these versions).
+        run: python -m pip install "ruff==0.15.5" "ty==0.0.81"
       - name: Static 3.7 syntax/type probe (must equal the 3.12 baseline)
+        # The baseline the set must equal is WARNING-level (the four factory-pattern
+        # `unsupported-base` notes), and ty exits non-zero on warnings by default --
+        # so the guard spells the same contract check.py does: only ERROR-level
+        # diagnostics fail the run. A spelling the 3.7 grammar/stubs cannot carry
+        # surfaces as an error and fails here.
         run: |
-          python -m ty check --python-version 3.7
+          python -m ty check --python-version 3.7 --exit-zero-on-warning
       - uses: actions/setup-python@v5
         with:
           python-version: "3.7"
