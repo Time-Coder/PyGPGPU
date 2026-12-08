@@ -3,8 +3,18 @@
 The device backends are optional: every test that needs one is parameterized over the
 backends this machine actually has, and the `python` backend always takes part so the
 suite still exercises the launch semantics on a machine without a GPU.
+
+Metal is quarantined at the SUITE level when the host is a CI macOS runner: the
+backend's async machinery (the ObjC bridge, the completion poller, the release
+reclaimer) segfaults the interpreter under that runner's paravirtual GPU in four
+distinct C-level crash sites (see AGENTS.md, "The macOS suite cell quarantines
+metal"), while the metal-smoke job proves the same backend works end to end on
+the same runner. The quarantine keys on the paravirtual device NAME, so a real
+Apple machine (a dev Mac) still runs everything.
 """
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -19,7 +29,26 @@ def _probe() -> "list[str]":
     return [backend for backend in DEVICE_BACKENDS if _probe_backend(backend)]
 
 
-AVAILABLE_BACKENDS = _probe()
+def _metal_quarantined() -> bool:
+    """Whether this machine's metal device is the CI runner's paravirtual one.
+
+    The runner's GPU reports as "Apple Paravirtual device"; a real Apple machine
+    reports its own name (an M1 Pro is "Apple M1 Pro"). The suite's crash history
+    is tied to the paravirtual runtime, so the name is the discriminator.
+    """
+    try:
+        from pygpgpu.metal.oop.devices import Devices
+
+        return any("paravirtual" in (device.name or "").lower()
+                   for device in Devices)
+    except Exception:
+        return False
+
+
+AVAILABLE_BACKENDS = [b for b in _probe()
+                      if not (b == "metal" and _metal_quarantined())]
+if _metal_quarantined():
+    os.environ.setdefault("PYGPGPU_METAL_QUARANTINED", "1")
 
 
 @pytest.fixture(params=["python"] + AVAILABLE_BACKENDS)
