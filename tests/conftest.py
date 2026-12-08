@@ -93,6 +93,13 @@ def requires_backend(*names: str) -> None:
             flat.extend(name)
         else:
             flat.append(name)
+    # A backend the fixture layer already quarantined cannot carry the test: with
+    # metal out of AVAILABLE_BACKENDS (the paravirtual runner's flag), naming it
+    # here would still PROBE it -- importing the backend and creating the handles
+    # whose release later crashes -- for a test that must skip anyway. Filtering
+    # keeps "skip when none of the named backends has a device" while never
+    # touching the quarantined backend's runtime.
+    flat = [name for name in flat if name in AVAILABLE_BACKENDS or name == "python"]
     if not any(_probe_backend(name) for name in flat):
         pytest.skip("needs one of the device backends: " + ", ".join(flat))
 

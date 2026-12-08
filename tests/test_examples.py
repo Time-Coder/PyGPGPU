@@ -37,7 +37,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_backend
+from conftest import AVAILABLE_BACKENDS, requires_backend
 from pygpgpu.kernel.decorator import _probe_backend
 
 EXAMPLES_DIR = Path(__file__).parent.parent / "examples"
@@ -152,7 +152,13 @@ def _requires_backends(script: str) -> None:
             pytest.skip(f"{script} launches on {', '.join(named)} by name; "
                         f"this machine lacks: {', '.join(missing)}")
         return
-    requires_backend(*ONE_OF_BACKENDS.get(script, ("cuda", "hip", "opencl", "metal")))
+    # The default contract, with the fixture layer's quarantine respected: a
+    # backend that is out of AVAILABLE_BACKENDS (metal on the paravirtual runner)
+    # must not be PROBED here either -- importing it creates the handles whose
+    # release later crashes, for a test that would skip anyway.
+    usable = [name for name in ("cuda", "hip", "opencl", "metal")
+              if name in AVAILABLE_BACKENDS]
+    requires_backend(*usable)
 
 
 def _run(script: str) -> subprocess.CompletedProcess:

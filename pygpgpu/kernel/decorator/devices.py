@@ -1,5 +1,6 @@
 # Backend and device selection: the probe order, the selectors, the defaults.
 from __future__ import annotations
+import os
 import sys
 import threading
 from typing import (
@@ -260,7 +261,18 @@ def _probe_backend(backend:str)->Optional[str]:
     """Probe whether a backend is usable: enumerating at least one device counts as usable.
 
     Backend packages load their runtime (nvcuda/amdhip64/OpenCL) only at import time; failures are treated as unavailable, and the reason is kept so a machine with no runtime at all can say what it tried (see `_no_runtime_message`).
+
+    `PYGPGPU_RUNNER_PARAVIRTUAL=1` refuses metal WITHOUT importing it. The macOS 15 CI
+    runner's paravirtual GPU segfaults the interpreter inside the Objective-C runtime
+    later -- four crash sites across runs 17-22, one of them the release reclaimer
+    releasing the very handles this probe creates -- so the suite must not even
+    enumerate its devices. The variable is set only by this repository's own workflow;
+    no user machine and no dev Mac ever sets it, so this changes nothing elsewhere.
     """
+    if (backend == "metal"
+            and os.environ.get("PYGPGPU_RUNNER_PARAVIRTUAL", "") == "1"):
+        _probe_failure_of[backend] = "quarantined by PYGPGPU_RUNNER_PARAVIRTUAL"
+        return None
     try:
         if _backend_devices(backend):
             return backend
