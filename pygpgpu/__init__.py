@@ -26,7 +26,7 @@ from typing import List, Optional, Sequence
 # It is a literal rather than an `importlib.metadata` lookup because PyGPGPU still
 # supports Python 3.7, where `importlib.metadata` does not exist, and because a
 # source tree that was never installed would otherwise have no version at all.
-__version__ = "0.2.5"
+__version__ = "0.3.0"
 
 # pygf owns the whole numpy surface for its types: importing it patches numpy.array
 # (patch_nparray), the array constructors, and installs the VectorArray view whose
