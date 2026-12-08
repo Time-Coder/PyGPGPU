@@ -155,7 +155,12 @@ def test_type_map_refuses_a_non_mapping():
 
 
 def test_default_device_reports_the_probe_order_until_it_is_set():
-    assert config.default_device == ["cuda", "hip", "metal", "opencl"]
+    # The order the getter reports is DEFAULT_BACKEND_ORDER itself -- which is
+    # platform-dependent (metal first on darwin), so the comparison reads the
+    # constant rather than hardcoding the non-darwin spelling.
+    from pygpgpu.kernel.decorator.devices import DEFAULT_BACKEND_ORDER
+
+    assert config.default_device == list(DEFAULT_BACKEND_ORDER)
 
 
 def test_default_device_accepts_a_single_selector():
@@ -176,7 +181,9 @@ def test_default_device_accepts_a_tuple():
 def test_default_device_none_restores_the_probe_order():
     config.default_device = ["cuda:0"]
     config.default_device = None
-    assert config.default_device == ["cuda", "hip", "metal", "opencl"]
+    from pygpgpu.kernel.decorator.devices import DEFAULT_BACKEND_ORDER
+
+    assert config.default_device == list(DEFAULT_BACKEND_ORDER)
 
 
 def test_default_device_reports_a_copy():

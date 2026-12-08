@@ -87,9 +87,11 @@ def test_a_missing_runtime_still_imports_and_fails_at_the_call():
         import ctypes
         import platform
         real = ctypes.CDLL
-        # The driver's own DLL name differs per platform, so the simulation matches
-        # whichever one this machine would really load.
-        target = 'nvcuda' if platform.system() == 'Windows' else 'libcuda.so'
+        # The driver's own DLL name differs per platform (nvcuda.dll on Windows,
+        # libcuda.so on Linux, libcuda.dylib on macOS), so the simulation matches
+        # whichever stem this machine would really load -- 'libcuda' covers both
+        # the .so and the .dylib spelling without matching anything else.
+        target = 'nvcuda' if platform.system() == 'Windows' else 'libcuda'
 
         def fake(name, *args, **kwargs):
             if isinstance(name, str) and target in name.lower():

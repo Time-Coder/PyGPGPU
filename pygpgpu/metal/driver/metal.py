@@ -61,6 +61,14 @@ class MetaMetal(type):
 
     @staticmethod
     def dll():
+        if MetaMetal.last_init_error is not None:
+            # init() recorded a failure (no framework, or the paravirtual-runner
+            # quarantine): re-raise it as the driver's own load failure instead of
+            # handing a None handle into bind_entry_point, which would surface as a
+            # bare AttributeError one frame deeper. The other drivers' contracts --
+            # "the failure surfaces at the call with the driver's own error" -- are
+            # the shape this keeps.
+            raise OSError(str(MetaMetal.last_init_error)) from None
         if MetaMetal.__dll is None:
             MetaMetal.__dll = CDLL(METAL_FRAMEWORK)
         return MetaMetal.__dll
