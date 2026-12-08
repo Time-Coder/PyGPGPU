@@ -42,11 +42,20 @@ def float_to_uint8(a, out):
 
 @pytest.mark.parametrize("dtype", [np.int32, np.int64, np.uint8], ids=["int32", "int64", "uint8"])
 def test_a_float_to_int_store_answers_on_every_backend(backend, dtype):
-    """The defect itself: PoCL failed to link; every backend must answer the value."""
-    a = np.array([1.9, -1.9, 3.0], dtype=np.float32)
+    """The defect itself: PoCL failed to link; every backend must answer the value.
+
+    The expected values are built with numpy's own ITEM ASSIGNMENT (`holder[:] =
+    values`) rather than `astype`: on aarch64 numpy 2.x the two disagree for a
+    negative float into an unsigned slot (astype saturates to 0, assignment keeps
+    the C wrap -- 255), and the package's rule everywhere is the wrap, which is
+    what both the interpreter backend's plain store and the device's cast answer.
+    On x86 the two spellings agree, so the values are unchanged there.
+    """
+    values = np.array([1.9, -1.9, 3.0], dtype=np.float32)
     out = np.zeros(3, dtype=dtype)
-    float_to_int32[backend](a, out)
-    expected = np.array([1.9, -1.9, 3.0], dtype=np.float32).astype(dtype)
+    float_to_int32[backend](values, out)
+    expected = np.empty(3, dtype=dtype)
+    expected[:] = values
     np.testing.assert_array_equal(out, expected)
 
 

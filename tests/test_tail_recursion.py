@@ -173,7 +173,15 @@ def test_the_interpreter_backend_runs_the_original_recursion():
         except RecursionError:
             answer["value"] = "recursion"
 
-    threading.stack_size(64 * 1024)
+    # The squeeze is a test-only instrument (a RecursionError here is one of the two
+    # accepted outcomes), and it is best-effort on purpose: a platform whose
+    # PTHREAD_STACK_MIN exceeds 64 KiB (aarch64 glibc: 128 KiB) refuses the size
+    # with ValueError, and the test's assertion tolerates the unsqueezed answer
+    # either way -- 20 frames fit on any default stack.
+    try:
+        threading.stack_size(64 * 1024)
+    except (ValueError, OSError):
+        pass
     worker:threading.Thread = threading.Thread(target=work)
     worker.start()
     worker.join()
