@@ -48,11 +48,26 @@ jobs:
             python-version: "3.12"
           # macOS on Apple silicon: the Metal-first probe order, and the one real
           # GPU device backend a hosted runner can exercise (Metal's smoke path).
+          # `paravirtual` carries the suite's metal quarantine flag so the env
+          # var lands ONLY on the runner whose GPU it names (see the suite
+          # step's comment).
           - os: macos-15
             python-version: "3.12"
+            paravirtual: true
           # One newer-interpreter cell: the next line after the maintained pair.
           - os: ubuntu-latest
             python-version: "3.13"
+          # One arm64 cell: the suite on a different architecture. The wheel is
+          # pure python, but the package's behavior is not architecture-free --
+          # ctypes struct layouts and the vec_types' device-vs-host dtype
+          # arithmetic answer `sizeof`/`itemsize` questions, the three
+          # tree-sitter grammars load their native extensions, and the cache
+          # concurrency story leans on threading primitives. The grammar
+          # packages ship manylinux2014_aarch64 wheels (0.0.6/0.21.6/0.1.3),
+          # so the install is wheel-fast; the suite cell skips device
+          # parameterizations like every other GPU-less runner.
+          - os: ubuntu-24.04-arm
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -71,20 +86,28 @@ jobs:
           python -m pip install "pytest>=8" "ruff==0.15.5" "ty==0.0.81"
       - name: Whole-repo check (ruff, ty, the three budgets)
         # ruff and ty are version-sensitive tools; pinning the whole-repo check to
-        # the primary pair keeps one canonical verdict instead of four that can
+        # the primary pair keeps one canonical verdict instead of N that can
         # drift apart across OS/toolchain builds. The suite (next step) runs
-        # everywhere.
-        if: matrix.os != 'macos-15' && matrix.python-version == '3.12'
+        # everywhere. The OS names are spelled rather than negating macos:
+        # "everything but macOS" would silently pull in new cells (the arm64
+        # one) whose check verdict would then have to be maintained too, and
+        # ruff/ty are architecture-independent -- the arm cell validates the
+        # suite's behavior, not the linters'.
+        if: matrix.python-version == '3.12' && (matrix.os == 'ubuntu-latest' || matrix.os == 'windows-latest')
         run: python check.py
       - name: Test suite (python backend + host-side structural suites)
-        # PYGPGPU_RUNNER_PARAVIRTUAL=1 quarantines metal in the suite process: this
-        # runner's paravirtual GPU segfaults the interpreter inside the Objective-C
-        # runtime under the suite's threading, in four distinct crash sites across
-        # runs 17-22 (see AGENTS.md). The metal-on-apple-silicon job is the
-        # designated metal coverage -- its tour passes 8/8 on the same runner.
+        # PYGPGPU_RUNNER_PARAVIRTUAL=1 quarantines metal in the suite process: the
+        # macOS runner's paravirtual GPU segfaults the interpreter inside the
+        # Objective-C runtime under the suite's threading, in four distinct crash
+        # sites across runs 17-22 (see AGENTS.md). The flag travels on the matrix
+        # (`paravirtual: true` on the macOS cell only) rather than being set for
+        # every cell, because on Linux the gate could never match and a flag
+        # whose name lies about its reach breeds confusion later. The
+        # metal-on-apple-silicon job is the designated metal coverage -- its tour
+        # passes 8/8 on the same runner.
         env:
-          PYGPGPU_RUNNER_PARAVIRTUAL: "1"
-        if: matrix.os != 'macos-14' && matrix.python-version == '3.12'
+          PYGPGPU_RUNNER_PARAVIRTUAL: ${{ matrix.paravirtual && '1' || '' }}
+        if: matrix.os != 'macos-15' && matrix.python-version == '3.12'
         run: python -m pytest tests -q
 
   metal-smoke:
