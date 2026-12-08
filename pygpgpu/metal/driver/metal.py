@@ -23,6 +23,8 @@ the `Func` pattern here.
 """
 from __future__ import annotations
 
+import os
+
 from typing import Callable, Dict, Optional
 from ctypes import CDLL, c_size_t, c_void_p
 
@@ -157,6 +159,16 @@ def init()->None:
     so calling back into it here would wait for itself -- a deadlock.
     """
     try:
+        if os.environ.get("PYGPGPU_RUNNER_PARAVIRTUAL", "") == "1":
+            # The paravirtual-runner quarantine: record and leave, BEFORE the
+            # framework is touched. Enumerating this runner's devices creates the
+            # handles whose later release segfaults the interpreter (see AGENTS.md,
+            # "The macOS suite cell quarantines metal"); import-time collection of
+            # the metal test modules reaches here regardless of what the probe
+            # decided, so the guard lives at the one place every entry crosses.
+            MetaMetal.last_init_error = RuntimeError(
+                "metal is quarantined on this host by PYGPGPU_RUNNER_PARAVIRTUAL")
+            return
         ObjC.load()
         MetaMetal.dll()  # raises OSError where Metal.framework is absent
         # Register the selectors the backend's oop layer uses, once. SEL values
