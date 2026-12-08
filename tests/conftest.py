@@ -30,25 +30,20 @@ def _probe() -> "list[str]":
 
 
 def _metal_quarantined() -> bool:
-    """Whether this machine's metal device is the CI runner's paravirtual one.
+    """Whether this host is the CI runner whose paravirtual GPU cannot host metal.
 
-    The runner's GPU reports as "Apple Paravirtual device"; a real Apple machine
-    reports its own name (an M1 Pro is "Apple M1 Pro"). The suite's crash history
-    is tied to the paravirtual runtime, so the name is the discriminator.
+    The macOS 15 runner sets `PYGPGPU_RUNNER_PARAVIRTUAL=1` in its suite step --
+    an explicit declaration, not a probe: probing metal to LEARN the device name
+    is what creates the handles whose release later crashes (see AGENTS.md, "The
+    macOS suite cell quarantines metal"). A local repro on a real Mac sets the
+    variable by hand; every other machine, a dev Mac included, probes and runs
+    metal normally.
     """
-    try:
-        from pygpgpu.metal.oop.devices import Devices
-
-        return any("paravirtual" in (device.name or "").lower()
-                   for device in Devices)
-    except Exception:
-        return False
+    return os.environ.get("PYGPGPU_RUNNER_PARAVIRTUAL", "") == "1"
 
 
 AVAILABLE_BACKENDS = [b for b in _probe()
                       if not (b == "metal" and _metal_quarantined())]
-if _metal_quarantined():
-    os.environ.setdefault("PYGPGPU_METAL_QUARANTINED", "1")
 
 
 @pytest.fixture(params=["python"] + AVAILABLE_BACKENDS)
