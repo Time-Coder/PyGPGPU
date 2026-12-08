@@ -59,7 +59,12 @@ def test_a_float_to_int_store_answers_on_every_backend(backend, dtype):
     out = np.zeros(3, dtype=dtype)
     float_to_int32[backend](values, out)
     expected = np.empty(3, dtype=dtype).view(_IntegerStoreView)
-    expected[:] = values
+    # Per ELEMENT, with the float handed as a scalar: the view's wrap fires on a
+    # scalar float value, and a slice assignment would hand the whole array to
+    # numpy's own store, which is the saturating behavior this oracle must not
+    # use (that is the point of the view).
+    for index in range(3):
+        expected[index] = values[index]
     np.testing.assert_array_equal(out, expected.view(np.ndarray))
 
 
