@@ -44,19 +44,23 @@ def float_to_uint8(a, out):
 def test_a_float_to_int_store_answers_on_every_backend(backend, dtype):
     """The defect itself: PoCL failed to link; every backend must answer the value.
 
-    The expected values are built with numpy's own ITEM ASSIGNMENT (`holder[:] =
-    values`) rather than `astype`: on aarch64 numpy 2.x the two disagree for a
-    negative float into an unsigned slot (astype saturates to 0, assignment keeps
-    the C wrap -- 255), and the package's rule everywhere is the wrap, which is
-    what both the interpreter backend's plain store and the device's cast answer.
-    On x86 the two spellings agree, so the values are unchanged there.
+    The expected values come from the package's OWN store rule, not from a numpy
+    spelling: a float into an integer slot truncates toward zero and reduces
+    modulo the destination's width (K-27's `_IntegerStoreView`), which is what
+    both the interpreter backend's store and the device's cast answer. numpy's
+    `astype`/assignment is the wrong oracle for this -- aarch64 numpy 2.x
+    SATURATES a negative float into an unsigned slot (0 where the rule answers
+    255), so pinning against it would make the test assert one answer on x86 and
+    another on arm for the same kernel.
     """
+    from pygpgpu.kernel.python_backend.analysis import _IntegerStoreView
+
     values = np.array([1.9, -1.9, 3.0], dtype=np.float32)
     out = np.zeros(3, dtype=dtype)
     float_to_int32[backend](values, out)
-    expected = np.empty(3, dtype=dtype)
+    expected = np.empty(3, dtype=dtype).view(_IntegerStoreView)
     expected[:] = values
-    np.testing.assert_array_equal(out, expected)
+    np.testing.assert_array_equal(out, expected.view(np.ndarray))
 
 
 def test_a_float_to_int64_store_answers_on_every_backend(backend):
