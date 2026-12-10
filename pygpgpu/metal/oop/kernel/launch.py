@@ -164,9 +164,15 @@ class BoundKernel(_BoundKernelAsyncMixin):
         # have their own argument table and their own binding call.
         for index, value, kind in bound:
             if kind == BOUND_BUFFER:
+                # A zero-copy buffer that wraps the caller's page window binds at
+                # the array's own offset into it: the window's start is aligned to
+                # Metal's 16 KiB, the array may sit inside it, and the parameter's
+                # device address is the window plus that offset. A buffer of our
+                # own carries no offset (the attribute defaults to 0).
                 ObjC.send(encoder, "setBuffer:offset:atIndex:",
                           (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),
-                          ctypes.c_void_p, value.id, 0, index)
+                          ctypes.c_void_p, value.id,
+                          int(getattr(value, "_gnp_offset", 0) or 0), index)
             elif kind == BOUND_TEXTURE:
                 ObjC.send(encoder, "setTexture:atIndex:",
                           (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),

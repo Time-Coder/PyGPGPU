@@ -293,6 +293,19 @@ class MetalKernel:
                 else:
                     if self.type_checked:
                         arg_info.check_type(argument)
+                    # A structure BY VALUE whose layout declares pointer members
+                    # (`device float* xs` inside the record): the members' arrays
+                    # upload to their own buffers and the records' slots carry the
+                    # GPU addresses, so the value's bytes are packed AFTER those
+                    # slots are filled -- and the member buffers join the launch's
+                    # entries, which is what brings a written member's bytes home.
+                    if isinstance(argument, (ctypes.Structure, ctypes.Union)) \
+                            and any(field[0].startswith("_")
+                                    and "ptr_" in field[0]
+                                    for field in getattr(argument, "_fields_", ())):
+                        member_entries:List[Tuple["Buffer", object, object]] = \
+                            argument.apply_pointers(cmd_queue)
+                        entries.extend(member_entries)
                     bound.append((buffer_index,
                                   _scalar_bytes(arg_info.base_type_str, argument),
                                   BOUND_BYTES))

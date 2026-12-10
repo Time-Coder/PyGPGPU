@@ -30,10 +30,19 @@ def _finish_buffer(buffer:"Buffer", host_value:object,
     asynchronous poller the same pair.
 
     StorageModeShared makes the device's bytes the host's bytes, so the read-back is
-    a copy from the buffer's own contents.
+    a copy from the buffer's own contents -- except for a buffer that WRAPS the
+    caller's pages (zero-copy), whose device writes are already in the caller's
+    array and whose copy would only overwrite them with a mis-addressed window
+    read (see the comment at the check below).
     """
     try:
-        if need_read_back and error is None and host_value is not None:
+        # A zero-copy buffer that wraps the caller's pages needs no copy at all --
+        # the device wrote the caller's array directly. The window's alignment is
+        # also why the copy must not run "corrected" instead: the array may sit in
+        # the middle of the wrapped window, so reading from the window's start
+        # would paste another array's bytes onto this one. No copy is the answer.
+        wraps:bool = getattr(buffer, "wraps_host_memory", False)
+        if need_read_back and not wraps and error is None and host_value is not None:
             if isinstance(host_value, np.ndarray):
                 source = ctypes.string_at(buffer._contents(), buffer.size)
                 host_value.reshape(-1).view(np.uint8)[:buffer.size] = np.frombuffer(

@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 # MTLResourceOptions: StorageModeShared is (0 << 4); on macOS the CPU can map it.
 MTL_RESOURCE_STORAGE_MODE_SHARED:int = 0
 
+# `newBufferWithBytesNoCopy` wraps the caller's own pages, so the allocation must
+# be page-aligned in size as well as address (Metal checks both on the MTLDevice).
+MTL_BUFFER_MIN_ALIGNMENT:int = 0x4000          # 16 KiB, the MTLBufferAlignment
+
 
 class Buffer(MTLObject):
     """A `MTLBuffer` with the host-copy surface the shared launch code expects."""
@@ -44,6 +48,12 @@ class Buffer(MTLObject):
         self._data:Union[bytes, bytearray, np.ndarray, None] = data
         self._host_ptr:Optional[int] = None
         self._using:bool = False
+        # True when this buffer IS the caller's own memory (`newBufferWithBytesNoCopy`
+        # wrapped it): a kernel write lands in the caller's array with no copy, which
+        # is what makes zero-copy real on this backend. The allocation path sets it;
+        # `write`/`read` need no special case, because their memmove source and
+        # destination are the same address then -- a no-op copy is still correct.
+        self._wrapped_host_ptr:Optional[int] = None
         # The claim's serial and its lock: `use` hands one out, a release validates it
         # (see unuse). The lock matters the moment an asynchronous launch releases
         # from its poller thread while the caller's next launch claims here.
@@ -77,6 +87,73 @@ class Buffer(MTLObject):
         self._host_ptr = self._contents()
 
     # ---- the MemObject surface ----
+
+    @classmethod
+    def wrap_host_memory(cls, context:"Context", host_ptr:int, size:int)->"Buffer":
+        """A `MTLBuffer` that IS the caller's own bytes -- zero-copy, no allocation.
+
+        `newBufferWithBytesNoCopy:length:options:deallocator:` wraps a caller-owned
+        page-aligned range instead of allocating one: the device reads and writes the
+        very address the host array lives at, so an upload and a read-back are both
+        no-ops and a kernel write is visible in the caller's array the moment the
+        command buffer completes. The deallocator block is a literal NULL dispatch
+        pointer, which tells Metal the caller keeps the memory alive -- this buffer
+        must not outlive the array it wrapped, and the gnp binding that creates it
+        holds the array for the binding's own lifetime.
+
+        Metal refuses the call unless BOTH the address and the length are aligned to
+        `MTL_BUFFER_MIN_ALIGNMENT`; the gnp binding's `_aligned_range` already pages
+        the window, so the caller here is expected to hand over an aligned one. The
+        answer still verifies the mapping the way the CUDA path verifies its
+        registration: `contents` must come back as the wrapped address, or zero-copy
+        is not guaranteed and the caller falls back to a copying buffer.
+
+        Answers None when the device refuses the wrap (an odd page, a runtime that
+        no longer supports it); raising is the caller's decision, because a refusal
+        means "this range cannot be zero-copied", which the caller may absorb.
+        """
+        aligned_ptr:int = int(host_ptr)
+        aligned_size:int = int(size)
+        if aligned_ptr % MTL_BUFFER_MIN_ALIGNMENT \
+                or aligned_size % MTL_BUFFER_MIN_ALIGNMENT:
+            return None
+        buffer_id:int = ObjC.send_ptr(
+            context.device.id,
+            "newBufferWithBytesNoCopy:length:options:deallocator:",
+            (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p),
+            aligned_ptr, aligned_size, MTL_RESOURCE_STORAGE_MODE_SHARED, None)
+        if not buffer_id:
+            return None
+        # The proof the wrap really is the caller's memory: `contents` reads back
+        # the address we handed over. A runtime that kept a private copy would not.
+        # Verified BEFORE the handle becomes an MTLObject, so a refusal releases
+        # the one reference this call owns exactly once -- constructing first would
+        # put the handle under the reclaimer AND leave this explicit release beside it.
+        contents:int = ObjC.send(buffer_id, "contents", (), ctypes.c_void_p)
+        if int(contents) != aligned_ptr:
+            ObjC.release(int(buffer_id))
+            return None
+        buffer:Buffer = cls.__new__(cls)
+        MTLObject.__init__(buffer, buffer_id)
+        buffer._context = context
+        buffer._flags = None
+        buffer._kernel_flags = KernelFlags(0)
+        buffer._data = None
+        buffer._host_ptr = aligned_ptr
+        buffer._using = False
+        buffer._wrapped_host_ptr = aligned_ptr
+        buffer._claim_lock = threading.Lock()
+        buffer._claim_serial = 0
+        buffer._dirty_on_device = False
+        buffer._dirty_on_host = False
+        buffer._device_dirty_time = 0.0
+        buffer._size = int(aligned_size)
+        return buffer
+
+    @property
+    def wraps_host_memory(self)->bool:
+        """True when this buffer IS a caller array's own bytes (zero-copy)."""
+        return self._wrapped_host_ptr is not None
 
     @property
     def context(self)->"Context":

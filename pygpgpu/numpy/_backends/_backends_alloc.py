@@ -1,6 +1,7 @@
 # Allocating a device buffer, and the zero-copy variants of it.
 from __future__ import annotations
 from ._backends_pinning import (
+    _PAGE_SIZE,
     _aligned_range,
     _attach_holder,
     _device_pointer,
@@ -10,6 +11,10 @@ from ._backends_pinning import (
 from ._backends_zerocopy import zero_copy_supported
 from typing import Callable, Optional
 from .._devices import Target, context_for
+
+# Metal's own buffer-alignment requirement for `newBufferWithBytesNoCopy`
+# (`MTLBufferAlignment`, 16 KiB on every Apple GPU).
+_MTL_ALIGNMENT: int = 0x4000
 
 
 
@@ -59,6 +64,33 @@ def _allocate_zero_copy(target: Target, context: object, size: int,
 def _allocate_zero_copy_metal(context: object, size: int, host_ptr: int) -> object:
     from ...metal.oop.buffer import Buffer
 
+    # The honest zero-copy: wrap the caller's own pages with
+    # `newBufferWithBytesNoCopy`, so the device reads and writes the array's
+    # address itself. The window has to be page-aligned in address AND length
+    # (Metal checks both), which `_aligned_range` already guarantees -- it is
+    # the same page window the CUDA/HIP registration covers.
+    start: int = (int(host_ptr) // _PAGE_SIZE) * _PAGE_SIZE
+    offset: int = int(host_ptr) - start
+    registered: int = ((offset + int(size) + _PAGE_SIZE - 1) // _PAGE_SIZE) * _PAGE_SIZE
+    # The alignment Metal demands is stricter than a page (16 KiB); grow the
+    # window to the alignment's own multiple when the page-rounded one falls
+    # short, so a small array still wraps rather than falling back to a copy.
+    if registered % _MTL_ALIGNMENT:
+        registered = ((registered // _MTL_ALIGNMENT) + 1) * _MTL_ALIGNMENT
+    wrapped = Buffer.wrap_host_memory(context, start, registered)
+    if wrapped is not None:
+        wrapped._gnp_host_mapped = True
+        # The offset the binding applies to reads inside the wrapped window:
+        # the device address of `array[0]` is the window's start plus the
+        # array's offset into it, the same bookkeeping the CUDA path keeps.
+        wrapped._gnp_offset = offset
+        return wrapped
+
+    # The device refused the wrap (an odd address for the 16 KiB alignment, or
+    # a runtime that no longer honors it). Fall back to the historical path: a
+    # shared allocation of our own, which zero-copy only when Metal hands it
+    # back at the array's own address -- which for a caller-owned numpy array
+    # it never does, so the refusal below is the honest answer for that array.
     buffer = Buffer(context, size=size)
     contents = int(buffer._contents())
     if contents == 0:
@@ -70,8 +102,11 @@ def _allocate_zero_copy_metal(context: object, size: int, host_ptr: int) -> obje
         # A Metal buffer of our own still needs the array's bytes; the binding keeps a
         # copy in that case, which the caller asked not to happen.
         raise NotImplementedError(
-            "Metal could not hand back a shared buffer at the array's own address, so "
-            "zero-copy cannot be guaranteed for this array")
+            "Metal could not wrap the array's own pages for zero-copy (the 16 KiB "
+            "alignment needs an aligned window) and its allocator would not place a "
+            "shared buffer at the array's address, so zero-copy cannot be guaranteed "
+            "for this array. Use zero_copy=False (the default), which stages the "
+            "values through a copying buffer")
     return buffer
 
 
