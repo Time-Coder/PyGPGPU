@@ -125,7 +125,9 @@ class Program(HIPObject):
         elif name in self.structs:
             return self.structs[name]
         else:
-            raise KeyError(name)
+            raise KeyError(
+                f"the program declares no kernel or structure named {name!r} "
+                f"(kernels: {', '.join(self.kernel_infos) or 'none'})")
 
     @override    
     @staticmethod

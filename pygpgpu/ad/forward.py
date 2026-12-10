@@ -380,9 +380,14 @@ class JVPBuilder:
         try:
             partials:List[Optional[ast.expr]] = rule.partials(wrapped)
         except Exception as e:
-            raise self._error(
+            # A rule's own failure is a BUG in this package, not a rejection of the
+            # user's source: an exception escaping `partials` means the rule built an
+            # expression the AST cannot carry. It reads as a RuntimeError (an AD
+            # SyntaxError would point at the user's line) and KEEPS the rule's own
+            # traceback, which is what a bug report needs.
+            raise RuntimeError(
                 f"the AD rule for {getattr(target, '__name__', target)!r} failed to build "
-                f"its partials: {e}", node) from None
+                f"its partials: {e}") from e
         return self._combine(node, list(node.args), partials)
 
     def _resolve_callee(self, node:ast.Call)->object:

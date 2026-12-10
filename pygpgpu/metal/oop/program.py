@@ -254,7 +254,9 @@ class Program:
     def __getitem__(self, name:str)->MetalKernel:
         if name in self.kernel_infos:
             return self.kernels[name]
-        raise KeyError(name)
+        raise KeyError(
+            f"the program {self._file_name} declares no kernel named {name!r} "
+            f"(kernels: {', '.join(self.kernel_infos) or 'none'})")
 
     def __getattr__(self, name:str)->MetalKernel:
         if name.startswith("_"):

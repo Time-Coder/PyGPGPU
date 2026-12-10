@@ -84,7 +84,7 @@ def test_the_named_width_slot_is_a_pointer_parameter():
     # source-level contract is pinned: the carried scan answers the name.
     from pygpgpu.kernel.translator import _carried_scalars_of  # noqa: PLC0415
 
-    assert _carried_scalars_of(one.raw_func) == ["total"]
+    assert _carried_scalars_of(one.raw_func) == ("total",)
     del meta
 
 
@@ -100,7 +100,7 @@ def test_the_slot_does_not_reach_the_host_value_bindings():
     from pygpgpu.kernel.translator import _carried_scalars_of  # noqa: PLC0415
 
     carried = _carried_scalars_of(sum_named_wide.raw_func)
-    assert carried == ["total"], carried
+    assert carried == ("total",), carried
 
 
 def test_a_32_bit_accumulator_still_wraps_on_every_backend(backend):

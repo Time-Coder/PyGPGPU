@@ -32,6 +32,7 @@ class MetaCUDA(DriverMetaBase):
 
     _dll_cache = None
     _func_map = {}
+    _signature_table = CUInfo.func_signatures
 
     @staticmethod
     def cuda_lib_path():

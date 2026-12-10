@@ -11,9 +11,11 @@ compile cache must never produce.
 
 The digest below is the cheap, static half of that identity: it walks the kernel's body
 (and, recursively, each helper's body) for the calls a translation would follow, and folds
-every reachable helper's source text into one hash. It runs before the cache is consulted,
-on the same budget the launch path already pays for `baked_shared_shapes`: the parse is
-the cached tree, and the walk is a plain AST pass. Only the *source* is read, never
+every reachable helper's source text into one hash. It runs before the cache is consulted.
+The per-body *walk* is a cached source fact (`_call_sites`, keyed by the function object,
+the same budget rule `baked_shared_shapes` follows); the *resolution* of each recorded
+spelling and the source fold stay live, so an edit to a helper module changes the digest on
+the next call without the kernel's own source moving. Only the *source* is read, never
 executed, and a name that cannot be resolved or whose source cannot be read contributes
 nothing -- the translator reports such a call itself, with a position, when the body
 really runs it.
@@ -33,8 +35,9 @@ What is deliberately not covered:
 """
 from __future__ import annotations
 import ast
+import functools
 import types
-from typing import Callable, List, Optional, Set
+from typing import Callable, List, Optional, Set, Tuple
 
 from ..translator import (
     get_dedented_source,
@@ -43,36 +46,38 @@ from ..translator import (
 )
 
 
-def _callee_of(node:ast.Call, func:Callable,
-               resolve_global:Callable[[str], object])->Optional[Callable]:
-    """The plain python function one call node names, or None when it is not one.
+def _call_sites(func:Callable)->Tuple[Tuple[str, str], ...]:
+    """The plain call spellings one body carries, as `(spelling, base name)` pairs.
 
-    The resolution mirrors the translator's own: a bare name resolves in the function's
-    globals first and falls back to the caller's resolver (see `_helper_globals`), and a
-    `module.attr` call resolves the module object first. A builtin, a pygpgpu-internal
-    function (the dual-sided builtins among them -- their spelling never changes with the
-    user's code) and a @kernel (a launch, not a helper) are all left out.
+    A cached source fact: the walk over the body's parse answers the same list for as
+    long as the function exists, and the launch path asks for it on every call -- so the
+    walk is what the cache saves. `base` is the name resolution starts from (`gain` for
+    both `gain(...)` and `hm.gain(...)`); the *resolution* of that name stays live in the
+    caller, so a module rebinding a helper between launches moves the closure exactly as
+    the live walk did. `lru_cache` holds the function strongly, which is fine: the kernel
+    object that owns it holds it too.
     """
-    callee:ast.expr = node.func
-    own:dict = getattr(func, "__globals__", None) or {}
-    target:object = None
-    if isinstance(callee, ast.Name):
-        if callee.id in own:
-            target = own[callee.id]
-        else:
-            target = resolve_global(callee.id)
-    elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
-        base_name:str = callee.value.id
-        base:object = own[base_name] if base_name in own else resolve_global(base_name)
-        if isinstance(base, types.ModuleType):
-            target = getattr(base, callee.attr, None)
-    if not isinstance(target, types.FunctionType):
-        return None
-    if getattr(target, "is_pykernel", False):
-        return None
-    if str(getattr(target, "__module__", "") or "").startswith("pygpgpu"):
-        return None
-    return target
+    return _call_sites_cached(func)
+
+
+@functools.lru_cache(maxsize=256)
+def _call_sites_cached(func:Callable)->Tuple[Tuple[str, str], ...]:
+    try:
+        tree:ast.Module = parse_kernel_body(func)
+    except (SyntaxError, OSError):
+        return ()
+    if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
+        return ()
+    sites:List[Tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        callee:ast.expr = node.func
+        if isinstance(callee, ast.Name):
+            sites.append((callee.id, callee.id))
+        elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+            sites.append((f"{callee.value.id}.{callee.attr}", callee.value.id))
+    return tuple(sites)
 
 
 def _helper_closure(func:Callable, resolve_global:Callable[[str], object],
@@ -82,24 +87,50 @@ def _helper_closure(func:Callable, resolve_global:Callable[[str], object],
     ``visited`` is keyed by function identity and covers the kernel itself, so a chain
     that meets a helper twice records it once. A body whose source cannot be read or
     parsed contributes no calls -- the same source would fail the translation too.
+
+    The per-body walk runs through ``_call_sites``' cache; what stays live is the
+    resolution of each recorded spelling, so the closure always follows the helper
+    objects the module globals hold *now*.
     """
     if id(func) in visited:
         return
     visited.add(id(func))
-    try:
-        tree:ast.Module = parse_kernel_body(func)
-    except (SyntaxError, OSError):
-        return
-    if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
-        return
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        callee:Optional[Callable] = _callee_of(node, func, resolve_global)
+    own:dict = getattr(func, "__globals__", None) or {}
+    for spelling, base_name in _call_sites(func):
+        callee:Optional[Callable] = None
+        if spelling == base_name:
+            # A bare name: resolve it the way the translator does, globals first.
+            target:object = own[base_name] if base_name in own else resolve_global(base_name)
+            if _is_helper(target):
+                callee = target
+        else:
+            # `module.attr`: resolve the base object first, then the attribute.
+            base:object = own[base_name] if base_name in own else resolve_global(base_name)
+            if isinstance(base, types.ModuleType):
+                target = getattr(base, spelling.split(".", 1)[1], None)
+                if _is_helper(target):
+                    callee = target
         if callee is None or id(callee) in visited:
             continue
         found.append(callee)
         _helper_closure(callee, resolve_global, visited, found)
+
+
+def _is_helper(target:object)->bool:
+    """Whether a resolved target is a plain python helper the closure should cover.
+
+    A builtin, a pygpgpu-internal function (the dual-sided builtins among them -- their
+    spelling never changes with the user's code) and a @kernel (a launch, not a helper)
+    are all left out: the translator reports such a call itself, with a position, when
+    the body really runs it.
+    """
+    if not isinstance(target, types.FunctionType):
+        return False
+    if getattr(target, "is_pykernel", False):
+        return False
+    if str(getattr(target, "__module__", "") or "").startswith("pygpgpu"):
+        return False
+    return True
 
 
 def _helper_identity(helper:Callable)->str:

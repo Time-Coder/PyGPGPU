@@ -346,7 +346,9 @@ class Program(CLObject):
         elif name in self.structs:
             return self.structs[name]
         else:
-            raise KeyError(name)
+            raise KeyError(
+                f"the program declares no kernel or structure named {name!r} "
+                f"(kernels: {', '.join(self.kernel_infos) or 'none'})")
 
     def _get_build_attr(self, name:str)->object:
         if name in self._info:

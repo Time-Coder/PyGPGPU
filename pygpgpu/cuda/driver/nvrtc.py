@@ -30,6 +30,7 @@ class MetaNVRTC(DriverMetaBase):
 
     _dll_cache = None
     _func_map = {}
+    _signature_table = NVRTCInfo.func_signatures
     # The exception init() hit when the machine has no CUDA toolkit (usually the
     # FileNotFoundError for nvcc.exe / the nvrtc dll). Diagnostic only: every real call
     # re-raises what the loader itself raises, so nothing here can make a broken setup

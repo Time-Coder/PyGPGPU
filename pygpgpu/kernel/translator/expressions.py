@@ -21,7 +21,6 @@ from .receivers import (
 )
 from .predicates import (
     is_ptr,
-    promote,
 )
 from .vectors import (
     is_vec,
@@ -73,7 +72,7 @@ class _ExpressionsMixin:
                 else:
                     then_code, else_code = left_code, folded_code
                 if left_t != folded_t:
-                    unified:object = promote(left_t, folded_t)
+                    unified:object = self._promoted(left_t, folded_t, node)
                     folded_code = f"({test} ? ({unified})({then_code}) : ({unified})({else_code}))"
                     folded_t = unified
                 else:
@@ -84,7 +83,7 @@ class _ExpressionsMixin:
             then_code, tt = self._visit_expression(node.body)
             else_code, et = self._visit_expression(node.orelse)
             if tt != et:
-                unified:object = promote(tt, et)
+                unified:object = self._promoted(tt, et, node)
                 return f"({cond} ? ({unified})({then_code}) : ({unified})({else_code}))", unified
             return f"({cond} ? {then_code} : {else_code})", tt
         if isinstance(node, ast.Call):

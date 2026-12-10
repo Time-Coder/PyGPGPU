@@ -21,7 +21,6 @@ from .vectors import (
 )
 from .predicates import (
     is_int,
-    promote,
 )
 
 
@@ -85,7 +84,7 @@ class _FloorsMixin:
         vec:str = lt if is_vec(lt) else rt
         elem:str = self._vec_element_type(vec)
         other:object = rt if is_vec(lt) else lt
-        width:str = elem if is_vec(other) else promote(elem, other)
+        width:str = elem if is_vec(other) else self._promoted(elem, other, node)
         device_width:str = self._device_type(width)
         unsigned:bool = device_width in UNSIGNED_C_TYPES
 

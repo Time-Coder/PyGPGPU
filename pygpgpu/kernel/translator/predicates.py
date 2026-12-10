@@ -60,7 +60,7 @@ def image_scalar(t:object)->str:
 
 def promote(t1:DeviceType, t2:DeviceType)->DeviceType:
     if is_ptr(t1) or is_ptr(t2):
-        raise SyntaxError("cannot mix arrays with scalars in arithmetic") from None
+        raise SyntaxError("cannot mix arrays and scalars in arithmetic") from None
     if is_vec(t1) or is_vec(t2):
         raise SyntaxError("vector arithmetic is handled separately") from None
     if "double" in (t1, t2):

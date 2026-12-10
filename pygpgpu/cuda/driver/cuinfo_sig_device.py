@@ -114,6 +114,29 @@ SIGNATURES:Dict[str, Any] = {
                 "restype": c_int
             },
 
+            # The `_v2` spellings the oop layer reaches for (`Context._release_func`,
+            # the make-current pair): the driver exports both the plain and the
+            # versioned symbol, the code uses the versioned one, and the table missed
+            # it -- the first call died in a bare KeyError from the signature lookup.
+            "cuCtxDestroy_v2": {
+                "args": {
+                    "ctx": CUcontext
+                },
+                "restype": c_int
+            },
+
+            "cuCtxPopCurrent_v2": {
+                "args": {
+                    "pctx": POINTER(CUcontext)
+                },
+                "restype": c_int
+            },
+
+            "cuCtxSynchronize_v2": {
+                "args": {},
+                "restype": c_int
+            },
+
             "cuCtxGetApiVersion": {
                 "args": {
                     "ctx": CUcontext,

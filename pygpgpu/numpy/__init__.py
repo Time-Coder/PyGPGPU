@@ -115,8 +115,18 @@ def __getattr__(name: str) -> Any:
     constructors imported above shadow numpy's same-named functions exactly as they
     did. The ``Any`` return is the one shape a module forwarder cannot name: the
     forwarded set is all of numpy.
+
+    A name numpy itself refuses is re-raised with the *gnp* module named: numpy's own
+    AttributeError says ``module 'numpy' has no attribute ...``, which sends a typo on
+    ``gnp.<name>`` to numpy's documentation first. The lookup still IS numpy's, so the
+    message says where the name was looked up and what was searched.
     """
-    return getattr(_numpy, name)
+    try:
+        return getattr(_numpy, name)
+    except AttributeError as error:
+        raise AttributeError(
+            f"module {__name__!r} (forwarding numpy's namespace) has no attribute "
+            f"{name!r}: looked up in numpy and not found") from error
 
 
 def __dir__() -> List[str]:

@@ -230,4 +230,6 @@ def _value_of(array_params:List[Tuple[str, object]], name_:str)->object:
     for param_name, value in array_params:
         if param_name == name_:
             return value
-    raise KeyError(name_)
+    raise KeyError(
+        f"the launch recorded no array parameter named {name_!r}: the tape's own "
+        f"scan is out of step with the launch's arguments (a pygpgpu bug)")

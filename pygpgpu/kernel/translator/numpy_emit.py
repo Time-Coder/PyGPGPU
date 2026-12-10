@@ -24,7 +24,6 @@ from .predicates import (
     is_image,
     is_int,
     is_ptr,
-    promote,
 )
 
 
@@ -185,7 +184,7 @@ class _NumpyEmitMixin:
                 return self._emit_complex_builtin(
                     "min" if attr == "minimum" else "max", args, node)
             (lcode, lt), (rcode, rt) = args
-            t:object = promote(lt, rt)
+            t:object = self._promoted(lt, rt, node)
             pick:str = "min" if attr == "minimum" else "max"
             if is_float(t):
                 # `fmin`/`fmax` exist on both backends (`fminf` is the C spelling OpenCL
@@ -230,7 +229,7 @@ class _NumpyEmitMixin:
         if not is_int(cond_t) and cond_t != "bool":
             self._error(
                 f"np.where() needs a boolean or integer condition, got {cond_t}", node)
-        unified:object = promote(then_t, else_t)
+        unified:object = self._promoted(then_t, else_t, node)
         return (f"(({cond_code}) ? ({unified})({then_code}) : "
                 f"({unified})({else_code}))"), unified
 

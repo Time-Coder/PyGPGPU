@@ -28,8 +28,9 @@ class _PykernelIdentityMixin:
         Read live on every launch rather than cached on the instance: the answer follows
         the helper function objects the module globals hold *now*, so an edit to a helper
         module changes it on the next call without the kernel's own source moving. The
-        walk is the same shape the launch already pays for per call
-        (`baked_shared_shapes`): a cached parse and a plain AST pass.
+        per-body AST walk behind it is a cached source fact (`_call_sites`), so what a
+        call pays here is the resolution of a handful of names and the source fold -- the
+        walk itself was one of the largest fixed costs of a steady-state launch.
         """
         return helper_closure_digest(self.raw_func, self._resolve_global)
 

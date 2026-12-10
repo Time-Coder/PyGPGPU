@@ -98,6 +98,7 @@ def resolve(backend: Optional[str], device_selector: object = None) -> Target:
     if backend is None:
         candidates = list(DEFAULT_BACKEND_ORDER) if device_selector else [_default_backend()]
         last_error: Optional[BaseException] = None
+        last_backend: Optional[str] = None
         for candidate in candidates:
             if not probe(candidate):
                 continue
@@ -105,12 +106,18 @@ def resolve(backend: Optional[str], device_selector: object = None) -> Target:
                 device, name = _resolve_device(candidate, device_selector)
             except BaseException as error:
                 last_error = error
+                last_backend = candidate
                 continue
             return Target(candidate, device, name)
         if last_error is not None:
+            # The one backend that PROBED usable but refused this selector names its
+            # own reason (an unknown device id, a driver error); dropping it left the
+            # user a "no device matches" with no way to tell why the working backend
+            # said no.
             raise RuntimeError(
                 f"no device matches {device_selector!r} on any available backend; "
-                f"try list_devices()")
+                f"try list_devices() "
+                f"(the {last_backend} probe answered: {last_error})") from last_error
         raise RuntimeError(
             f"no device matches {device_selector!r}: no backend enumerates a device")
 

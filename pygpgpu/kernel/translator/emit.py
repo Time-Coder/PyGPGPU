@@ -19,6 +19,7 @@ from .predicates import (
     is_float,
     is_int,
     is_ptr,
+    promote,
 )
 from .vectors import (
     is_vec,
@@ -42,6 +43,20 @@ class _EmitMixin:
         """
         raise _syntax_error(message, node, self.filename, self.source_text,
                             self.first_line) from None
+
+
+    def _promoted(self, t1:object, t2:object, node:ast.AST)->object:
+        """`promote()` with the refusal positioned at the operator's own node.
+
+        `promote` is a module-level function, so the SyntaxError it raises carries no
+        position -- a bare one-line message with no source line or caret. Every call
+        site here holds the AST node the promotion came from, so the refusal goes
+        through `_error` and reads like the rest of the translator's.
+        """
+        try:
+            return promote(t1, t2)
+        except SyntaxError as refused:
+            self._error(str(refused), node)
 
 
     def _emit(self, line:str)->None:

@@ -51,6 +51,7 @@ class MetaHIP(DriverMetaBase):
 
     _dll_cache = None
     _func_map = {}
+    _signature_table = func_signatures
     # The exception init() hit when the machine has no runtime (usually the RuntimeError
     # from loading amdhip64). Diagnostic only: every real call re-raises what the driver
     # itself raises, so nothing here can make a broken runtime look usable.

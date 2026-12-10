@@ -38,9 +38,17 @@ def get_host_frame() -> Optional["PythonFrame"]:
 
 
 def _dimension(dim: object, what: str) -> int:
-    """Validate a work-size dimension argument."""
+    """Validate a work-size dimension argument.
+
+    A `ValueError`, not a SyntaxError: this check runs at LAUNCH time on the python
+    backend, where `dim` may be a runtime value (a variable, a call result) the
+    translator never saw -- the device side refused a constant dim at translation
+    (`_emit_builtin`'s own message), and this is the runtime counterpart of
+    `device_builtins.index.dim_component`'s ValueError for the same fact.
+    """
     if not isinstance(dim, int) or isinstance(dim, bool) or dim not in (0, 1, 2):
-        raise SyntaxError(f"{what}(dim) requires a dimension of 0, 1 or 2") from None
+        raise ValueError(
+            f"{what}(dim) requires a dimension of 0, 1 or 2, got {dim!r}") from None
     return dim
 
 

@@ -16,7 +16,6 @@ from .vectors import (
 from .predicates import (
     is_image,
     is_ptr,
-    promote,
 )
 
 
@@ -445,7 +444,7 @@ class _ReturnsMixin:
         if self.return_type is None:
             self.return_type = t
         elif self.return_type != t:
-            unified:object = promote(self.return_type, t)
+            unified:object = self._promoted(self.return_type, t, node)
             if unified != self.return_type:
                 # The cast has to be spelled in this backend's own type names: CUDA C has
                 # no `uchar`/`ushort`/`uint`/`ulong`, so a bare translator name here made

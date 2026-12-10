@@ -29,7 +29,6 @@ from .predicates import (
     is_float,
     is_int,
     is_ptr,
-    promote,
 )
 
 
@@ -55,7 +54,7 @@ class _BuiltinPythonMixin:
             if len(args) != 2:
                 self._error("pow() takes exactly 2 arguments", node)
             (lcode, lt), (rcode, rt) = args
-            t:object = promote(lt, rt)
+            t:object = self._promoted(lt, rt, node)
             if is_int(t):
                 t = "float"
             c_func:str = _math_device_name("pow", self.backend, t)
@@ -107,7 +106,7 @@ class _BuiltinPythonMixin:
             better:str = "<" if name == "min" else ">"
             left, lt = args[0]
             for rcode, rt in args[1:]:
-                t:object = promote(lt, rt)
+                t:object = self._promoted(lt, rt, node)
                 left = f"((({t})({rcode}) {better} ({t})({left})) ? ({t})({rcode}) : ({t})({left}))"
                 lt = t
             return left, lt

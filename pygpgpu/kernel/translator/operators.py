@@ -17,7 +17,6 @@ from .vectors import (
 from .predicates import (
     is_float,
     is_int,
-    promote,
 )
 
 
@@ -99,7 +98,7 @@ class _OperatorsMixin:
                 vec, vec)
 
         if name == "Div":
-            t:object = promote(lt, rt) if not (is_int(lt) and is_int(rt)) else "float"
+            t:object = self._promoted(lt, rt, node) if not (is_int(lt) and is_int(rt)) else "float"
             if is_int(lt) and is_int(rt):
                 return f"((({t})({left})) / (({t})({right})))", t
             return f"({left} / {right})", t
@@ -111,14 +110,14 @@ class _OperatorsMixin:
                 # device_builtins.PYTHON_FLOOR_SOURCES); for an unsigned width it is
                 # empty and the plain operator already agrees.
                 return self._emit_floored(("floor_div", "floor_mod"), "floor_div",
-                                          left, promote(lt, rt), right, rt, node)
-            t:object = promote(lt, rt)
+                                          left, self._promoted(lt, rt, node), right, rt, node)
+            t:object = self._promoted(lt, rt, node)
             return f"(({t})floor(({t})({left}) / ({t})({right})))", t
 
         if name == "Pow":
             if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and node.right.value == 2:
                 return f"({left} * {left})", lt
-            t:object = promote(lt, rt)
+            t:object = self._promoted(lt, rt, node)
             if is_int(t):
                 t = "float"
             return f"(({t})pow(({t})({left}), ({t})({right})))", t
@@ -134,10 +133,10 @@ class _OperatorsMixin:
             if not (is_int(lt) and is_int(rt)):
                 self._error(f"operator {name} requires integer operands", node)
             symbol:str = {"BitOr": "|", "BitAnd": "&", "BitXor": "^"}[name]
-            return f"({left} {symbol} {right})", promote(lt, rt)
+            return f"({left} {symbol} {right})", self._promoted(lt, rt, node)
 
         if name == "Mod":
-            t:object = promote(lt, rt)
+            t:object = self._promoted(lt, rt, node)
             if is_int(t):
                 # Same discrepancy as `//`: C's `%` takes the dividend's sign and python's
                 # takes the divisor's.
@@ -156,7 +155,7 @@ class _OperatorsMixin:
         symbol:str = {"Add": "+", "Sub": "-", "Mult": "*"}.get(name)
         if symbol is None:
             self._error(f"unsupported operator: {name}", node)
-        result_t:object = promote(lt, rt)
+        result_t:object = self._promoted(lt, rt, node)
         if is_int(lt) and is_int(rt):
             # Python's int is arbitrary precision and the device's is the mapped width, so a
             # product of two literal ints used to wrap silently: `5000 * 1000000` answered

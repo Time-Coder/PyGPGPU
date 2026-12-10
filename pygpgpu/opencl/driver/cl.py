@@ -29,6 +29,7 @@ class MetaCL(DriverMetaBase):
 
     _dll_cache = None
     _func_map = {}
+    _signature_table = CLInfo.func_signatures
     # The exception init() hit when the machine has no runtime (usually the CDLL OSError
     # for OpenCL.dll). Diagnostic only: every real call re-raises what the driver itself
     # raises, so nothing here can make a broken runtime look usable.

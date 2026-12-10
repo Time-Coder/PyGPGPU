@@ -16,6 +16,7 @@ compiling is not a size the declaration can carry.
 """
 from __future__ import annotations
 import ast
+import functools
 from typing import (Callable, Dict, List, Optional, Tuple)
 
 from ..builtin_registry import builtin_name_of
@@ -45,6 +46,52 @@ def baked_shared_shapes(func:Callable, values:List[object],
     constant, an expression) records nothing because it does not split the identity. The
     answer feeds the cache key and the C name's hash, so two calls whose shapes differ
     compile different kernels and both definitions coexist in the generated file.
+
+    The walk is split by what each half depends on. Which call sites exist and which
+    parameter positions their shape expressions read is a fact about the source, so the
+    scan is cached per function object -- it was the second-largest fixed cost of a
+    steady-state launch (a full-tree `ast.walk` per call, measured at ~0.3 ms). The
+    resolution of each recorded site's callee stays live: a builtin is recognized by the
+    *object* the name resolves to, so a module rebinding its name between launches moves
+    the answer exactly as the translator's own resolution does.
+    """
+    sites:Tuple[Tuple[str, Tuple[int, ...]], ...] = _shared_shape_sites(func)
+    if not sites:
+        return ()
+    recorded:List[Tuple[str, int]] = []
+    seen:set = set()
+    for callee_name, positions in sites:
+        target:object = resolve_global(callee_name)
+        if target is None or target is _UNRESOLVED:
+            continue
+        try:
+            builtin:Optional[str] = builtin_name_of(target)
+        except (TypeError, KeyError):
+            builtin = None
+        if builtin not in _SHARED_BUILTINS:
+            continue
+        for position in positions:
+            if position >= len(values):
+                continue
+            value:object = values[position]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                continue
+            marker:Tuple[str, int] = (callee_name, int(value))
+            if marker not in seen:
+                seen.add(marker)
+                recorded.append(marker)
+    return tuple(recorded)
+
+
+@functools.lru_cache(maxsize=256)
+def _shared_shape_sites(func:Callable)->Tuple[Tuple[str, Tuple[int, ...]], ...]:
+    """The work-group builtin call sites one body carries, as source facts.
+
+    Each entry is `(callee spelling, parameter positions the shape reads)`, in body order;
+    the caller resolves the spelling live. A site whose callee spelling later resolves to
+    a non-builtin contributes nothing at call time -- the same call the live scan would
+    skip -- so caching the sites never pins a stale identity. `lru_cache` holds the
+    function strongly, which is fine: the kernel object that owns it holds it too.
     """
     tree:ast.Module = parse_kernel_body(func)
     if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
@@ -54,29 +101,18 @@ def baked_shared_shapes(func:Callable, values:List[object],
         return ()
     names:List[str] = list(code.co_varnames[:code.co_argcount])
     slots:Dict[str, int] = {name: position for position, name in enumerate(names)}
-    recorded:List[Tuple[str, int]] = []
+    recorded:List[Tuple[str, Tuple[int, ...]]] = []
     seen:set = set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
             continue
-        target:object = resolve_global(node.func.id)
-        if target is None or target is _UNRESOLVED:
+        positions:Tuple[int, ...] = tuple(
+            slots[name] for name in _shape_parameter_names(node.args[0]) if name in slots
+        ) if node.args else ()
+        if not positions:
             continue
-        try:
-            builtin:Optional[str] = builtin_name_of(target)
-        except (TypeError, KeyError):
-            builtin = None
-        if builtin not in _SHARED_BUILTINS or not node.args:
-            continue
-        for name in _shape_parameter_names(node.args[0]):
-            position:int = slots.get(name, -1)
-            if position < 0 or position >= len(values):
-                continue
-            value:object = values[position]
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                continue
-            marker:Tuple[str, int] = (name, int(value))
-            if marker not in seen:
-                seen.add(marker)
-                recorded.append(marker)
+        marker:Tuple[str, Tuple[int, ...]] = (node.func.id, positions)
+        if marker not in seen:
+            seen.add(marker)
+            recorded.append(marker)
     return tuple(recorded)

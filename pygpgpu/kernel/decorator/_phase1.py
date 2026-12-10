@@ -329,9 +329,13 @@ class _PrepareLaunchMixin:
                     plan.self_types.append(infer_ctype(value, self._type_map))
                 except (SyntaxError, ValueError) as e:
                     # `ValueError` is the width refusal (a python int too wide for the
-                    # mapping); both lose their own context here, so each is re-raised with
-                    # the attribute that carries it.
-                    raise type(e)(f"self.{name}: {e}") from None
+                    # mapping). The ORIGINAL object is re-raised with its message
+                    # prefixed, so a SyntaxError keeps the position fields the launch's
+                    # traceback shaping reads (`lineno`, `filename`, `text`) and a
+                    # ValueError keeps whatever context it carried -- rebuilding one
+                    # from the string dropped all of it.
+                    e.args = (f"self.{name}: {e}",) + e.args[1:]
+                    raise
 
         plan.sig:str = type_sig(plan.arg_types + plan.self_types)
         # A `local_array_per_group` shape read from a kernel parameter bakes the *value* into the

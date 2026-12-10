@@ -183,7 +183,12 @@ class _OuterVarsMixin:
                 # Not a name this feature handles; the normal "unknown name" path will
                 # explain it with the right position if the body really reads it.
                 return None
-            raise type(error)(f"outer variable '{name}' cannot be written back: {error}") from None
+            # The ORIGINAL object is re-raised with its message prefixed: a SyntaxError
+            # keeps the position fields (`lineno`, `filename`, `text`) the launch's
+            # traceback shaping reads, and a ValueError keeps its own context.
+            error.args = (f"outer variable '{name}' cannot be written back: {error}",) \
+                + error.args[1:]
+            raise
         if writable and is_ptr(device_type):
             raise SyntaxError(
                 f"cannot rebind the outer array '{name}': the array object itself is "

@@ -23,7 +23,6 @@ from .predicates import (
     is_image,
     is_int,
     is_ptr,
-    promote,
 )
 from .vectors import (
     is_vec,
@@ -416,7 +415,7 @@ class _AugassignMixin:
                 # same helper the binary operator uses (see `float_mod` in
                 # device_builtins.PYTHON_FLOOR_SOURCES).
                 code, _ = self._emit_floored(("floor_div", "floor_mod"), "float_mod",
-                                             target_code, promote(target_t, value_t),
+                                             target_code, self._promoted(target_t, value_t, node),
                                              value_code, value_t, node)
                 self._emit(f"{target_code} = {code};")
         else:

@@ -13,9 +13,6 @@ from ..device_builtins import (
 from .notation import (
     Translated,
 )
-from .predicates import (
-    promote,
-)
 
 
 # The bit width of each translator scalar type name. `long` is 64 bits here because that is
@@ -58,7 +55,7 @@ class _ShiftsMixin:
         a function keeps the generated source readable while each operand expression appears
         exactly once.
         """
-        width_t:object = promote(lt, rt)
+        width_t:object = self._promoted(lt, rt, node)
         width:int = SCALAR_BIT_WIDTH.get(width_t if isinstance(width_t, str) else "int", 32)
         device_ctype:str = self._device_type(width_t if isinstance(width_t, str) else "int")
         unsigned:bool = (width_t in UNSIGNED_SCALAR_TYPES)

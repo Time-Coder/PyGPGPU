@@ -131,7 +131,10 @@ class Context(CLObject):
     
     def create_command_queue(self, device:Device, properties:Optional[cl_command_queue_properties]=None)->CommandQueue:
         if device not in self.devices:
-            raise KeyError(device)
+            raise ValueError(
+                f"the device {device.name!r} does not belong to this context: a command "
+                f"queue can only be created for one of the devices the context was "
+                f"created with (see Context.devices)")
         
         return CommandQueue(self, device, properties)
 

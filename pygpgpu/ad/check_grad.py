@@ -22,8 +22,11 @@ def check_grad(kernel:object, *args:object, wrt:Optional[Sequence[str]] = None,
     The adjoint gradients are computed on ``backend`` (the interpreter when None), and
     every tracked element is perturbed by ``eps`` both ways, running the kernel on the
     `python` backend for the loss value. Returns the largest absolute deviation; raises
-    :class:`AssertionError` naming the worst element when a gradient is outside
-    ``atol + rtol * |fd|``.
+    :class:`ValueError` naming the worst element when a gradient is outside
+    ``atol + rtol * |fd|`` -- a ValueError, not an AssertionError, so a caller can
+    distinguish "the check failed" (a wrong gradient, the caller's bug) from a misuse
+    of this function's own arguments (a TypeError/ValueError from binding). The message
+    carries the element index, both values and the tolerance either way.
     """
     form:GradForm = GradForm(kernel, backend=backend, wrt=wrt, loss=loss)
     arguments:List[Tuple[str, object]] = form._bind(args, {})
@@ -47,7 +50,7 @@ def check_grad(kernel:object, *args:object, wrt:Optional[Sequence[str]] = None,
         ad:object = np.asarray(_to_host(gradient), dtype=np.float64)
         fd64:object = np.asarray(fd, dtype=np.float64)
         if ad.shape != fd64.shape:
-            raise AssertionError(
+            raise ValueError(
                 f"check_grad({kernel.__name__}): the gradient of `{wrt_name}` has shape "
                 f"{ad.shape} but the finite differences have {fd64.shape}")
         bad:object = np.abs(ad - fd64) - (atol + rtol * np.abs(fd64))
@@ -55,7 +58,7 @@ def check_grad(kernel:object, *args:object, wrt:Optional[Sequence[str]] = None,
         worst_here:float = float(bad[index]) if index is not None else 0.0
         worst = max(worst, worst_here)
         if worst_here > 0:
-            raise AssertionError(
+            raise ValueError(
                 f"check_grad({kernel.__name__}): the gradient of `{wrt_name}` disagrees "
                 f"with finite differences at {index}: AD={ad[index]!r}, FD={fd64[index]!r} "
                 f"(tolerance atol={atol}, rtol={rtol})")

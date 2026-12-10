@@ -299,9 +299,14 @@ class _DistributeMixin:
         try:
             partials:List[Optional[ast.expr]] = rule.partials(wrapped)
         except Exception as e:
-            raise self._error(
+            # A rule's own failure is a BUG in this package, not a rejection of the
+            # user's source: an exception escaping `partials` means the rule built an
+            # expression the AST cannot carry. It reads as a RuntimeError (an AD
+            # SyntaxError would point at the user's line) and KEEPS the rule's own
+            # traceback, which is what a bug report needs.
+            raise RuntimeError(
                 f"the AD rule for {getattr(target, '__name__', target)!r} failed to "
-                f"build its partials: {e}", node) from None
+                f"build its partials: {e}") from e
         for operand, partial in zip(node.args, partials):
             if partial is None:
                 continue

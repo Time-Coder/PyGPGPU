@@ -67,14 +67,27 @@ class MetaMetal(type):
             # handing a None handle into bind_entry_point, which would surface as a
             # bare AttributeError one frame deeper. The other drivers' contracts --
             # "the failure surfaces at the call with the driver's own error" -- are
-            # the shape this keeps.
-            raise OSError(str(MetaMetal.last_init_error)) from None
+            # the shape this keeps. The RECORDED object is re-raised as-is -- the
+            # CDLL's OSError keeps its `errno`/`filename`, and a recorded non-OSError
+            # (the quarantine's RuntimeError) keeps its own type: wrapping either into
+            # `OSError(str(...))` dropped the attributes and turned every caller's
+            # `except OSError` (the probe's, devices.py's) into a miss.
+            raise MetaMetal.last_init_error from None
         if MetaMetal.__dll is None:
             MetaMetal.__dll = CDLL(METAL_FRAMEWORK)
         return MetaMetal.__dll
 
     def __getattr__(self, name:str)->Callable:
-        """Resolve an unknown name into a lazily bound C entry point."""
+        """Resolve an unknown name into a lazily bound C entry point.
+
+        Deliberately table-OPEN, unlike the other drivers (`DriverMetaBase._signature_table`):
+        Metal's C symbols are discovered at runtime, and an unknown name still binds as
+        a `c_void_p` call -- `device_ids()` leans on `MTLCopyAllDevices` resolving on one
+        runtime and the DLL refusing it on an older one. A misspelled symbol therefore
+        fails at the CALL (the CDLL's AttributeError names the missing export) rather
+        than at the attribute read, which is the honest order for a framework whose
+        surface this layer does not freeze.
+        """
         if name not in MTL.func_signatures:
             MTL.func_signatures[name] = {"args": {}, "restype": c_void_p}
         return MTL.Func(name)

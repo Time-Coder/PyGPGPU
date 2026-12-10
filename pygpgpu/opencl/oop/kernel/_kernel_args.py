@@ -230,4 +230,8 @@ class _KernelArgsMixin:
                 original_image._bindings["opencl"] = (image, cmd_queue)
                 original_image._last_backend = "opencl"
         else:
-            raise NotImplementedError(f"arg type {arg_type_str} is legal, but not implemented.")
+            raise NotImplementedError(
+                f"the launch cannot bind a device buffer of type '{arg_type_str}' for "
+                f"parameter '{arg_info.name}': the type is legal in the kernel language, "
+                f"but this backend has no host-side binding for it yet (open an issue "
+                f"naming the type)")

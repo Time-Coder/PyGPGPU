@@ -135,6 +135,10 @@ func_signatures = {
     "hipStreamSynchronize": {"args": {"stream": CUstream}, "restype": c_int},
     "hipStreamQuery": {"args": {"stream": CUstream}, "restype": c_int},
     "hipStreamAddCallback": {"args": {"stream": CUstream, "callback": CUstreamCallback, "userData": c_void_p, "arg": c_uint}, "restype": c_int},
+    # hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int flags)
+    # `Stream.wait_event` binds it; the table missed it, and the first call died in a bare
+    # KeyError from the signature lookup.
+    "hipStreamWaitEvent": {"args": {"stream": CUstream, "event": CUevent, "flags": c_uint}, "restype": c_int},
 
     "hipEventCreate": {"args": {"event": ptr_CUevent}, "restype": c_int},
     "hipEventDestroy": {"args": {"event": CUevent}, "restype": c_int},

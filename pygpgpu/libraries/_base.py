@@ -130,9 +130,17 @@ class MetaLibrary(type):
     def __getattr__(cls, name:str)->Callable:
         # The metaclass attribute lookup only reaches here for a name the class does
         # not have. A library's entry points are reached as `CUBLAS.cublasSgemm_v2`,
-        # so the lookup is by the DLL's own symbol name.
+        # so the lookup is by the DLL's own symbol name -- but only a symbol the
+        # library's own signature table declares: a misspelled symbol refuses at the
+        # attribute read with the library named, instead of creating a Func that
+        # fails at the CALL with a bare `KeyError: '<name>'` and no explanation.
         if name.startswith("_"):
             raise AttributeError(name)
+
+        if name not in cls._signatures:
+            raise AttributeError(
+                f"{cls.__name__} has no entry point {name!r}: it is not in the "
+                f"library's own signature table")
 
         func_map = cls._func_map
         if name not in func_map:
@@ -324,12 +332,16 @@ class Library(metaclass=MetaLibrary):
         """The loader's failure, with the package hint appended when the family gave one.
 
         The loader's message is the truth about what was not found, so it stays first;
-        the hint is the part it cannot know.
+        the hint is the part it cannot know. The ORIGINAL object is returned with its
+        message extended -- rebuilding one from the string dropped the loader's own
+        attributes (`errno`, `winerror`, `filename`), and on Windows the `filename`
+        is exactly the DLL the loader could not resolve.
         """
         hint = cls._load_hint
         if not hint:
             return error
-        return type(error)(f"{error}; {hint}")
+        error.args = (f"{error}; {hint}",) + error.args[1:]
+        return error
 
     @classmethod
     def _context_hint_for(cls, error_code:int, message:str)->str:

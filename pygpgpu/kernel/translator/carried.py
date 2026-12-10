@@ -10,7 +10,8 @@ back), and `_non_atomic_writes` refuses the plain store into it that would race.
 from __future__ import annotations
 
 import ast
-from typing import Callable, Dict, List, Optional, Set
+import functools
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .dispatch_domain import (
     _magic_loop_index,
@@ -32,20 +33,33 @@ def _carried_scalars_of(func:Callable)->List[str]:
     to leave a carried name out of the created/host values, see `_phase1`), so this is
     the scan the translator's own `_carried_scalars` performs, at module level: the names
     assigned above the magic loop, written inside it, and read after it.
+
+    The answer is a fact about the *source*, so it is cached per function object: the
+    launch path asks for it on every call, and the body's parse and its two walks are the
+    largest fixed python cost a steady-state launch paid (measured at ~0.5 ms per call on
+    the benchmark kernels). A function's source cannot change after it is defined, and an
+    AD adjoint's registered tree is equally fixed (the transform registers it once), so
+    the cached answer is the same one the live scan would give. `lru_cache` holds the
+    function strongly, which is fine: the kernel object that owns it holds it too.
     """
+    return _carried_scalars_scan(func)
+
+
+@functools.lru_cache(maxsize=256)
+def _carried_scalars_scan(func:Callable)->Tuple[str, ...]:
     from .dispatch_domain import _dispatch_indexes, _magic_loop_index
     from .source_text import parse_kernel_body
 
     try:
         tree:object = parse_kernel_body(func)
     except SyntaxError:
-        return []
+        return ()
     if not (tree.body and isinstance(tree.body[0], ast.FunctionDef)):
-        return []
+        return ()
     body:List[ast.stmt] = list(tree.body[0].body)
     magic_index:int = _magic_loop_index(body) if _dispatch_indexes(body) else -1
     if magic_index < 0:
-        return []
+        return ()
     initialized:Dict[str, None] = {}
     for statement in body[:magic_index]:
         name:Optional[str] = _assigned_name_of(statement)
@@ -63,8 +77,8 @@ def _carried_scalars_of(func:Callable)->List[str]:
     after:List[ast.stmt] = body[magic_index + 1:]
     used_after:set = {node.id for statement in after for node in ast.walk(statement)
                       if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
-    return [name for name in initialized
-            if name in written and name in used_after]
+    return tuple(name for name in initialized
+                 if name in written and name in used_after)
 
 
 class _CarriedScalarsMixin:

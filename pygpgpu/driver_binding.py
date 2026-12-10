@@ -200,8 +200,20 @@ class DriverMetaBase(type):
     _dll_cache:Optional[object] = None
     _func_map:Dict[str, Callable] = {}
     last_init_error:Optional[BaseException] = None
+    # The signature table the driver's `Func.__call__` reads. `__getattr__` consults it
+    # before handing a `Func` out, so `hasattr(CUDA, "cuInit")` answers from the same
+    # table the call would -- and a misspelled symbol refuses at the attribute read
+    # with the driver named, instead of creating a Func that fails at the CALL with a
+    # bare `KeyError: '<name>'` and no explanation.
+    _signature_table:Optional[Dict[str, Dict[str, object]]] = None
 
     def __getattr__(cls, name:str)->Callable:
+        if name.startswith("_"):
+            raise AttributeError(
+                f"{cls.__name__} has no private attribute {name!r}")
+        if cls._signature_table is not None and name not in cls._signature_table:
+            raise AttributeError(
+                f"{cls.__name__} has no driver entry point {name!r}")
         if name not in cls._func_map:
             cls._func_map[name] = cls.Func(name)
         return cls._func_map[name]
