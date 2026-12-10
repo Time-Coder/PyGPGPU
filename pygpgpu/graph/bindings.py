@@ -12,9 +12,10 @@
 # and this module owns the arithmetic.
 from __future__ import annotations
 
+import ctypes
 import re
 from ctypes import (c_double, c_float, c_int8, c_int16, c_int32, c_int64,
-                    c_ubyte, c_uint32, c_uint64, c_ushort, c_void_p)
+                    c_ubyte, c_uint16, c_uint32, c_uint64, c_ushort, c_void_p)
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -365,6 +366,14 @@ _SCALAR_SLOT_TYPES: Dict[str, Callable] = {
     "int": c_int32, "uint": c_uint32,
     "long": c_int64, "ulong": c_uint64,
     "float": c_float, "double": c_double,
+    # A graph node binds a scalar the same way the plain launch does: python's
+    # bool travels as a one-byte carrier (the package's own rule -- a bool
+    # kernel parameter is a `uchar`), and `half` is a 16-bit float in storage
+    # (`c_uint16` is exactly what the Metal scalar table spells it as). A
+    # node's *value* fills the raw 16 bits, so a caller passes an fp16 pattern
+    # as `np.uint16`/`np.float16` viewed bits, the same hand-packing the plain
+    # path asks for.
+    "bool": c_ubyte, "half": c_uint16,
 }
 
 
@@ -438,6 +447,12 @@ def _fill_scalar(slot: object, value: object) -> None:
     """One scalar slot per call: the value the node's parameters point at."""
     if isinstance(value, (bool, np.bool_)):
         slot.value = int(value)  # ty: ignore[unresolved-attribute]
+    elif isinstance(value, np.float16) and isinstance(slot, ctypes.c_uint16):
+        # A `half` slot carries the fp16 STORAGE BITS, not the value: numpy's
+        # float16 is IEEE binary16, so the pattern is the reinterpretation --
+        # the plain launch path binds the same bits for a declared `half`
+        # parameter's host array.
+        slot.value = int(value.view(np.uint16))  # ty: ignore[unresolved-attribute]
     elif isinstance(value, (int, np.integer)):
         slot.value = int(value)  # ty: ignore[unresolved-attribute]
     elif isinstance(value, (float, np.floating)):
