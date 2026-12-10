@@ -91,7 +91,7 @@ class _DevicePathMixin:
             key: str = f"{backend}|{device}|{_signature_of(bound)}{receiver_signature}"
         executor: object = self._executors.get(key)
         if executor is None:
-            if backend not in ("cuda", "hip", "opencl"):
+            if backend not in ("cuda", "hip", "opencl", "metal"):
                 raise NotImplementedError(
                     f"the graph driver binding for '{backend}' is not wired yet")
             # The context first: the device keys the warm-up compiles on and
@@ -125,6 +125,18 @@ class _DevicePathMixin:
                                         written_params_of(plan),
                                         self._array_param_set(), instance)
                 executor.set_written_members(written_members_of(plan))
+            elif backend == "metal":
+                # No native graph API: the executor materializes the plan as
+                # one command buffer per node on one queue, the submission
+                # order standing in for the DAG's edges. A runtime `if` and
+                # a method-kernel node refuse inside, with their reasons.
+                from ..metal.oop.graph_exec import GraphExecMetal
+                from ..metal.oop.context import Context as _MetalContext
+                executor = GraphExecMetal(plan, cast(_MetalContext, context),
+                                          self._params, bound,
+                                          written_params_of(plan),
+                                          self._array_param_set(), instance,
+                                          written_members_of(plan))
             else:
                 # The OpenCL executor probes the extension itself: a runtime
                 # without cl_khr_command_buffer refuses here with its own
@@ -237,6 +249,9 @@ class _DevicePathMixin:
         elif backend == "hip":
             from ..hip.oop.devices import Devices
             devices = list(Devices)
+        elif backend == "metal":
+            from ..metal.oop.devices import Devices as _MetalDevices
+            devices = list(_MetalDevices)
         else:
             # OpenCL: `device` indexes the flat cross-platform device list
             # (`list_devices` spells it that way), and a graph records on one

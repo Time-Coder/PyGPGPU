@@ -5,10 +5,12 @@ reading neither `config.default_device` nor a per-graph list. The decided
 contract: the graph walks the SAME selection path a kernel call does
 (`devices._graph_target` -- `config.default_device`, then the per-graph
 `default_device=` list, then the built-in probe order), with one graph-side
-fact applied: a graph launches on cuda/hip/opencl only, so a metal entry is
-skipped, and the interpreter is answered only when a list NAMES it (the
+fact applied: the interpreter is answered only when a list NAMES it (the
 no-silent-fallback policy unchanged -- the oracle is serial, so it is never
-a silent default).
+a silent default). Metal carries a graph executor since the per-node
+command-buffer form landed, so a metal entry is a usable answer now -- the
+refusals a metal launch can meet (a runtime `if`, a method kernel) are the
+executor's own, raised at the call like any backend's.
 """
 import numpy as np
 import pytest
@@ -17,7 +19,7 @@ from pygpgpu import config, graph, kernel
 from pygpgpu.graph import decorator as gd
 from conftest import requires_backend
 
-GRAPH_BACKENDS = ("cuda", "hip", "opencl")
+GRAPH_BACKENDS = ("cuda", "hip", "opencl", "metal")
 
 
 @kernel

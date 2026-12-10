@@ -195,11 +195,11 @@ def _graph_target(kernel_entries:Optional[DefaultDeviceEntries]=None
     """The backend (and device) a GRAPH call without a bracket should use.
 
     The kernel's own walk (`_default_target`), with one graph-side fact
-    applied: a graph launches on cuda, hip or opencl only (Metal has no
-    graph API), so a probed entry naming metal is SKIPPED and the walk goes
-    on -- the same shape `_probe` used to walk `list_devices()` with, now
-    over the kernel's selection path (config.default_device, then the
-    per-object list, then the built-in probe order). The device half is the
+    applied: the interpreter is never chosen unless a list names it (the
+    no-silent-fallback policy -- the oracle is serial, and a racy shape the
+    device refuses still computes there). Metal carries a graph executor
+    since the per-node command-buffer form landed, so a probed metal entry
+    is USABLE; python stays a list-only choice. The device half is the
     selector's own spelling (`"0"`, a name, or None): the caller resolves it
     against its backend's own numbering, the same way a kernel's launch
     does.
@@ -209,35 +209,32 @@ def _graph_target(kernel_entries:Optional[DefaultDeviceEntries]=None
             kernel_entries if kernel_entries is not None else _default_devices)
     if entries is not None:
         for backend, device in entries:
-            if backend is not None and backend in ("metal", "python"):
-                if backend == "python":
-                    # The interpreter is never chosen unless a list names it
-                    # -- the no-silent-fallback policy -- and a list naming
-                    # it means the ORACLE is what this graph runs as.
-                    return "python", None
-                continue  # metal has no graph API
+            if backend is not None and backend == "python":
+                # The interpreter is never chosen unless a list names it
+                # -- the no-silent-fallback policy -- and a list naming
+                # it means the ORACLE is what this graph runs as.
+                return "python", None
             usable:Optional[Tuple[str, Optional[str]]] = _entry_usable(backend, device)
             if usable is not None:
                 return usable
         raise RuntimeError(
             "none of the devices in %s is usable for a graph (graphs launch "
-            "on cuda, hip or opencl; the cl_khr_command_buffer extension "
-            "decides opencl): %s. Check the names against list_devices(), or "
-            "assign None to config.default_device."
+            "on cuda, hip, opencl or metal; the cl_khr_command_buffer "
+            "extension decides opencl): %s. Check the names against "
+            "list_devices(), or assign None to config.default_device."
             % (", ".join(_selectors_of(entries)) if entries else "the list",
                ", ".join(_selectors_of(entries))))
-    # No configured list: the built-in probe order, skipping metal (no graph
-    # API) -- the probe's own never-raise contract does not apply here, a
-    # graph needs a real backend and refuses naming them all.
+    # No configured list: the built-in probe order. Metal carries a graph
+    # executor now, so it is a usable answer like any other backend; python
+    # is never probed (a graph needs a real backend and refuses naming them
+    # all).
     for backend in DEFAULT_BACKEND_ORDER:
-        if backend == "metal":
-            continue
         if _probe_backend(backend) is not None:
             return backend, None
     raise ValueError(
-        "graphs run on cuda, hip or opencl (the cl_khr_command_buffer "
-        "extension), and no device of any of them is available; select "
-        "'python' for the serial interpreter run")
+        "graphs run on cuda, hip, opencl or metal (the cl_khr_command_buffer "
+        "extension decides opencl), and no device of any of them is "
+        "available; select 'python' for the serial interpreter run")
 
 
 def _backend_devices(backend:str)->List[object]:
