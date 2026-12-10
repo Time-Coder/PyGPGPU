@@ -139,16 +139,16 @@ class Layer:
             out[i] = x[i] * self.weights[i] + self.bias
         return out
 
-    @staticmethod
     @kernel
+    @staticmethod
     def double(x: np.ndarray) -> np.ndarray:
         out = np.zeros_like(x)
         for i in range(out.shape[0]):
             out[i] = x[i] * 2.0
         return out
 
-    @classmethod
     @kernel
+    @classmethod
     def scaled(cls, x: np.ndarray) -> np.ndarray:
         out = np.zeros_like(x)
         for i in range(out.shape[0]):   # a cls member can be the loop extent
@@ -167,7 +167,7 @@ Layer.scaled(x)          # cls IS the receiver: class members are the arguments
 
 Type annotations are optional (they serve editors and type checkers, not translation): the device types come from the actual arguments at call time, and the kernel is specialized per type signature.
 
-**A classmethod kernel takes the class as the receiver.** `@kernel` decorates `@classmethod` too, in either order — `cls` is the receiver, so `cls.<attr>` reads (scalars, arrays, even a loop extent) and `cls.<helper>(...)` device calls work exactly as `self.<attr>` does on an instance method. Both `@kernel @classmethod` and `@classmethod @kernel` bind the same way: the call is `Layer.scaled(x)`, `cls.version = 9` rebinds the class attribute and reaches the caller after the launch (an alias holding the class sees it), and `launch()` settles it the same way.
+**A classmethod kernel takes the class as the receiver.** `@kernel` decorates `@classmethod` too, in either order — `cls` is the receiver, so `cls.<attr>` reads (scalars, arrays, even a loop extent) and `cls.<helper>(...)` device calls work exactly as `self.<attr>` does on an instance method. Both `@kernel @classmethod` and `@classmethod @kernel` bind the same way, but the recommended order is `@kernel` **above** the descriptor (`@kernel @classmethod`, `@kernel @staticmethod`): the kernel then stays the outermost object, so a bracket reaches it directly (`Layer.scaled["cuda"](x)`), whereas with `@classmethod` outermost python's own `MethodType` wraps the kernel first and the bracket has to go through `__func__`. The call is `Layer.scaled(x)`, `cls.version = 9` rebinds the class attribute and reaches the caller after the launch (an alias holding the class sees it), and `launch()` settles it the same way.
 
 **Output arrays are return values.** A kernel creates its result with numpy and `return`s it — the shape and dtype come from numpy itself, and the caller receives an ordinary ndarray; there is no `out` parameter to pre-allocate. An object created above the magic loop is built once on the host and shared by every work item; one created inside the loop is device-private per work item. Either can be returned, every `return` statement may have its own shape, and the first work item to return wins.
 
@@ -215,9 +215,11 @@ def shade(x: np.ndarray, scene: Scene) -> np.ndarray:
 k(args)                          # fully automatic
 k["cuda"](args)                  # backend (opencl/cuda/hip/metal/python; aliases ocl/cu/rocm/amd/mtl/py)
 k["opencl:gfx1036"](args)        # backend:device
-k[(4, 256)](args)                # work size: (blocks per grid, threads per block)
-k["cuda"][(4, 256)](args)        # combined; None means automatic
+k[4, 256](args)                  # work size: (blocks per grid, threads per block)
+k["cuda"][4, 256](args)          # combined; None means automatic
 ```
+
+A tuple bracket does not need its own parentheses: `k[4, 256]` *is* `k[(4, 256)]` — python hands the same tuple to the subscript either way — and the unparenthesized spelling is the recommended one. It also nests: a multi-axis launch is `k[(2, 3), (8, 4)]`.
 
 The work size is CUDA's `(blocks_per_grid, threads_per_block)` everywhere — OpenCL and Metal included. A block count never has to divide anything: the total is blocks * threads by construction.
 
@@ -395,7 +397,7 @@ import vecadd                      # one .cl file = one module
 
 out = np.empty_like(a)
 vecadd.vecadd(a, a, out, np.int32(len(a)))                    # work size inferred
-vecadd.vecadd["opencl"][(3907, 256)](a, a, out, np.int32(len(a)))   # backend + work size
+vecadd.vecadd["opencl"][3907, 256](a, a, out, np.int32(len(a)))     # backend + work size
 ```
 
 A struct `typedef` in the source becomes a ctypes type (a `Pt` above would pass by value, or as an array of structures). Same-named `.cl`/`.cu`/`.hip` files in one package merge into a single module: the same parameter list is one kernel with one implementation per backend (the bracket picks it), different parameter lists become overloads chosen by the argument types, and a bracket naming a backend without an implementation raises `KeyError` at the bracket. ([06](examples/06_handwritten_kernels.py) imports one file; [15](examples/15_kernel_import.py) merges three.)
@@ -542,9 +544,20 @@ The numbered scripts in [examples/](examples/) are standalone end-to-end tours; 
 | Scientific math and `device_function` | [16](examples/16_scientific_math.py) |
 | The Metal backend | [17](examples/17_metal_backend.py), [18](examples/18_metal_device_check.py) |
 
-What a `@kernel` or `@graph` body may contain, what is refused, and the known
-cases where the device silently disagrees with python are listed in
+What a `@kernel` or `@graph` body may contain, what is refused and why, the one
+behaviour that diverges from python by design, and the shapes verified free of
+silent errors are listed in
 [docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md).
+
+The design and implementation notes under [docs/](docs/) go deeper on one area each:
+
+| Document | Subject |
+|---|---|
+| [kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md) | What a `@kernel`/`@graph` body may contain, what is refused, the one platform limit, and the verified-working list |
+| [generated-source.md](docs/generated-source.md) | The generated C layout: file placement, includes, naming hashes, the source-digest invalidation, blank lines |
+| [inline-kernel-notes.md](docs/inline-kernel-notes.md) | The `with inline, kernel(...)` block: its mechanism, its refusals and its module map |
+| [autodiff-plan.md](docs/autodiff-plan.md) | Automatic differentiation: the design rationale, the landed milestones and the decisions behind the API |
+| [genvec-unification-notes.md](docs/genvec-unification-notes.md) | The vector base-class unification with pygf: a before/after review record |
 
 ## Third-party components
 

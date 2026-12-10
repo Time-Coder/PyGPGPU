@@ -12,7 +12,7 @@ from kernel_import import vecops        # this package; `vecops` is the merged m
 
 vecops.add_offset(a, b, out, offset, n)          # default device, like a @kernel call
 vecops.add_offset["cuda"](a, b, out, offset, n)  # a bracket names the backend
-vecops.add_offset["opencl:1"][(blocks, threads)](...)   # device + work size, either order
+vecops.add_offset["opencl:1"][blocks, threads](...)     # device + work size, either order
 ```
 
 ## What the sources declare

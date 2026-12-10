@@ -139,16 +139,16 @@ class Layer:
             out[i] = x[i] * self.weights[i] + self.bias
         return out
 
-    @staticmethod
     @kernel
+    @staticmethod
     def double(x: np.ndarray) -> np.ndarray:
         out = np.zeros_like(x)
         for i in range(out.shape[0]):
             out[i] = x[i] * 2.0
         return out
 
-    @classmethod
     @kernel
+    @classmethod
     def scaled(cls, x: np.ndarray) -> np.ndarray:
         out = np.zeros_like(x)
         for i in range(out.shape[0]):   # cls 成员可以直接做循环上界
@@ -167,7 +167,7 @@ Layer.scaled(x)          # cls 就是接收者: 类成员就是 kernel 参数
 
 类型注解是可选的(它们服务于编辑器与类型检查器, 不参与翻译): 设备类型来自调用时的实参, kernel 按类型签名分别特化。
 
-**classmethod kernel 以类为接收者。** `@kernel` 也可以装饰 `@classmethod`, 两种顺序都行——`cls` 就是接收者, `cls.<attr>` 读取(标量、数组, 甚至循环上界)与 `cls.<helper>(...)` 的设备调用, 和实例方法上的 `self.<attr>` 完全一致。`@kernel @classmethod` 与 `@classmethod @kernel` 绑定方式相同: 调用写 `Layer.scaled(x)`, `cls.version = 9` 重绑类属性并在启动后回到调用方(持有该类的别名能看到), `launch()` 也以同样方式落地。
+**classmethod kernel 以类为接收者。** `@kernel` 也可以装饰 `@classmethod`, 两种顺序都行——`cls` 就是接收者, `cls.<attr>` 读取(标量、数组, 甚至循环上界)与 `cls.<helper>(...)` 的设备调用, 和实例方法上的 `self.<attr>` 完全一致。`@kernel @classmethod` 与 `@classmethod @kernel` 绑定方式相同, 但推荐把 `@kernel` 写在描述符**之上**(`@kernel @classmethod`、`@kernel @staticmethod`): 这样 kernel 始终是最外层的对象, 中括号可直接落在它上面(`Layer.scaled["cuda"](x)`); 而 `@classmethod` 写在外层时, python 的 `MethodType` 会先包一层, 中括号就得经 `__func__` 才能到达 kernel。调用写 `Layer.scaled(x)`, `cls.version = 9` 重绑类属性并在启动后回到调用方(持有该类的别名能看到), `launch()` 也以同样方式落地。
 
 **输出数组用返回值表示。** kernel 用 numpy 创建结果并 `return` 它——形状与 dtype 由 numpy 自己决定, 调用方拿到的是普通 ndarray; 不需要预先分配 `out` 参数。魔法循环之外创建的对象在宿主上创建一次、由所有工作项共享; 循环之内创建的是每个工作项私有的设备端对象。两者都可以返回, 每条 `return` 语句可以有各自的形状, 第一个 return 的工作项获胜。
 
@@ -215,9 +215,11 @@ def shade(x: np.ndarray, scene: Scene) -> np.ndarray:
 k(args)                          # 全自动
 k["cuda"](args)                  # 后端 (opencl/cuda/hip/metal/python; 别名 ocl/cu/rocm/amd/mtl/py)
 k["opencl:gfx1036"](args)        # 后端:设备
-k[(4, 256)](args)                # work size: (blocks per grid, threads per block)
-k["cuda"][(4, 256)](args)        # 组合; None 为自动
+k[4, 256](args)                  # work size: (blocks per grid, threads per block)
+k["cuda"][4, 256](args)          # 组合; None 为自动
 ```
+
+元组中括号不必再套一层小括号: `k[4, 256]` 就是 `k[(4, 256)]`——两种写法下 python 交给下标的是同一个元组——不加小括号是推荐写法。多维发射同理: `k[(2, 3), (8, 4)]`。
 
 work size 在所有后端上都是 CUDA 的 `(blocks_per_grid, threads_per_block)`——OpenCL 和 Metal 也一样。block 数不需要能被什么整除: 总量本就是 blocks * threads。
 
@@ -395,7 +397,7 @@ import vecadd                      # 一个 .cl 文件 = 一个模块
 
 out = np.empty_like(a)
 vecadd.vecadd(a, a, out, np.int32(len(a)))                    # 自动推断 work size
-vecadd.vecadd["opencl"][(3907, 256)](a, a, out, np.int32(len(a)))   # 后端 + work size
+vecadd.vecadd["opencl"][3907, 256](a, a, out, np.int32(len(a)))     # 后端 + work size
 ```
 
 源码里的 struct `typedef` 会变成 ctypes 类型(上面的 `Pt` 既可以按值传递, 也可以作为结构体数组)。同一个包里同名的 `.cl`/`.cu`/`.hip` 文件合并为一个模块: 参数表相同的是同一个 kernel 的多个后端实现(中括号选择), 参数表不同则成为按实参类型选择的重载, 中括号指到没有实现的后端时在括号处抛 `KeyError`。([06](examples/06_handwritten_kernels.py) 导入单个文件; [15](examples/15_kernel_import.py) 合并三个。)
@@ -542,7 +544,17 @@ wp.launch(saxpy, dim=n, inputs=[x, y, out, 2.0])
 | 科学计算函数与 `device_function` | [16](examples/16_scientific_math.py) |
 | Metal 后端 | [17](examples/17_metal_backend.py)、[18](examples/18_metal_device_check.py) |
 
-`@kernel` 和 `@graph` 函数体支持哪些写法、哪些会被拒绝, 以及设备结果与 python 不一致却不报错的已知情况, 见 [docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md)(英文)。
+`@kernel` 和 `@graph` 函数体支持哪些写法、哪些会被拒绝及原因、唯一一处按设计不同于 python 的行为, 以及经过验证不会静默出错的写法清单, 见 [docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md)(英文)。
+
+[docs/](docs/) 下的设计/实现笔记各深入一个方面:
+
+| 文档 | 主题 |
+|---|---|
+| [kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md) | `@kernel`/`@graph` 函数体能写什么、拒绝什么、唯一的平台限制、已验证可用清单 |
+| [generated-source.md](docs/generated-source.md) | 生成 C 代码的布局: 文件位置、include、命名哈希、源摘要失效、空行规则 |
+| [inline-kernel-notes.md](docs/inline-kernel-notes.md) | `with inline, kernel(...)` 内联块: 机制、拒绝项与模块划分 |
+| [autodiff-plan.md](docs/autodiff-plan.md) | 自动微分: 设计理由、已落地里程碑与 API 决策 |
+| [genvec-unification-notes.md](docs/genvec-unification-notes.md) | 与 pygf 的向量基类统一: 前后对照评审记录 |
 
 ## 第三方组件
 

@@ -6,15 +6,12 @@
 adjoint, the deferred launch spellings and the members/deferred machinery included. The
 code lives in `pygpgpu/ad/`; the machinery this plan decided is described in `AGENTS.md`
 (the "Automatic differentiation" section) and in the modules' own docstrings. This file
-keeps the design rationale; what is still open is exactly what the sections below label
-**Argument**.
+keeps the design rationale; the questions that shaped the API are settled and recorded
+under [Decisions taken](#8-decisions-taken).
 
-Sections are labelled so a reader can tell what is fixed from what is still an argument:
+Sections are labelled by how settled each point is:
 
-* **Decision** - settled; implement it this way unless something is found that invalidates the
-  reason.
-* **Open** - a real question with more than one defensible answer; listed under
-  [Open questions](#open-questions) with the recommendation that currently looks right.
+* **Decision** - settled; the landed code does it this way, and the reason still holds.
 * **Non-goal** - named so it is not re-argued per file.
 
 ---
@@ -78,15 +75,17 @@ kernel or two**.
 
 ### 1.2 What they have that this plan does not, yet
 
-1. **A user-registered adjoint.** Warp's `@wp.func_grad` and Taichi's `ti.ad.grad_for` let a user
-   differentiate a black-box helper analytically. Without one, every helper is either
-   differentiable by the walk or refused, which is too strict for anything that iterates
-   (a Newton step, an integrator). This is a gap in M3, not an optional extra - see
-   [Open question 6](#8-open-questions).
+1. **A user-registered adjoint.** *(Landed: `@grad_for` and `ad/grad_for.py`.)* Warp's
+   `@wp.func_grad` and Taichi's `ti.ad.grad_for` let a user differentiate a black-box helper
+   analytically; this package now carries the same spelling, `@grad_for(newton_raphson)`, so
+   the adjoint is a Python function the translator emits rather than a host-side closure the
+   device cannot call. See [Decision 6](#8-decisions-taken).
 2. **Vector and matrix rules.** Warp carries full derivatives for `wp.vec3`/`mat33`/quaternions.
    The plan's rule table is written for scalars; `dot`, `cross`, swizzles and matrix products need
    their own forward and reverse rules, and a vector argument must not silently fall back to a
    component-wise guess where the operation is not component-wise (`dot` is the obvious one).
+   Today a vector operation is refused by name (`ad/rules/scalar.py`'s `_VECTOR` reason) rather
+   than mis-differentiated.
 3. **Parameter and optimizer ergonomics.** `wp.optim.Adam` treats "an array with a gradient" as a
    first-class training concept. The plan stops at `.grad`; whether that is enough depends on
    whether PyGPGPU wants to be used for training loops or only for differentiable simulation.
@@ -154,7 +153,7 @@ shadow it.
 ### 2.3 Differentiating a kernel: `k.grad(...)` / `k.value_and_grad(...)`
 
 The transform is spelled on the kernel object, not as a function taking one, because the object
-is already where a launch is configured: `k[(4, 256)](args)` names a bracket and then calls, and
+is already where a launch is configured: `k[4, 256](args)` names a bracket and then calls, and
 `k.grad()(args)` names a derivative and then calls. One shape to learn, and an editor that
 completes `k.` shows all of it.
 
@@ -423,7 +422,7 @@ overwrote in between, which is a wrong-number bug with no crash.
 
 **Decision:** no new binding, transfer or launch code. The adjoint kernel reads `g_out`, writes
 `g_x`, so `KernelFlags`' analysis gives it the right copy policy for free; `c_name` hashing, the
-`__clcache__` machinery and the multi-pass `submit`/`async_call` chain all apply unchanged.
+`__clcache__` machinery and the multi-pass `launch()` chain all apply unchanged.
 
 A multi-pass forward becomes "forward passes in order, then adjoint passes in reverse order",
 which is the same done-callback chain with more stages - no thread ever waits on the GPU, and
@@ -446,7 +445,7 @@ the ordering is the only new rule.
 
 **Decision:** `PyKernel` carries `grad`, `value_and_grad`, `vjp` and `jvp` as properties that
 return a *form* - a small object holding the configuration, callable with the kernel's own
-parameters. It is the same two-call shape the bracket already uses (`k[(4, 256)](args)`), so the
+parameters. It is the same two-call shape the bracket already uses (`k[4, 256](args)`), so the
 object has one way of saying "configure, then call". Three costs are paid deliberately:
 
 1. **The import stays lazy.** `import pygpgpu` must not pull the AST transform in, so each
@@ -499,8 +498,8 @@ started, `[x]` is landed and pinned by tests.
   chain (forward + loss) matches `check_grad`; a mutated-after-forward array is refused naming
   the array; a reduction's adjoint adds exactly once per element. *(Landed: `ad/tape.py`,
   `kernel/tape_hook.py`, `tests/test_ad_tape.py`.)*
-- [x] **M5 - multi-pass and async.** *Deferred launches*: `k.grad().submit(...)` /
-  `async_call(...)` launch the single fused adjoint kernel without waiting, so the future
+- [x] **M5 - multi-pass and async.** *Deferred launches*: `k.grad().launch(...)` launches
+  the single fused adjoint kernel without waiting, so the future
   resolving IS "settled after the last adjoint pass"; the gradient buffers travel as the
   launch arguments (read them through `.grad` after `.result()`). `value_and_grad`, `vjp` and
   a scalar-returning `jvp` refuse the deferred spellings with the reason. *Multi-pass*:
@@ -577,39 +576,41 @@ failure accordingly.
 
 ---
 
-## 8. Open questions
+## 8. Decisions taken
 
-Each of these changes the public API, so each needs an answer before M2. The recommendation is
-first; the alternatives are recorded because they were argued for.
+These started as open questions that changed the public API. Every one now has
+its answer, and each is what the landed code does; they are kept because the
+alternatives were argued for and the reasoning explains why the answer is the
+one it is. Each entry states the decision first, then the alternative that lost.
 
 1. **Does `.grad` accumulate or overwrite?**
-   Recommendation: accumulate (PyTorch semantics), with an explicit `zero_grad()` / `Tape.reset()`.
+   Decision: accumulate (PyTorch semantics), with an explicit `zero_grad()` / `Tape.reset()`.
    Accumulating is what makes "sum several losses" work without a special API, and the reset is
    easy to see in the source. The counter-argument is that a forgotten reset is a silent wrong
    answer, which is why the reset would be explicit on the tape rather than implicit per launch.
 2. **`wrt` inferred, by name, or by position?**
-   Recommendation: inferred from `requires_grad`, overridden by an explicit name list. The array
+   Decision: inferred from `requires_grad`, overridden by an explicit name list. The array
    flag is already the declaration, and inferring it at the call is the one place the answer is
    cheap to check. Positions are not offered: a kernel's parameters have names, and `wrt=1` says
    less than `wrt="x"`.
 3. **Where does the scalar loss come from - a named parameter, a `return`, or both?**
-   Recommendation: both, defaulting to `"return"` and inferring nothing. A `return` is the
+   Decision: both, defaulting to `"return"` and inferring nothing. A `return` is the
    spelling that needs no second statement of intent: the body already performed the reduction,
    so the API reads an answer instead of inventing `sum(out)`. A named parameter carries the
    reduction-by-atomics shape, which a `return` cannot express because the sum exists only after
    every work item has contributed. Argument order and "whichever parameter the body writes" are
    not signals.
 4. **Does `Tape` record host-region statements?**
-   Recommendation: no in M4. A host region that computes a loss (`loss = out.sum()`) is a
+   Decision: no. A host region that computes a loss (`loss = out.sum()`) is a
    numpy-AD problem, and accepting it half-way is worse than refusing it by name with the
    "write a loss kernel" message.
 5. **Should `vjp` hand back the forward output at all?**
-   Recommendation: yes, for symmetry with a functional call, even though an out-parameter kernel
+   Decision: yes, for symmetry with a functional call, even though an out-parameter kernel
    means the caller already holds that object. The alternative is `pullback = vjp(...)(...)`,
    which is shorter but makes `vjp` the only entry point that answers one thing instead of the
-   (primal, derivative) pair. Small question; decided when M2's `vjp` lands.
+   (primal, derivative) pair. Landed as M2's `vjp`.
 6. **Does a user-registered adjoint belong in v1?**
-   Recommendation: yes, in M3. Warp's `@wp.func_grad` and Taichi's `ti.ad.grad_for` exist because
+   Decision: yes (landed as M3, `@grad_for`). Warp's `@wp.func_grad` and Taichi's `ti.ad.grad_for` exist because
    a helper is where an iteration lives, and an iteration is not a place to differentiate through.
    The shape that fits this package is a decorator on the helper that names its adjoint's body -
    `@grad_for(newton_raphson)` - so the adjoint is itself a Python function the translator emits,
@@ -617,7 +618,7 @@ first; the alternatives are recorded because they were argued for.
    whose body the walk cannot differentiate - makes the feature unusable in exactly the kernels
    that need it most.
 7. **Is `.grad` enough, or is an optimizer part of the scope?**
-   Recommendation: `.grad` only in v1, with `Tape.reset()`; an optimizer is a separate package
+   Decision: `.grad` only in v1, with `Tape.reset()`; an optimizer is a separate package
    decision. Warp ships `wp.optim.Adam` because simulation-as-training is its use case, and
    whether that is PyGPGPU's is a product question, not a design question.
 8. **Where does the gradient of a *member* go?** (`self.points`, `obj.field` -- the M5 audit.)

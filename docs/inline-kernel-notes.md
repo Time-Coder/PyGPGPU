@@ -122,7 +122,7 @@ between the head and the launch is seen.
 An inline block states where its work goes in one of two ways:
 
 1. a **magic loop** in the body (`for i in range(x.shape[0])`), whose bound is the domain;
-2. a **child launch** (`child[(n,)](...)`, or a bare `child(...)` when the child has its own
+2. a **child launch** (`child[n](...)`, or a bare `child(...)` when the child has its own
    magic loop), which delegates the division to that kernel -- the block is then the single
    work item that starts it.
 
@@ -139,7 +139,7 @@ loop already says.
 
 A gid-style body (`get_global_id`) is still refused by name: it reads a work item whose
 extent a block cannot declare. But a child launch is *the* device-side equivalent, and it runs
-the same code path a `@kernel` body's `child[(n,)](...)` does -- CUDA's dynamic parallelism.
+the same code path a `@kernel` body's `child[n](...)` does -- CUDA's dynamic parallelism.
 
 `blocks_per_grid=` / `threads_per_block=` remain: they do not state the domain, they state how
 it is *split into work items*. `blocks_per_grid` alone keeps the bracket's "bare item count"

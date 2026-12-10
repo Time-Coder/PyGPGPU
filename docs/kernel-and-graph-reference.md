@@ -1,8 +1,8 @@
 # `@kernel` and `@graph` body reference
 
 This document lists what a `@kernel` body and a `@graph` body may contain, what
-is refused, and what silently computes something different from python. Every
-row was observed on real devices, not inferred from the code:
+is refused and why, and the one behaviour that differs from python by design.
+Every row was observed on real devices, not inferred from the code:
 
 | Backend | Device | Notes |
 |---|---|---|
@@ -11,70 +11,49 @@ row was observed on real devices, not inferred from the code:
 | opencl | pocl CPU device | `cl_khr_command_buffer` 0.9.4 |
 | python | the interpreter backend | the oracle every device must agree with |
 
-Measured at commit `8e47a79`; the fixes were verified at `7752a49`. The
-rows added since (`G-18`..`G-20`, `K-18`..`K-38`) were measured at `5cef6c5`. Each
-defect has an ID (`G-` for `@graph`, `K-` for `@kernel`), a severity, a
-minimal reproducer, what python does, what the device does, and the suspected
-cause where the code makes it clear. Severity:
-
-- **S1 wrong result**: the call returns normally and the numbers are wrong.
-- **S2 side effect then error**: the call raises, but only after changing the
-  caller's data.
-- **S3 divergence**: the device and the python backend disagree (one raises, or
-  they answer differently), or a call fails with an internal error instead of a
-  message.
-- **S4 misleading message**: the refusal is correct but the message names the
-  wrong cause or position.
-
-This document records the writing inventory below and the defects that still
-stand. A defect whose fix landed is pinned by the tests that run its
-reproducer on every backend (`tests/test_graph_defects/`,
-`tests/test_kernel_race_refusals/`), and its row is removed from this
-document -- only a limit no code can lift stays recorded.
+Every defect this document once carried has been fixed and is now pinned by the
+tests that run its reproducer on every backend (`tests/test_graph_defects/`,
+`tests/test_kernel_race_refusals/`); its entry left the document as the fix
+landed. What remains is the current capability inventory (§1, §2), one platform
+limit no code can lift (§3), the questions that came up while building it (§4),
+and the shapes verified free of silent errors (§5). A new defect is recorded as
+an entry with an ID (`G-` for `@graph`, `K-` for `@kernel`), a reproducer,
+python's answer, the device's answer and the suspected cause, and leaves the
+document the same way -- fix it, pin it, remove the entry.
 
 ## Contents
 
-1. [Defect summary](#1-defect-summary)
-2. [`@graph`: what a body may contain](#2-graph-what-a-body-may-contain)
-3. [`@graph`: defects](#3-graph-defects)
-4. [`@kernel`: what a body may contain](#4-kernel-what-a-body-may-contain)
-5. [`@kernel`: defects](#5-kernel-defects)
-6. [Answers to the ten questions](#6-answers-to-the-ten-questions)
-7. [Verified as working](#7-verified-as-working)
-8. [Decided changes (not implemented yet)](#8-decided-changes-not-implemented-yet)
+1. [`@graph` bodies](#1-graph-bodies)
+2. [`@kernel` bodies](#2-kernel-bodies)
+3. [Platform limits (K-13)](#3-platform-limits-k-13)
+4. [FAQ](#4-faq)
+5. [Verified as working](#5-verified-as-working)
 
-## 1. Defect summary
-
-| ID | Severity | Area | One line |
-|---|---|---|---|
-| G-19 | S4 | graph callees | `pipeline["cuda"][(1, 4)]`'s second bracket answered `TypeError: not subscriptable`; it now names "a graph has no work size of its own" and the spelling that exists |
-| K-13 | S3 | kernel semantics | Python raises, the device returns a value (several operations) |
-
-## 2. `@graph`: what a body may contain
+## 1. `@graph` bodies
 
 A `@graph` body is never executed on a device path. The builder walks it once
 and records a fixed plan; the `python` backend runs it as written. Anything the
 walk does not recognize is refused at the first call, before any launch.
 
-### 2.1 Statements
+### 1.1 Statements
 
 | Statement | Status | Behaviour |
 |---|---|---|
-| `k[(1, n)](a, b)` | supported | A spine node: runs after everything recorded before it (one block of n threads) |
+| `k[1, n](a, b)` | supported | A spine node: runs after everything recorded before it (one block of n threads) |
 | `k(a, b)` with no bracket | supported | A legal node: the geometry is derived from its own magic loop's domain at the warm-up and frozen per instantiation -- a differently-shaped call instantiates another executor |
-| `k[(bx, by)][(tx, ty)]`-style multi-axis pairs | supported | CUDA's pair spelling on every backend |
-| `fa = k[(1, n)].launch(a)` | supported | A free limb; `fa` is a token |
-| `fa = sub.launch(x, out)` (a graph callee) | supported | The callee's whole plan is spliced as ONE block (section 8.4): `fa` covers EVERY node of it |
+| `k[(bx, by), (tx, ty)]`-style multi-axis pairs | supported | CUDA's pair spelling on every backend |
+| `fa = k[1, n].launch(a)` | supported | A free limb; `fa` is a token |
+| `fa = sub.launch(x, out)` (a graph callee) | supported | The callee's whole plan is spliced as ONE block (section 1.2): `fa` covers EVERY node of it |
 | `fa.wait()` / `fa.result()` | supported | Every later node depends on `fa` -- for a subgraph limb, on every node of its block |
 | `with fa, fb:` | supported | Nodes inside the block depend on `fa` and `fb` (for a subgraph token, on every node of its block) |
 | `for i in range(3):` | supported | Unrolled at build; bounds must be literals or module constants |
 | `if DEBUG:` (build-time value) | supported | Folded at build; only the taken branch reaches the plan |
 | `if flag:` (graph parameter) | cuda only | A conditional node; hip/opencl refuse the plan |
-| `tmp = np.zeros(4, dtype=np.float32)` | supported | A plan-owned buffer, see 2.4 |
-| `return a` / `return a, b` | supported | Hands back graph parameters, see 2.5 |
+| `tmp = np.zeros(4, dtype=np.float32)` | supported | A plan-owned buffer, see 1.4 |
+| `return a` / `return a, b` | supported | Hands back graph parameters, see 1.5 |
 | `pass`, comments | supported | Ignored |
 | `k[n]` / `k[(n,)]` (a bare count) | refused | A bracket states a CUDA launch `(blocks, threads)` -- a bare count does not say which launch; `k(a)` with no bracket is the automatic-size spelling |
-| `k["cuda"](...)`, `k["cuda"][(1, n)](...)`, `k[(1, n)]["cuda"](...)` | supported with a warning | A body bracket naming a device selector is IGNORED (`GraphBodySelectorWarning`): the device is the top-level call's decision (`pipeline['cuda'](...)` selects), and the work-size entry beside the selector, if any, is the node's bracket -- the same classification a device-side launch applies |
+| `k["cuda"](...)`, `k["cuda"][1, n](...)`, `k[1, n]["cuda"](...)` | supported with a warning | A body bracket naming a device selector is IGNORED (`GraphBodySelectorWarning`): the device is the top-level call's decision (`pipeline['cuda'](...)` selects), and the work-size entry beside the selector, if any, is the node's bracket -- the same classification a device-side launch applies |
 | Two work-size brackets on one call | refused | "a kernel call carries one work-size bracket" |
 | `x = 1`, `x = a + b` | refused | Message names the host work the plan cannot carry |
 | `self.x = 1` | refused | Message names the receiver member store |
@@ -89,21 +68,21 @@ walk does not recognize is refused at the first call, before any launch.
 | `return` inside a runtime `if` | refused | |
 | `return a + 1`, `return tmp` | refused | Only graph parameter names may be returned |
 
-### 2.2 Callees
+### 1.2 Callees
 
 | Callee spelling | Status |
 |---|---|
 | A module-level `@kernel`, by bare name | supported |
-| `self.<kernel>` in an instance-method graph | supported; members read and written (section 2.6) |
-| `cls.<kernel>` in a classmethod graph | supported (both decoration orders) |
+| `self.<kernel>` in an instance-method graph | supported; members read and written (section 1.6) |
+| `cls.<kernel>` in a classmethod graph | supported (both decoration orders; `@graph` above the descriptor is recommended) |
 | `module.kernel` (any attribute that is not the receiver) | refused |
 | A `kernel_import` kernel, by attribute or bound to a bare name | refused |
 | A plain python function, even one that only launches kernels | refused |
-| Another `@graph` | supported: an inlined subgraph (section 8.4) |
+| Another `@graph` | supported: an inlined subgraph (section 1.2) |
 | An AD form (`k.grad()[...]`) | refused |
 | `(k1 if DEBUG else k2)[...]` | refused |
 | `k["cuda"](...)` | supported with a warning: the selector is ignored (`GraphBodySelectorWarning`), the geometry derives from the loop's domain |
-| `k["cuda"][(1, n)](...)` | supported with a warning: the selector is ignored, the `(1, n)` entry is the bracket |
+| `k["cuda"][1, n](...)` | supported with a warning: the selector is ignored, the `1, n` entry is the bracket |
 
 A node's kernel is also refused at build when it returns a value, launches
 another kernel from device code, has more than one magic loop, carries
@@ -127,7 +106,7 @@ gid-style body states its domain with the bracket alone, so a bracket-less
 call of one refuses with the bracket spelling; a zero-length domain freezes
 `(1, 1)`, whose bounds guard skips it.
 
-### 2.3 Arguments of a node call
+### 1.3 Arguments of a node call
 
 | Argument | Status | Behaviour |
 |---|---|---|
@@ -135,7 +114,7 @@ call of one refuses with the bracket spelling; a zero-length domain freezes
 | A literal or module constant (`2.0`, `SCALE`, `W / 4`) | supported | A literal snapshots; a constant re-reads per call |
 | A body creation (`tmp`) | supported | The plan's own buffer |
 | `self.factor` (scalar member) | supported | Read from the instance per launch (baked on opencl) |
-| `self.table` (array member) | supported | Graph-owned buffer refreshed per launch; a write reaches the caller's array (see 2.6) |
+| `self.table` (array member) | supported | Graph-owned buffer refreshed per launch; a write reaches the caller's array (see 1.6) |
 | Keyword arguments (`v=5.0`) | supported | |
 | An omitted argument with a scalar default | supported | The default snapshots into the plan |
 | An omitted argument with an array default | refused | |
@@ -147,7 +126,7 @@ call of one refuses with the bracket spelling; a zero-length domain freezes
 | A `gnp` array | supported (its own device copy) |
 | A non-contiguous view | refused on output arrays |
 
-### 2.4 Creations
+### 1.4 Creations
 
 Only `np.zeros`, `np.ones`, `np.empty` and `np.full`, assigned to one plain
 name, with integer sizes known at build and `dtype=` given as a keyword
@@ -164,14 +143,14 @@ name, with integer sizes known at build and `dtype=` given as a keyword
 | Creating one name twice, or shadowing a parameter or token | refused |
 | `return tmp` | refused |
 
-### 2.5 Returns
+### 1.5 Returns
 
 `return a` and `return a, b` hand back the caller's own objects, which the
 launches wrote in place; `r[0] is a` holds. A scalar graph parameter may be
 returned too. A bare `return` answers `None`. Nothing after a `return` reaches
 the plan, on the blocking call AND through `launch().result()`.
 
-### 2.6 The receiver (`self`)
+### 1.6 The receiver (`self`)
 
 In an instance-method graph, `self.<kernel>[...](...)` launches the owner
 class's method kernel with the call's instance. Scalar members travel in a
@@ -183,7 +162,7 @@ instance -- the executors copy the written members home after the launch and
 its read-back (the struct scalars through the packed holder, the array
 members straight into the caller's ndarray), and the next call's refresh
 packs the written value. So does a kernel writing through a member
-ARGUMENT (`scatter[(1, 4)](out, self.table)`): the per-member buffer's bytes
+ARGUMENT (`scatter[1, 4](out, self.table)`): the per-member buffer's bytes
 read home to the caller's array. The graph body itself still cannot assign
 `self.x = 1` (host work the plan cannot carry); mutate the member inside a
 node kernel.
@@ -206,11 +185,14 @@ token spelling. Two value facts decide what an ordered pair answers:
   kernel's struct. Carry the product in an array member or a graph
   parameter.
 
-Classmethod graphs work in either decoration order (a classmethod-OUTERMOST
-graph's own bracket is python's binding rule -- a `MethodType` is not
-subscriptable; the direct call and the `__func__` bracket are the spellings).
+Classmethod graphs work in either decoration order, but write `@graph` **above**
+the descriptor (`@graph @classmethod`, `@graph @staticmethod`) -- the
+recommended order, which keeps the graph outermost so a bracket reaches it
+directly. With `@classmethod` outermost, python's own `MethodType` wraps the
+graph first (a `MethodType` is not subscriptable), so the direct call and the
+`__func__` bracket become the spellings.
 
-### 2.7 Calls, caching and concurrency
+### 1.7 Calls, caching and concurrency
 
 - The plan is built once per graph object, at the first call, from that call's
   argument types and receiver. A module-constant argument is re-read per call
@@ -219,7 +201,7 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
   shapes, plus receiver member shapes; on opencl also scalar values). A node
   whose call spelled no work-size bracket derives its geometry at the warm-up
   of THAT instantiation, so a differently-shaped call instantiates another
-  executor whose warm-up re-derives the shape from its own values (8.3).
+  executor whose warm-up re-derives the shape from its own values.
 - `g[backend](...)`, `g(...)`, `g.launch(...)` and keyword arguments work.
 - Sixteen `launch()` calls in flight from one thread are correct; calls from
   several threads on one graph object are correct too (the executor's
@@ -231,36 +213,14 @@ subscriptable; the direct call and the `__func__` bracket are the spellings).
   entries are skipped -- a graph has no metal API, and the interpreter is
   answered only when a list NAMES it, the no-silent-fallback policy).
 
-## 3. `@graph`: defects
-
-<a id="g-19"></a>
-### G-19 (S4) `k["cuda"][(1, 4)](...)` refuses with the selector named
-
-| Spelling | Message given | Actual cause |
-|---|---|---|
-| `copy["cuda"][(1, 4)](x, out)` | "a graph body cannot select a backend" | the first bracket is the device selector; the second names the launch |
-| `copy["cuda"][(1, 4)].launch(x, out)` | the same | the same |
-| `copy[(1, 4)]["cuda"](x, out)` | "a graph body cannot select a backend" | correct (the second bracket is the selector) |
-| `copy["cuda"](x, out)` | "a graph body cannot select a backend" | correct |
-
-The refusal itself is right -- a graph body cannot select a backend
-([2.2](#22-callees)) -- but the double-bracket spelling used to report "a
-kernel call carries one work-size bracket", the same message a genuinely
-doubled work-size bracket gets, so the two spellings were
-indistinguishable. The call now classifies the second bracket: a string is
-a backend/device re-selection and refuses with its own cause named;
-anything else refuses with "a graph body already selected '<backend>' --
-a graph has no work size of its own" (`graph/call_forms.py`'s
-`_GraphCall.__getitem__`).
-
-## 4. `@kernel`: what a body may contain
+## 2. `@kernel` bodies
 
 A `@kernel` body has three regions. Statements above the first magic loop and
 after the last one run once on the host; the magic loop body runs once per work
 item, in parallel. AGENTS.md records the full contract; this section lists
 what was observed.
 
-### 4.1 The magic loop and the work size
+### 2.1 The magic loop and the work size
 
 | Spelling | Status |
 |---|---|
@@ -271,7 +231,7 @@ what was observed.
 | `zip(a, b)` | refused |
 | `range(obj.arr.shape[0])` over a member | refused ("must be `<array>.shape[0]`") |
 | `get_global_id(...)` | needs `@kernel(domain=...)` or a bracket |
-| `k[(4,)]` / `k[4]` (a bare count) | refused: a bracket states a CUDA launch `(blocks, threads)`, and a bare count does not say which launch -- the same launch is `k[(1, 4)]`, or `None` derives it from the domain |
+| `k[(4,)]` / `k[4]` (a bare count) | refused: a bracket states a CUDA launch `(blocks, threads)`, and a bare count does not say which launch -- the same launch is `k[1, 4]`, or `None` derives it from the domain |
 | Bracket smaller than the domain | refused |
 | Bracket larger than the domain | supported; the bounds guard skips the excess |
 | Several magic loops | supported, one launch per pass |
@@ -280,7 +240,7 @@ what was observed.
 | A zero-length array | supported: the launch is skipped, the host tail still runs |
 | More than 2**31 elements | refused at the launch (the 32-bit index the code carries) |
 
-### 4.2 Values carried across work items
+### 2.2 Values carried across work items
 
 | Spelling | Status |
 |---|---|
@@ -298,7 +258,7 @@ what was observed.
 | `obj.mass = x[i]` in the loop | refused (the stores race) |
 | `obj.count += 1` in the loop | supported (atomic over the member) |
 
-### 4.3 Arguments
+### 2.3 Arguments
 
 | Argument | Status |
 |---|---|
@@ -318,7 +278,7 @@ what was observed.
 | `gnp` arrays | supported |
 | A `lambda` passed to `kernel(...)` | refused |
 
-### 4.4 Statements and expressions
+### 2.4 Statements and expressions
 
 | Spelling | Status |
 |---|---|
@@ -345,7 +305,7 @@ what was observed.
 | Class values with `__add__` | refused ("a structure cannot be used with '+'") |
 | Method kernels, `self.helper(...)` | supported |
 
-### 4.5 Host regions, scope and launches
+### 2.5 Host regions, scope and launches
 
 | Behaviour | Status |
 |---|---|
@@ -370,10 +330,15 @@ what was observed.
 | `inline` blocks: capture, re-capture per execution; a `return` in a block refused (a `with` cannot return from the enclosing function), and the `inline as` slot with it | correct |
 | An `inline` block assigning a local after its loop | refused: the tail binds a local in the launch's own namespace, not the caller's |
 
-## 5. `@kernel`: defects
+## 3. Platform limits (K-13)
 
 <a id="k-13"></a>
-### K-13 (S3) Python raises, the device returns a value
+### K-13: Python raises, the device returns a value
+
+A device has no exception channel, so a body whose python answer is a raise
+returns a value on the device instead. This is the model, not a defect to fix:
+python's answer is the oracle's, and a body that needs python's raise must check
+on the host.
 
 | Spelling | python backend | device |
 |---|---|---|
@@ -382,13 +347,10 @@ what was observed.
 | `x[i + 10]` out of range | `IndexError` | reads memory past the array |
 | `a[i] // 0` on int | `0` (numpy) | `0` |
 
-The last row agrees but only because numpy also answers 0; plain python would
-raise `ZeroDivisionError`. Out-of-range reads are the most dangerous row.
-DOCUMENTED LIMIT (K-13): the device has no exception channel, so these rows
-are the model, not defects to fix -- python's answer is the oracle's, and a
-body that needs python's raise must check on the host.
+The last row agrees only because numpy also answers 0; plain python would raise
+`ZeroDivisionError`. Out-of-range reads are the most dangerous row.
 
-## 6. Answers to the ten questions
+## 4. FAQ
 
 1. **Host pre/post code in a node kernel.** Not supported. A statement above
    the loop, and a tail after it, refuse at build ("carries code above/after
@@ -404,27 +366,27 @@ body that needs python's raise must check on the host.
    argument is re-read per call; a literal stays frozen.
 4. **Python helpers in a graph body.** Refused, even if the helper only
    launches kernels.
-5. **A graph calling a graph.** Supported: an inlined subgraph (section 8.4).
+5. **A graph calling a graph.** Supported: an inlined subgraph (section 1.2).
 6. **Creations other than arrays.** Only `np.zeros/ones/empty/full` with
    integer sizes and a keyword dtype; no scalars, no tuple shapes
-   ([2.4](#24-creations)).
+   ([1.4](#14-creations)).
 7. **Several return values.** Yes, graph parameters only (`return a, b`). Not
-   computed values or creations ([2.5](#25-returns)).
+   computed values or creations ([1.5](#15-returns)).
 8. **`kernel_import` kernels.** Refused, by attribute or by bare name.
 9. **Ternaries.** Refused everywhere, even over a module constant. Use an `if`
    statement: folded at build for a constant, a conditional node on cuda for a
    parameter.
 10. **`self`/`cls`.** In an instance-method graph, `self.<kernel>` nodes read
     members; writes are refused at build, and the body cannot assign
-    `self.x`. Classmethod graphs work in either decoration order.
+    `self.x`. Classmethod/staticmethod graphs work in either decoration order;
+    the recommended one puts `@graph` above the descriptor (`@graph @classmethod`).
 
-## 7. Verified as working
+## 5. Verified as working
 
 These were checked for silent errors and were correct on every backend that
 supports them: python's floor `//` and `%` for ints and floats, true division,
 `round()` half to even, `int()` truncation, int32 overflow wrap, uint8 wrap,
-shift counts past the width, chained
-comparisons, `and`/`or` operand values,
+shift counts past the width, chained comparisons, `and`/`or` operand values,
 NaN in `max` and in `x != x`, complex arithmetic, int64 literals and
 `int=np.int64`, float literals, ternaries and `while` loops inside a work item,
 branch-scoped variables (both branches assigning; a value assigned unconditionally before
@@ -440,112 +402,8 @@ threads on one plain kernel (every backend and device), `gnp` arrays in plain
 calls, an `Image` beside plain arrays and scalars on cuda/opencl in one process,
 fresh images per launch and repeated launches over the same image (the binding
 retries the array/surface/texture trio on fresh arrays, which is what the
-driver's intermittent refusal asks for -- K-37), AD (gradients,
+driver's intermittent refusal asks for), AD (gradients,
 accumulation, branches, `abs` at 0, python backend), `inline` blocks, and a
 `@graph` calling another `@graph` as an inlined subgraph (the spliced plan
 answering the oracle's numbers on cuda, hip and opencl, creations and
-constants crossing the boundary, and every 8.4 refusal).
-
-## 8. Decided changes (not implemented yet)
-
-Each entry states what the code does TODAY (measured), what was decided, and
-what the change will have to carry. An entry leaves this section the way a
-defect row leaves the document: implement it, pin it with a test on every
-backend, drop the entry. Nothing here is a defect -- today's behaviour is the
-safe failure mode in all three cases.
-
-**The principle the entries below share: the device is decided by the TOP-LEVEL
-call, and everything inside that call obeys the decision.** A graph's nodes run
-on the context the graph object selected; a kernel's device-side child launch
-runs on the device that is already executing it; a bracket inside a body cannot
-re-decide either, so it is ignored with a warning rather than honoured or
-refused ([8.2](#82-a-graph-call-selects-its-backend-the-way-a-kernel-call-does)
-decided how the top-level call resolves its device; 8.3 is LANDED -- the body
-bracket cannot override it, a selector inside a body is ignored with a warning
-and a node's work size is optional; 8.4 is LANDED -- a graph body may call
-another graph, and the callee is an inlined subgraph: the callee's own plan is
-built and its nodes are spliced into the parent's plan, so a body bracket on a
-subgraph call obeys the same top-level rule). One graph call runs on ONE device: the
-executor cache is keyed per `backend|device|signature`, so a node has no way to
-ask for another one, and a node kernel's own `@kernel(default_device=...)` is
-bypassed -- the graph passes the backend and the device to the warm-up's prepare
-explicitly.
-
-### 8.4 A graph may call another graph, as an inlined subgraph -- LANDED
-
-A graph body may call another `@graph`, and the callee is a SUBGRAPH -- a
-reusable DAG fragment, inlined at plan build. The shape is NOT a CUDA/HIP
-child-graph node (`cuGraphAddChildGraphNode` stays unbound): an opaque child
-would need a new driver binding, a sub-executor per (subgraph, signature), a
-per-call parameter route `cuGraphExecKernelNodeSetParams` does not serve, an
-audit that cannot see through the child, and an OpenCL fallback that is the
-inlined shape anyway. The inlined expansion needs none of that: the warm-up,
-the coverage check and the executor cache need no new code, because a spliced
-node is an ordinary `GraphNode`.
-
-The mechanism (`pygpgpu/graph/subgraph.py` + `subgraph_sources.py`, composed
-into the body build):
-
-- **Resolution.** `_resolve_callee` (now `graph/callees.py`'s mixin) answers a
-  `GraphKernel` for a graph callee, and `_record_call` dispatches on the callee
-  kind: a kernel records ONE node, a graph expands to a BLOCK.
-- **Argument sources** (`SubgraphSources`, a `("kind", payload)` pair per
-  subgraph parameter): a parent graph parameter (by index), a parent body
-  creation (by name), a receiver member (by attribute, a method graph's call
-  site), or a build-time scalar (the call site's own text, snapshotted with its
-  expression for the per-call re-read). A name the build cannot evaluate
-  refuses exactly where a kernel call site's does.
-- **The callee's plan** builds once per callee through a nested `BodyBuilder`
-  whose expansion chain carries the parent's -- a callee already on the chain
-  refuses (recursion/cycles: A -> B -> A would recurse at build, and the
-  node-edge rule does not cover a subgraph cycle). The plan is audited per
-  expansion with the array flags the sources' values decide, the same
-  first-call fact a top-level graph derives.
-- **The splice** renames every node `f"{prefix}.{sub_name}"` (the call site's
-  own deduplicated name: `inner.fill`, `inner#2.fill` for a second call site),
-  re-indexes internal edges onto the parent's node list, and gives every ENTRY
-  node (no internal parent) the call site's own outer parents (the persistent
-  set plus the `with` scopes) -- which is what orders the block against
-  everything recorded before it. The callee's own creations are adopted
-  (`inner.tmp`), renamed so the dotted prefix cannot collide with a parent
-  creation's identifier.
-- **A token covers the whole block.** `_Recording.tokens` maps a token name to
-  a LIST of node indexes: `fa = sub.launch(...)` binds every spliced node, so
-  `fa.wait()` / `fa.result()` and `with fa:` connect EVERY node of the block to
-  what follows. A bare call's EXIT nodes (the block's nodes no internal edge
-  consumes) join the persistent set, the spine's own rule. `plan.reduce()` then
-  trims the direct edges the block's internal paths imply -- the reachability,
-  and only the reachability, is the contract.
-- **Constants travel per node.** `GraphPlan.const_folders` maps a node name to
-  the folder whose scope its own constant expressions were spelled in (the
-  callee's for spliced nodes, the parent's for the parent's own), and
-  `const_slot_value` reads it: a module constant inside the callee re-reads
-  against the callee's module, a call-site constant the parent passed re-reads
-  against the parent's.
-- **The audit sees through the boundary.** A spliced node's writes are the
-  parent's own: two free limbs whose subgraphs write one array refuse with the
-  same message a parent-level pair refuses with, and a limb write the parent's
-  own node reads refuses without a `fa.wait()`.
-
-The refusals, each at build with its reason: a work-size bracket on a graph
-callee (a graph has no work size of its own -- the brackets belong to the
-kernel calls inside its body); a backend selector is IGNORED with the 8.3
-warning, on the build and on the oracle; a METHOD graph as callee (the receiver
-flow does not cross the boundary); a value-returning subgraph (a subgraph's
-return has nowhere to go -- write into an array parameter instead); a subplan
-carrying a runtime conditional (one expansion level of branches is what the
-executors carry); and recursion/cycles. `*args`/`**kwargs` at a subgraph call
-site refuse; every parameter its signature declares must be bound.
-
-The oracle runs the subgraph through its own serial form: `_python_kernels`
-binds each subgraph name to a `_PythonSubgraph` proxy that absorbs a string
-bracket with the same warning, refuses a work-size bracket (agreeing with the
-build), and delegates to the callee's `["python"]` invocation -- a body selector
-on a subgraph call cannot re-decide the backend the oracle runs on, and the
-token waits are real blocking joins.
-
-Pinned by `tests/test_graph_subgraph.py` (33 tests: the splice's names, argument
-remapping and internal edges; creations adopted; constants snapshotted and
-re-read; the device answering the oracle's numbers on every backend; the block
-token covering every node; the audit's cross-boundary race refusals; and every
-refusal above, on the build and on the oracle).
+constants crossing the boundary, and every subgraph refusal).
