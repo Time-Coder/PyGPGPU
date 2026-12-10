@@ -39,8 +39,8 @@ profiler.disable()
 
 stream = io.StringIO()
 statistics = pstats.Stats(profiler, stream=stream)
-statistics.sort_stats("cumulative").print_stats(28)
+statistics.sort_stats("tottime").print_stats(30)
 text = stream.getvalue()
 # Keep the header and the table, drop the directory noise pstats prints.
 lines = [line for line in text.splitlines()]
-print("\n".join(lines[:44]))
+print("\n".join(lines[:48]))

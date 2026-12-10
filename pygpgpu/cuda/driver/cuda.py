@@ -70,6 +70,14 @@ class CUDA(metaclass=MetaCUDA):
 
         def __init__(self, name:str):
             self.name = name
+            # The bound ctypes function, resolved on the first call and kept for the
+            # lifetime of this wrapper. `bind_entry_point` consults the signature table
+            # on every call otherwise, which is a dictionary lookup plus a `getattr` on
+            # the DLL for a value that never changes once the runtime has loaded (the
+            # DLL handle is cached by the metaclass and pre-binding fills the table at
+            # init). A launch makes several driver calls, so this is on the hot path.
+            self._func = None
+            self._func_info = None
 
         def __call__(self, *args, **kwargs):
             # The one synchronization point with the background initialization: a call
@@ -80,19 +88,29 @@ class CUDA(metaclass=MetaCUDA):
             if CUDA.print_call:
                 print(call_trace(self.name, args, kwargs), end="", flush=True)
 
-            func_info = CUInfo.func_signatures[self.name]
-            func = bind_entry_point(MetaCUDA.dll(), self.name, func_info)
+            func = self._func
+            if func is None:
+                func_info = CUInfo.func_signatures[self.name]
+                func = bind_entry_point(MetaCUDA.dll(), self.name, func_info)
+                self._func = func
+                self._func_info = func_info
+            else:
+                func_info = self._func_info
             args, args_names = resolve_call_arguments(args, kwargs, func_info)
 
             return_value = func(*args)
             error_code = CUresult.CUDA_SUCCESS
-            if func_info["restype"] == c_int:
-                try:
-                    return_value = CUresult(return_value)
-                    error_code = return_value
-                except:
-                    pass
-            elif func_info["restype"] == c_void_p:
+            restype = func_info["restype"]
+            if restype == c_int:
+                # Only a non-zero answer can be an error, and constructing the enum is the
+                # expensive half; a successful call (the common case) answers 0.
+                if return_value != 0:
+                    try:
+                        return_value = CUresult(return_value)
+                        error_code = return_value
+                    except Exception:
+                        pass
+            elif restype == c_void_p:
                 return_value = c_void_p(return_value)
 
             if CUDA.print_call:

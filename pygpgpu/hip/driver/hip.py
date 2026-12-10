@@ -165,6 +165,9 @@ class HIP(metaclass=MetaHIP):
 
         def __init__(self, name:str):
             self.name:str = name
+            # The bound ctypes entry point, resolved once (see cuda.py's Func for why).
+            self._func = None
+            self._func_info = None
 
         def __call__(self, *args, **kwargs):
             # The one synchronization point with the background initialization (see cuda.py).
@@ -173,8 +176,14 @@ class HIP(metaclass=MetaHIP):
             if HIP.print_call:
                 print(self.name + "(...)", end="", flush=True)
 
-            func_info = func_signatures[self.name]
-            func = bind_entry_point(MetaHIP.dll(), self.name, func_info)
+            func = self._func
+            if func is None:
+                func_info = func_signatures[self.name]
+                func = bind_entry_point(MetaHIP.dll(), self.name, func_info)
+                self._func = func
+                self._func_info = func_info
+            else:
+                func_info = self._func_info
             args, args_names = resolve_call_arguments(args, kwargs, func_info)
 
             return_value = func(*args)

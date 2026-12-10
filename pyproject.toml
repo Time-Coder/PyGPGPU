@@ -294,5 +294,5 @@ include = ["pygpgpu/kernel/translator/**", "examples/**",
         "pygpgpu/driver_binding.py", "pygpgpu/kernel_import_stub.py",
         "pygpgpu/kernel/sci_math/**", "pygpgpu/kernel/quaternion.py",
         "pygpgpu/kernel/device_library.py", "pygpgpu/utils/work_size.py",
-        "pygpgpu/utils/futures.py", "pygpgpu/utils/files.py"]
+        "pygpgpu/utils/futures.py", "pygpgpu/utils/files.py", "benchmarks/**"]
 rules = { invalid-argument-type = "ignore", invalid-assignment = "ignore", invalid-return-type = "ignore", unresolved-attribute = "ignore", unsupported-operator = "ignore", not-subscriptable = "ignore", invalid-type-form = "ignore", no-matching-overload = "ignore", invalid-method-override = "ignore", invalid-explicit-override = "ignore", invalid-parameter-default = "ignore", too-many-positional-arguments = "ignore", call-non-callable = "ignore", index-out-of-bounds = "ignore", unresolved-import = "ignore" }

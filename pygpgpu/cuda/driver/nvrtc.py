@@ -103,6 +103,9 @@ class NVRTC(metaclass=MetaNVRTC):
 
         def __init__(self, name:str):
             self.name = name
+            # The bound ctypes entry point, resolved once (see cuda.py's Func for why).
+            self._func = None
+            self._func_info = None
 
         def __call__(self, *args, **kwargs):
             # The one synchronization point with the background initialization (see cuda.py).
@@ -111,19 +114,27 @@ class NVRTC(metaclass=MetaNVRTC):
             if NVRTC.print_call:
                 print(call_trace(self.name, args, kwargs), end="", flush=True)
 
-            func_info = NVRTCInfo.func_signatures[self.name]
-            func = bind_entry_point(MetaNVRTC.dll(), self.name, func_info)
+            func = self._func
+            if func is None:
+                func_info = NVRTCInfo.func_signatures[self.name]
+                func = bind_entry_point(MetaNVRTC.dll(), self.name, func_info)
+                self._func = func
+                self._func_info = func_info
+            else:
+                func_info = self._func_info
             args, args_names = resolve_call_arguments(args, kwargs, func_info)
 
             return_value = func(*args)
             error_code = nvrtcResult.NVRTC_SUCCESS
-            if func_info["restype"] == c_int:
-                try:
-                    return_value = nvrtcResult(return_value)
-                    error_code = return_value
-                except:
-                    pass
-            elif func_info["restype"] == c_void_p:
+            restype = func_info["restype"]
+            if restype == c_int:
+                if return_value != 0:
+                    try:
+                        return_value = nvrtcResult(return_value)
+                        error_code = return_value
+                    except Exception:
+                        pass
+            elif restype == c_void_p:
                 return_value = c_void_p(return_value)
             
             if NVRTC.print_call:

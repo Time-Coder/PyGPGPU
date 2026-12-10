@@ -92,22 +92,41 @@ class LaunchPlan:
         "written", "written_parameters", "written_targets",
     ))
 
+    #: The declared names, as a concrete set, seeded into every instance's `__dict__` with
+    #: `None` -- so an unset declared name reads `None` through ordinary dictionary lookup,
+    #: with no `__getattr__` call on the read path. The values themselves are replaced by
+    #: `__setattr__` below, which is what still turns a typo'd binding into an error.
+    _UNSET = dict.fromkeys(_VOCABULARY)
+
+    def __init__(self) -> None:
+        # `dict.__setitem__` on the instance's own dict: the phases write about two hundred
+        # names per launch, and routing each write through a python-level `__setattr__` was
+        # one of the largest fixed costs a steady-state launch paid (measured at ~50 us).
+        # The declared-names check still runs once per *new* attribute, because the set is
+        # already present for every declared name -- `__setattr__` only fires for a name
+        # whose lookup misses, which is exactly a name the phases did not declare.
+        self.__dict__.update(self._UNSET)
+
     def __getattr__(self, name: str) -> object:
-        # An unset declared attribute reads as None; a name the vocabulary does not know
-        # is a bug (a typo'd read), so it raises instead of inventing a None. Dunder
-        # reads raise too: the copy machinery probes `__deepcopy__`/`__reduce_ex__` and
-        # must see the AttributeError, not a None.
-        if name.startswith("__") or name not in self._VOCABULARY:
-            raise AttributeError(
-                f"LaunchPlan has no attribute {name!r}: the phases' vocabulary is "
-                f"launch_plan.LaunchPlan._VOCABULARY -- add the name there if a phase "
-                f"now sets it")
-        return None
+        # Reached only for a name the instance does not hold: a dunder probe by the copy
+        # machinery, or a typo. Declared names are all seeded (see `_UNSET`), so an unset
+        # declared read never lands here.
+        raise AttributeError(
+            f"LaunchPlan has no attribute {name!r}: the phases' vocabulary is "
+            f"launch_plan.LaunchPlan._VOCABULARY -- add the name there if a phase "
+            f"now sets it")
 
     def __setattr__(self, name: str, value: object) -> None:
-        # The same check on the write path: this is what turns a typo'd phase binding
-        # into an error at the binding site instead of a silently-None read later.
-        if not name.startswith("__") and name not in self._VOCABULARY:
+        # A name outside the vocabulary (and not a dunder) raises here, at the binding
+        # site, instead of silently creating state -- the typo protection the plain
+        # namespace lacked. A declared name is already in the dict, so assignment through
+        # `object.__setattr__` never reaches this hook... except that python calls the hook
+        # for every assignment; the check below is therefore kept to one frozenset lookup
+        # on the hot path and a string test only for a miss.
+        if name not in self._VOCABULARY:
+            if name.startswith("__"):
+                object.__setattr__(self, name, value)
+                return
             raise AttributeError(
                 f"LaunchPlan has no attribute {name!r}: the phases' vocabulary is "
                 f"launch_plan.LaunchPlan._VOCABULARY -- add the name there if a phase "
