@@ -4,7 +4,7 @@ uploads. `_apply_structure_pointers` and `_structure_bytes` are called as CLASS
 attributes from the backend's kernel module, so they must stay reachable on
 ProgramParser -- inheritance provides that."""
 from __future__ import annotations
-from ctypes import c_void_p, Structure, _Pointer, pointer
+from ctypes import c_void_p, Structure, _Pointer
 from ctypes import Union as ctypes_union
 from typing import Tuple, TYPE_CHECKING, Dict, List, Optional
 
@@ -168,15 +168,45 @@ class _StructBuilderMixin:
 
         dtype = self._record_dtype(dtype, struct_info.is_union)
 
+        # The pointer slots, named by MEMBER (the name `__init__`'s keyword path and
+        # the properties use). CUDA keeps the parsed `_Model_ptr_xs` ctypes field
+        # name (there is no `align_struct` rename here), so the slot's member name
+        # is the field name with the prefix stripped. The slot is matched by TYPE
+        # against `c_void_p` — NOT by `issubclass(field[1], _Pointer)`, which is
+        # False for `c_void_p` itself (only `POINTER(T)` instances are `_Pointer`
+        # subclasses), so the old test matched nothing and every pointer-member
+        # struct silently skipped its member uploads.
+        _ptr_prefix:str = f"_{struct_name}_ptr_"
+
+        def _is_ptr_slot(ctype:type)->bool:
+            # A slot is the parsed `c_void_p` field or a `POINTER(T)` class:
+            # `issubclass(c_void_p, _Pointer)` is False (only `POINTER(T)`
+            # instances are `_Pointer` subclasses), so the type test is the
+            # disjunction, never the subclass test alone.
+            return (ctype is c_void_p or issubclass(ctype, _Pointer))
+
+        ptr_slots:List[str] = [field[0][len(_ptr_prefix):] for field in _fields_
+                               if _is_ptr_slot(field[1])
+                               and field[0].startswith(_ptr_prefix)]
+
+        # The positional-argument names, in field order: a ptr slot's FIELD name is
+        # the prefixed `_Model_ptr_xs`, but the member (and the property, and the
+        # data attribute) is named `xs` -- the old code keyed the positional value
+        # by the field name and then looked `_members[key]` up with it, which was
+        # a KeyError for every struct with a pointer member.
+        _positional_names:List[str] = [
+            (field[0][len(_ptr_prefix):]
+             if _is_ptr_slot(field[1]) and field[0].startswith(_ptr_prefix)
+             else field[0])
+            for field in _fields_]
+
         def __init__(self, *args, **kwargs):
-            for field in self._fields_:
-                if issubclass(field[1], _Pointer):
-                    ori_name:str = field[0].replace(f"_{self.__class__.__name__}_ptr_", "")
-                    setattr(self, f"_{self.__class__.__name__}_data_{ori_name}", None)
+            for ori_name in ptr_slots:
+                setattr(self, f"_{self.__class__.__name__}_data_{ori_name}", None)
 
             used_kwargs = {}
             for i in range(len(args)):
-                used_kwargs[_fields_[i][0]] = args[i]
+                used_kwargs[_positional_names[i]] = args[i]
 
             used_kwargs.update(kwargs)
             keys = list(used_kwargs.keys())
@@ -197,40 +227,47 @@ class _StructBuilderMixin:
 
         def apply_pointers(self, cmd_queue)->List[Dict[str, object]]:
             result = []
+            for ori_name in ptr_slots:
+                data_name:str = f"_{self.__class__.__name__}_data_{ori_name}"
+                data = getattr(self, data_name)
+                var_info:VarInfo = self._members[ori_name]
+                content_type = self._pointer_types[ori_name]
+                
+                if isinstance(data, np.ndarray):
+                    used_value = data
+                    if data.dtype != content_type:
+                        used_value = data.astype(content_type)
+                else:
+                    _StructBuilderMixin._apply_structure_pointers(data, cmd_queue)
+                    used_value = np.array(data, dtype=content_type)
+
+                if not used_value.flags['C_CONTIGUOUS']:
+                    used_value = np.ascontiguousarray(used_value)
+
+                buffer, event = var_info.use_buffer(cmd_queue, used_value)
+                if var_info.need_read_back and not isinstance(data, gnp.ndarray):
+                    result.append({
+                        "event": event,
+                        "arg_info": var_info,
+                        "value": data,
+                        "mem_obj": buffer
+                    })
+                else:
+                    result.append({
+                        "event": event
+                    })
+
+                # The slot is a `c_void_p` field, and the device reads the buffer's
+                # address out of it: assign the address VALUE. `pointer(buffer.id)`
+                # (a `LP_c_void_p` holding the holder's address) was stored into the
+                # c_void_p field before, which ctypes refuses (`incompatible types`)
+                # -- the assignment the old code intended never happened.
+                setattr(self, _ptr_prefix + ori_name,
+                        buffer.id.value if hasattr(buffer.id, "value") else buffer.id)
+
+            # A nested structure member carries its own pointer members, which
+            # upload the same way (their slots live inside the nested record).
             for field in self._fields_:
-                if issubclass(field[1], _Pointer):
-                    ori_name:str = field[0].replace(f"_{self.__class__.__name__}_ptr_", "")
-                    data_name:str = f"_{self.__class__.__name__}_data_{ori_name}"
-                    data = getattr(self, data_name)
-                    var_info:VarInfo = self._members[ori_name]
-                    content_type = self._pointer_types[ori_name]
-                    
-                    if isinstance(data, np.ndarray):
-                        used_value = data
-                        if data.dtype != content_type:
-                            used_value = data.astype(content_type)
-                    else:
-                        _StructBuilderMixin._apply_structure_pointers(data, cmd_queue)
-                        used_value = np.array(data, dtype=content_type)
-
-                    if not used_value.flags['C_CONTIGUOUS']:
-                        used_value = np.ascontiguousarray(used_value)
-
-                    buffer, event = var_info.use_buffer(cmd_queue, used_value)
-                    if var_info.need_read_back and not isinstance(data, gnp.ndarray):
-                        result.append({
-                            "event": event,
-                            "arg_info": var_info,
-                            "value": data,
-                            "mem_obj": buffer
-                        })
-                    else:
-                        result.append({
-                            "event": event
-                        })
-
-                    setattr(self, f"_{self.__class__.__name__}_ptr_{ori_name}", pointer(buffer.id))
-                    
                 if issubclass(field[1], Structure) and hasattr(field[1], "apply_pointers"):
                     result.extend(getattr(self, field[0]).apply_pointers(cmd_queue))
 
@@ -248,10 +285,8 @@ class _StructBuilderMixin:
             "__repr__": lambda self: f"{struct_name}({', '.join([member.name + '=' + str(getattr(self, member.name)) for member in self._members.values()])})"
         }
 
-        for field in _fields_:
-            if issubclass(field[1], _Pointer):
-                ori_name:str = field[0].replace(f"_{self.__class__.__name__}_ptr_", "")
-                type_body[ori_name] = property(self._make_getter(ori_name), self._make_setter(ori_name))
+        for ori_name in ptr_slots:
+            type_body[ori_name] = property(self._make_getter(ori_name), self._make_setter(ori_name))
 
         # A union gives every member offset zero, and a type() over a Structure base
         # would lay them out one after another -- the device type would then be twice

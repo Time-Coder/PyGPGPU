@@ -206,6 +206,10 @@ def init()->None:
             "setComputePipelineState:", "setBuffer:offset:atIndex:",
             "dispatchThreadgroups:threadsPerThreadgroup:",
             "commit", "waitUntilCompleted",
+            # A structure's pointer member carries the buffer's GPU address in
+            # its 8-byte slot (MSL reads `device T*` as an address), so the
+            # launch reads it off the MTLBuffer the member's array uploaded to.
+            "gpuAddress", "contents",
             # Textures and samplers: an Image argument is a texture (created
             # from a descriptor, uploaded with replaceRegion, read back with
             # getBytes) and a sampled image binds a sampler state per launch.

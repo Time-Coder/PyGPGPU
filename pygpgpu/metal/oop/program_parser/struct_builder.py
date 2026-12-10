@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import Structure, c_uint64
-from typing import Dict, List, Optional, TYPE_CHECKING
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 
 from ....kernel import structs as kernel_structs
 from ..program_info import StructInfo
 from ....cparser.struct_layout import align_struct
+from ...driver.objc import ObjC
 
 if TYPE_CHECKING:
     pass
@@ -152,12 +153,15 @@ class _MetalStructBuilderMixin:
                              member.array_shape))
 
         fields, dtype = align_struct(fields, spec, is_union=struct_info.is_union)
-        ptr_prefix: str = f"_{struct_name}_ptr_"
 
         def __init__(self, *args, **kwargs):
             for field in self._fields_:
-                if field[0].startswith(ptr_prefix):
-                    ori_name: str = field[0].replace(ptr_prefix, "")
+                # Same type-based slot match as `apply_pointers` below: the parsed
+                # `_Model_ptr_xs` name is renamed by `align_struct`, so the prefix
+                # check found nothing and a member assigned through the constructor
+                # stayed None until the first launch dereferenced it.
+                if field[1] is c_uint64 and field[0] in self._pointer_types:
+                    ori_name: str = field[0]
                     setattr(self, f"_{self.__class__.__name__}_data_{ori_name}", None)
 
             used_kwargs = {}
@@ -171,11 +175,77 @@ class _MetalStructBuilderMixin:
             Structure.__init__(self, **used_kwargs)
 
         def apply_pointers(self, cmd_queue, member_infos: Optional[Dict[str, object]] = None):
-            """Metal has no structure-pointer binding yet: it refuses rather than guesses."""
-            raise NotImplementedError(
-                "a Metal structure member declared as a pointer is not supported: the "
-                "device reads it as an 8-byte address the host cannot hand over. Pass "
-                "the array as its own kernel argument instead")
+            """Upload every pointer member's array and write its device address into the slot.
+
+            MSL reads a `device T*` member as an 8-byte GPU address, so the host's job
+            is the one every backend does: give the member's array a device buffer,
+            upload the bytes, and store that buffer's `gpuAddress` in the slot the
+            parsed layout declared (`_{name}_ptr_{member}`, a `c_uint64` field). The
+            buffer travels as one more launch entry, so the completion's copy-back
+            brings a written member's bytes home exactly as it does for a pointer
+            argument -- the answer is a list of `(buffer, host_value, need_read_back)`
+            triples in the shape `_bind_args` appends to its entries.
+
+            The value the slot carries is the **GPU** address, not `contents` (the
+            host mapping): on Apple silicon the two are different addresses of the
+            same storage, and the device dereferences only its own.
+            """
+            from ..buffer import Buffer
+
+            member_entries: List[Tuple[Buffer, object, bool]] = []
+            for field in self._fields_:
+                # The pointer slot is found by its TYPE, not by a name prefix:
+                # `align_struct` renames the parsed `_Model_ptr_xs` field to the
+                # member's own name (`xs`), so a prefix match finds nothing -- the
+                # same silent empty-answer the shared builder's prefix checks
+                # produce on every backend. A pointer member is the one field the
+                # spec declared `np.uint64` with a `_pointer_types` entry.
+                if field[1] is not c_uint64 or field[0] not in self._pointer_types:
+                    continue
+                ori_name: str = field[0]
+                data_name: str = f"_{self.__class__.__name__}_data_{ori_name}"
+                data: object = getattr(self, data_name)
+                if data is None:
+                    raise TypeError(
+                        f"the pointer member '{ori_name}' carries no array: assign "
+                        f"one before the launch (the device reads it as a "
+                        f"pointer, so there is no value to pass instead)")
+                var_info: object = ((member_infos or {}).get(ori_name)
+                                    if member_infos else None) \
+                    or self._members[ori_name]
+                content_type: object = self._pointer_types[ori_name]
+
+                if isinstance(data, np.ndarray):
+                    used_value: object = data
+                    if data.dtype != np.dtype(content_type):
+                        used_value = data.astype(np.dtype(content_type))
+                else:
+                    _MetalStructBuilderMixin._apply_structure_pointers(data, cmd_queue)
+                    used_value = np.array(data, dtype=content_type)
+
+                if not used_value.flags["C_CONTIGUOUS"]:
+                    used_value = np.ascontiguousarray(used_value)
+
+                buffer: Buffer = cmd_queue.context.get_buffer(int(used_value.nbytes))
+                buffer.kernel_flags = var_info.kernel_flags
+                event: object = buffer.set_data(cmd_queue, used_value)
+
+                gpu_address: int = int(ObjC.send_ptr(buffer.id, "gpuAddress"))
+                if not gpu_address:
+                    raise RuntimeError(
+                        f"the buffer for the member '{ori_name}' answers no GPU "
+                        f"address, so it cannot be carried in the structure's "
+                        f"pointer slot")
+                setattr(self, ori_name, gpu_address)
+
+                # The record shape is `_bind_args`'s entries: the completion copies
+                # the bytes home (a written member) and releases the claim (every
+                # path). A gnp member manages its own residency; its `set_data`
+                # answered None and the binding marks the array written itself.
+                member_entries.append(
+                    (buffer, data, var_info.need_read_back and event is not None))
+
+            return member_entries
 
         type_body = {
             '__module__': __name__,
@@ -190,8 +260,12 @@ class _MetalStructBuilderMixin:
                 for member in self._members.values()) + ")",
         }
         for field in fields:
-            if field[0].startswith(ptr_prefix):
-                ori_name = field[0].replace(ptr_prefix, "")
+            # A pointer member gets a python property over the data attribute (the
+            # array the caller assigns), beside the ctypes field that carries the
+            # device address at launch time. Same type-based slot match as the
+            # constructor and `apply_pointers` use.
+            if field[1] is c_uint64 and field[0] in pointer_types:
+                ori_name = field[0]
                 type_body[ori_name] = property(self._make_getter(ori_name),
                                                self._make_setter(ori_name))
 

@@ -135,14 +135,20 @@ class _StructBuilderMixin:
                               member.array_shape))
 
         _fields_, dtype = align_struct(_fields_, dtype, is_union=struct_info.is_union)
-        ptr_field_prefix:str = f"_{struct_info.name}_ptr_"
+        # A pointer slot is matched by its TYPE, never by a name prefix: the parsed
+        # `_Pt_ptr_xs` name is renamed to the member's own (`xs`) by `align_struct`
+        # (which takes the SPEC's name), so a prefix check found nothing and
+        # `apply_pointers` answered an empty list -- the member's array never
+        # uploaded and the device dereferenced the slot's zero. The slot is the one
+        # field the spec declared `np.uint64` with a `_pointer_types` entry; the
+        # ctypes class is `c_uint64` for exactly those fields.
+        ptr_slots:List[str] = [name for name, ctype in _fields_
+                               if ctype is c_uint64 and name in pointer_types]
 
         def __init__(self, *args, **kwargs):
             self._svm_buffers = {}
-            for field in self._fields_:
-                if field[0].startswith(ptr_field_prefix):
-                    ori_name:str = field[0].replace(ptr_field_prefix, "")
-                    setattr(self, f"_{self.__class__.__name__}_data_{ori_name}", None)
+            for ori_name in ptr_slots:
+                setattr(self, f"_{self.__class__.__name__}_data_{ori_name}", None)
 
             used_kwargs = {}
             for i in range(len(args)):
@@ -167,52 +173,53 @@ class _StructBuilderMixin:
 
         def apply_pointers(self, cmd_queue:CommandQueue, member_infos:Optional[Dict[str, object]]=None)->List[Dict[str, object]]:
             result = []
+            for ori_name in ptr_slots:
+                data_name:str = f"_{self.__class__.__name__}_data_{ori_name}"
+                data = getattr(self, data_name)
+                var_info:VarInfo = ((member_infos or {}).get(ori_name) if member_infos else None) or self._members[ori_name]
+                content_type = self._pointer_types[ori_name]
+
+                if isinstance(data, np.ndarray):
+                    used_value = data
+                    if data.dtype != content_type:
+                        used_value = data.astype(content_type)
+                else:
+                    _StructBuilderMixin._apply_structure_pointers(data, cmd_queue)
+                    used_value = np.array(data, dtype=content_type)
+
+                if not used_value.flags['C_CONTIGUOUS']:
+                    used_value = np.ascontiguousarray(used_value)
+
+                svm_buffer = self._svm_buffers.get(ori_name)
+                if svm_buffer is None or svm_buffer.size != used_value.nbytes:
+                    svm_buffer = cmd_queue.context.get_svm_buffer(used_value.nbytes)
+                    self._svm_buffers[ori_name] = svm_buffer
+
+                svm_buffer.kernel_flags = var_info.kernel_flags
+                event = svm_buffer.set_data(cmd_queue, used_value)
+
+                # an SVM pointer is both a host address and a device address, so it can be embedded directly into a struct
+                setattr(self, ori_name, svm_buffer.id.value)
+
+                need_read_back:bool = (var_info.need_read_back and not isinstance(data, gnp.ndarray))
+                if need_read_back:
+                    result.append({
+                        "event": event,
+                        "arg_info": var_info,
+                        "value": data,
+                        "mem_obj": svm_buffer,
+                        "need_read_back": True
+                    })
+                else:
+                    result.append({
+                        "event": event,
+                        "mem_obj": svm_buffer,
+                        "need_read_back": False
+                    })
+
+            # A nested structure member carries its own pointer members, which
+            # upload the same way (their slots live inside the nested record).
             for field in self._fields_:
-                if field[0].startswith(ptr_field_prefix):
-                    ori_name:str = field[0].replace(ptr_field_prefix, "")
-                    data_name:str = f"_{self.__class__.__name__}_data_{ori_name}"
-                    data = getattr(self, data_name)
-                    var_info:VarInfo = ((member_infos or {}).get(ori_name) if member_infos else None) or self._members[ori_name]
-                    content_type = self._pointer_types[ori_name]
-
-                    if isinstance(data, np.ndarray):
-                        used_value = data
-                        if data.dtype != content_type:
-                            used_value = data.astype(content_type)
-                    else:
-                        _StructBuilderMixin._apply_structure_pointers(data, cmd_queue)
-                        used_value = np.array(data, dtype=content_type)
-
-                    if not used_value.flags['C_CONTIGUOUS']:
-                        used_value = np.ascontiguousarray(used_value)
-
-                    svm_buffer = self._svm_buffers.get(ori_name)
-                    if svm_buffer is None or svm_buffer.size != used_value.nbytes:
-                        svm_buffer = cmd_queue.context.get_svm_buffer(used_value.nbytes)
-                        self._svm_buffers[ori_name] = svm_buffer
-
-                    svm_buffer.kernel_flags = var_info.kernel_flags
-                    event = svm_buffer.set_data(cmd_queue, used_value)
-
-                    # an SVM pointer is both a host address and a device address, so it can be embedded directly into a struct
-                    setattr(self, ptr_field_prefix + ori_name, svm_buffer.id.value)
-
-                    need_read_back:bool = (var_info.need_read_back and not isinstance(data, gnp.ndarray))
-                    if need_read_back:
-                        result.append({
-                            "event": event,
-                            "arg_info": var_info,
-                            "value": data,
-                            "mem_obj": svm_buffer,
-                            "need_read_back": True
-                        })
-                    else:
-                        result.append({
-                            "event": event,
-                            "mem_obj": svm_buffer,
-                            "need_read_back": False
-                        })
-
                 if issubclass(field[1], Structure) and hasattr(field[1], "apply_pointers"):
                     result.extend(getattr(self, field[0]).apply_pointers(cmd_queue))
 
@@ -230,10 +237,8 @@ class _StructBuilderMixin:
             "__repr__": lambda self: f"{struct_name}({', '.join([member.name + '=' + str(getattr(self, member.name)) for member in self._members.values()])})"
         }
 
-        for field in _fields_:
-            if field[0].startswith(ptr_field_prefix):
-                ori_name:str = field[0].replace(ptr_field_prefix, "")
-                type_body[ori_name] = property(self._make_getter(ori_name), self._make_setter(ori_name))
+        for ori_name in ptr_slots:
+            type_body[ori_name] = property(self._make_getter(ori_name), self._make_setter(ori_name))
 
         # A union gives every member offset zero, and a type() over a Structure base
         # would lay them out one after another -- the device type would then be twice
