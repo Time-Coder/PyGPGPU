@@ -19,7 +19,13 @@ def test_selecting_metal_off_macos_explains_the_requirement() -> None:
     from pygpgpu.metal.driver.objc import ObjC
     from pygpgpu.metal.oop.devices import Devices
 
-    if ObjC.lib is not None:
+    # `available()` answers whether this host has Apple's runtime. It must not be a
+    # bare `ObjC.lib is not None` check: on Linux a library *named* libobjc loads and
+    # the bridge's symbol binding is what decides, so asking the question through the
+    # bridge's own answer is what makes this skip on a GNUstep host instead of
+    # tripping over its `objc_msgSend` absence.
+    ObjC.load()
+    if ObjC.available():
         pytest.skip("this machine has the Metal framework")
 
     with pytest.raises(RuntimeError) as refused:
@@ -40,7 +46,8 @@ def test_probing_metal_answers_unavailable_instead_of_raising() -> None:
     from pygpgpu.kernel.decorator import _probe_backend
     from pygpgpu.metal.driver.objc import ObjC
 
-    if ObjC.lib is not None:
+    ObjC.load()
+    if ObjC.available():
         pytest.skip("this machine has the Metal framework, so the probe answers metal")
     assert _probe_backend("metal") is None
 

@@ -49,6 +49,13 @@ class ObjC:
     """
 
     lib:CDLL|None = None
+    # Why the bridge is unusable on this host, when it is: a non-Apple machine can
+    # LOAD a library called libobjc (GNUstep's, on Linux) that has none of Apple's
+    # runtime symbols, and `lib.objc_msgSend` then raised `AttributeError: <path>:
+    # undefined symbol: objc_msgSend` out of the background init -- an error about a
+    # symbol, when the real fact is "this machine has no Metal". The load records
+    # that reason here and answers None; `available()` is what callers ask.
+    unavailable_reason:Optional[str] = None
 
     # Serializes the signature set-up and the send that follows it.
     _send_lock:Lock = Lock()
@@ -60,10 +67,31 @@ class ObjC:
     _wait_callable:Optional[Callable[[int, int], None]] = None
 
     @staticmethod
-    def load()->CDLL:
-        """Load libobjc once and bind the primitives the bridge needs."""
+    def available()->bool:
+        """Whether the bridge is usable here: Apple's runtime symbols are present.
+
+        False on a machine without Apple's libobjc, and False before `load()` has run
+        (a caller that needs the bridge calls `load()` first). This is the question a
+        *test selector* asks; the failure itself is recorded, never raised, so a
+        device selector surfaces one readable message instead of a symbol error.
+        """
+        return ObjC.lib is not None
+
+    @staticmethod
+    def load()->Optional[CDLL]:
+        """Load libobjc once and bind the primitives the bridge needs.
+
+        Answers None when this host has no usable Apple runtime, with
+        `unavailable_reason` saying why. Loading a library *named* libobjc is not the
+        same as having Apple's: GNUstep ships a `libobjc.so` on Linux that lacks
+        `objc_msgSend` and the rest, so binding a symbol is the honest test and a
+        missing one turns into "unavailable", not an `AttributeError` from the
+        background init thread.
+        """
         if ObjC.lib is not None:
             return ObjC.lib
+        if ObjC.unavailable_reason is not None:
+            return None
         global OBJC_PATH
         import os
         if not os.path.exists(OBJC_PATH):
@@ -71,33 +99,43 @@ class ObjC:
             found = ctypes.util.find_library("objc")
             if found:
                 OBJC_PATH = found
-        lib = CDLL(OBJC_PATH)
+        try:
+            lib = CDLL(OBJC_PATH)
+        except OSError as error:
+            ObjC.unavailable_reason = f"cannot load {OBJC_PATH}: {error}"
+            return None
 
-        lib.objc_getClass.argtypes = [c_char_p]
-        lib.objc_getClass.restype = c_void_p
-        lib.sel_registerName.argtypes = [c_char_p]
-        lib.sel_registerName.restype = c_void_p
-        # objc_msgSend is called with per-call argtypes/restype set by `send`,
-        # because its real signature is the callee's -- that is what a message
-        # send means. The platform ABI places it correctly for ctypes calls.
-        lib.objc_msgSend.restype = c_void_p
-        lib.objc_retain.argtypes = [c_void_p]
-        lib.objc_retain.restype = c_void_p
-        lib.objc_release.argtypes = [c_void_p]
-        lib.objc_release.restype = None
-        lib.object_getClassName.argtypes = [c_void_p]
-        lib.object_getClassName.restype = c_char_p
-        lib.object_isClass.argtypes = [c_void_p]
-        lib.object_isClass.restype = c_bool
+        try:
+            lib.objc_getClass.argtypes = [c_char_p]
+            lib.objc_getClass.restype = c_void_p
+            lib.sel_registerName.argtypes = [c_char_p]
+            lib.sel_registerName.restype = c_void_p
+            # objc_msgSend is called with per-call argtypes/restype set by `send`,
+            # because its real signature is the callee's -- that is what a message
+            # send means. The platform ABI places it correctly for ctypes calls.
+            lib.objc_msgSend.restype = c_void_p
+            lib.objc_retain.argtypes = [c_void_p]
+            lib.objc_retain.restype = c_void_p
+            lib.objc_release.argtypes = [c_void_p]
+            lib.objc_release.restype = None
+            lib.object_getClassName.argtypes = [c_void_p]
+            lib.object_getClassName.restype = c_char_p
+            lib.object_isClass.argtypes = [c_void_p]
+            lib.object_isClass.restype = c_bool
 
-        # `-waitUntilCompleted` gets its own callable: one fixed signature, built
-        # once and never mutated, so it can run without `_send_lock` -- it blocks for
-        # the whole kernel, and holding the lock there would serialize every other
-        # thread's sends behind the GPU (see the class docstring). It is a separate
-        # binding of the same symbol, not a re-signature of `lib.objc_msgSend`, so
-        # nothing here depends on what `send` last set.
-        ObjC._wait_callable = CFUNCTYPE(None, c_void_p, c_void_p)(
-            ("objc_msgSend", lib))
+            # `-waitUntilCompleted` gets its own callable: one fixed signature, built
+            # once and never mutated, so it can run without `_send_lock` -- it blocks for
+            # the whole kernel, and holding the lock there would serialize every other
+            # thread's sends behind the GPU (see the class docstring). It is a separate
+            # binding of the same symbol, not a re-signature of `lib.objc_msgSend`, so
+            # nothing here depends on what `send` last set.
+            ObjC._wait_callable = CFUNCTYPE(None, c_void_p, c_void_p)(
+                ("objc_msgSend", lib))
+        except AttributeError as error:
+            # A library named libobjc without Apple's runtime: GNUstep's on Linux.
+            ObjC.unavailable_reason = (
+                f"{OBJC_PATH} is not Apple's Objective-C runtime ({error})")
+            return None
 
         ObjC.lib = lib
         return lib
@@ -219,6 +257,10 @@ class ObjC:
         if not obj:
             return ""
         lib = ObjC.load()
+        if lib is None:
+            # A host with no Apple runtime cannot have an Objective-C object to
+            # describe; answering "" keeps this a diagnostic, not a crash.
+            return ""
         # `object_isClass` (a C function, not a message) and a direct probe of the
         # documented `NSString` conformance keep this off the message path entirely:
         # an `NSError` is not an `NSString`, so its text travels through

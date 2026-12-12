@@ -191,6 +191,15 @@ def init()->None:
                 "metal is quarantined on this host by PYGPGPU_RUNNER_PARAVIRTUAL")
             return
         ObjC.load()
+        if ObjC.lib is None:
+            # A host whose libobjc is not Apple's (GNUstep on Linux) has no Metal: the
+            # bridge records why, and this records it where the device probe reads it.
+            # The message names the requirement itself, so a selector that surfaces it
+            # (through `Devices`) reads the same as the missing-framework case.
+            MetaMetal.last_init_error = RuntimeError(
+                "the Metal backend is unavailable on this machine: it needs macOS with "
+                f"a real Apple GPU ({ObjC.unavailable_reason})")
+            return
         MetaMetal.dll()  # raises OSError where Metal.framework is absent
         # Register the selectors the backend's oop layer uses, once. SEL values
         # are interned strings, so an early registration costs nothing at call
