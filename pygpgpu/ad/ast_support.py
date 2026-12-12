@@ -61,18 +61,33 @@ class _Ops:
 
 
 class _BinOpE(_Ops, ast.BinOp):
-    def __init__(self, op:ast.operator, left:ast.expr, right:ast.expr):
+    # The parameters are optional on purpose. `copy.deepcopy` reconstructs an `ast`
+    # subclass through `__reduce_ex__`, which on CPython 3.12 answers
+    # `(_BinOpE, ())` -- an EMPTY argument tuple -- and then restores `__dict__`. A
+    # required-parameter `__init__` therefore raised `_BinOpE.__init__() missing 3
+    # required positional arguments` on 3.12 while 3.13+ reconstruct differently and
+    # never reached the constructor; the AD suite failed 113 tests on the 3.12 CI
+    # cells for that reason alone. A zero-argument construction is a legal empty
+    # `ast.BinOp` node, so the parameters default to `None` and the copy path works.
+    def __init__(self, op:Optional[ast.operator]=None, left:Optional[ast.expr]=None,
+                 right:Optional[ast.expr]=None):
         ast.BinOp.__init__(self, left=left, op=op, right=right)
 
 
 class _UnaryOpE(_Ops, ast.UnaryOp):
-    def __init__(self, op:ast.unaryop, operand:ast.expr):
+    # Optional for the same `deepcopy` reason (see `_BinOpE`).
+    def __init__(self, op:Optional[ast.unaryop]=None, operand:Optional[ast.expr]=None):
         ast.UnaryOp.__init__(self, op=op, operand=operand)
 
 
 class _CompareE(_Ops, ast.Compare):
-    def __init__(self, ops:List[ast.cmpop], left:ast.expr, right:ast.expr):
-        ast.Compare.__init__(self, left=left, ops=ops, comparators=[right])
+    # Optional for the same `deepcopy` reason (see `_BinOpE`). The comparators list is
+    # built from `right` only when one was given: a zero-argument construction (the
+    # copy path) must not leave `[None]` behind.
+    def __init__(self, ops:Optional[List[ast.cmpop]]=None, left:Optional[ast.expr]=None,
+                 right:Optional[ast.expr]=None):
+        ast.Compare.__init__(self, left=left, ops=ops,
+                             comparators=[right] if right is not None else [])
 
 
 class _NameE(_Ops, ast.Name):

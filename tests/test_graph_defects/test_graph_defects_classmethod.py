@@ -62,6 +62,20 @@ def test_g14_the_outermost_order_runs_too(gpu_backend):
     np.testing.assert_array_equal(out, np.full(4, 3.0, dtype=np.float32))
 
 
+def test_g14_the_bound_graph_answers_func_and_self():
+    """The bound form carries `__func__`/`__self__` like a `MethodType`, everywhere.
+
+    CPython 3.12 leaves `classmethod`-wrapped descriptor access answering the
+    package's `_BoundGraphMethod`, where 3.13+ answers a real `method`; only the
+    bound form's own `__func__` makes `H.run_outer.__func__[...]` read the same on
+    both. The graph is the function, the class the receiver.
+    """
+    bound = _ClassGraphs.__dict__["run_outer"].__get__(None, _ClassGraphs)
+    assert bound.__self__ is _ClassGraphs
+    assert bound.__func__ is _ClassGraphs.run_outer.__func__
+    assert hasattr(bound.__func__, "_name")
+
+
 def test_g14_the_plain_call_spelling_answers(gpu_backend):
     """The direct call (python's own binding) is the no-bracket spelling."""
     backend: str = _device(gpu_backend)

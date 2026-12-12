@@ -113,6 +113,19 @@ class _BoundGraphMethod:
         self._graph: GraphKernel = graph
         self.__self__: object = receiver
 
+    @property
+    def __func__(self) -> "GraphKernel":
+        """The graph the bound form wraps (a `MethodType` answers the same way).
+
+        A caller holding only the bound form reaches the graph's own surface through
+        it -- `bound.__func__[backend](...)`, `bound.__func__._name` -- exactly as the
+        kernel side's `_BoundKernelMethod.__func__` does. CPython 3.12 leaves a
+        `classmethod`-wrapped graph's descriptor access answering this bound form
+        where 3.13+ answers a real `method` whose `__func__` is the graph, so without
+        this the same spelling worked on one interpreter and raised on the other.
+        """
+        return self._graph
+
     def __repr__(self) -> str:
         return f"<bound graph {self._graph._name} of {self.__self__!r}>"
 
