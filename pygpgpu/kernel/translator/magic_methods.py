@@ -35,6 +35,23 @@ from .predicates import (
 )
 
 
+def _hit_field_of(t: object) -> "Optional[str]":
+    """The field a registered hit record's truth reads, or None for any other structure.
+
+    ``rt.Hit`` is a fixed package record, not a user class, so it has no ``__bool__`` for
+    the magic-method lookup to find: its ``hit`` flag is the answer.
+    """
+    from ..structs import dtype_for  # noqa: PLC0415 (import cycle)
+    from ...rt.hit import hit_dtype  # noqa: PLC0415 (import cycle)
+
+    if not isinstance(t, str):
+        return None
+    dtype = dtype_for(t)
+    if dtype is None or dtype.names is None or dtype.names != hit_dtype().names:
+        return None
+    return "hit"
+
+
 class _MagicMethodsMixin(_MagicIndexMixin):
 
     def _magic_receiver_type(self, t:DeviceType)->DeviceType:
@@ -147,6 +164,9 @@ class _MagicMethodsMixin(_MagicIndexMixin):
         """
         if not self._is_structure_operand(t):
             return None
+        hit_field = _hit_field_of(t)
+        if hit_field is not None:
+            return f"(({code}).{hit_field} != 0.0f)"
         converted:Optional[Translated] = self._emit_magic_conversion(
             "__bool__", code, t, node)
         if converted is not None:

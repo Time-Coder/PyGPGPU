@@ -10,11 +10,10 @@ from ..device_builtins import (
     CUDA_ONLY_BUILTINS,
     CUDA_ONLY_CONVERSIONS,
     GENERIC_BUILTINS,
-    HIP_ROUND_TOWARD_ZERO_HELPERS,
-    HIP_ROUND_TOWARD_ZERO_SOURCES,
     INDEX_BUILTINS,
     SHARED_MATH_BUILTINS,
     SHARED_MATH_TEMPLATES,
+    TRACE_BUILTINS,
     emit_atomic,
     emit_barrier,
     emit_index,
@@ -127,6 +126,8 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         if any(self._complex_dtype_of(t) is not None for _, t in args):
             return self._emit_complex_builtin(name, args, node)
 
+        if name in TRACE_BUILTINS:
+            return self._emit_trace_builtin(name, args, node)  # ray tracing
         if name in ("min", "max"):
             # pygf's ordering pair, registered: the same emission the bare-name python
             # builtins take, vector expansion included (see _emit_builtin). One name, one
@@ -295,21 +296,6 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
             device_name = device_name[:-1] if device_name.endswith("f") else device_name
         cast_arguments:List[str] = [f"({argument_type})({code})" for code in arg_codes]
         return f"{device_name}({', '.join(cast_arguments)})", argument_type
-
-
-    def _round_toward_zero_helper(self, device_name:str)->Optional[str]:
-        """The helper a round-toward-zero call needs, or None for an ordinary symbol.
-
-        The helper is emitted once for the whole source, the first time a call needs it.
-        """
-        if device_name not in HIP_ROUND_TOWARD_ZERO_HELPERS.values():
-            return None
-        key:str = next(key for key, value in HIP_ROUND_TOWARD_ZERO_HELPERS.items()
-                       if value == device_name)
-        source:str = HIP_ROUND_TOWARD_ZERO_SOURCES[key]
-        if source not in self.device_helpers:
-            self.device_helpers.append(source)
-        return device_name
 
 
     def _emit_shared_math_builtin(self, name:str, args:List[Translated],

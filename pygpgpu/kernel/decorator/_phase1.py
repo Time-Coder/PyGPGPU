@@ -8,6 +8,7 @@ from typing import (
     Tuple,
 )
 from .launch_plan import ANSWERED
+from .rt_scene import flatten_scene_arguments
 import numpy as np
 from ...utils import device_limits
 from ..translator import (
@@ -300,6 +301,12 @@ class _PrepareLaunchMixin:
                                              self_value=instance,
                                              type_map=self._type_map,
                                              backend=plan.backend)
+        # A scene is flattened HERE, before anything indexes the argument list: `plan.full`,
+        # `prefix_names`, `shape_sources` and `work_size_dims` all address arguments by
+        # POSITION, and the device signature has four arrays where the scene was one. Doing
+        # it later left those lists one entry short (see docs/rt-progress.md).
+        plan.args, plan.argument_names = flatten_scene_arguments(
+            self.raw_func, self._self_param, list(plan.args), plan.backend, plan.device_obj)
         plan.arg_types:List[DeviceType] = [infer_ctype(a, self._type_map) for a in plan.args]
         # An object ARGUMENT's ndarray members travel as their own kernel parameters,
         # appended after the converted arguments (`_<param>_<member>`, the same shape
@@ -387,11 +394,14 @@ class _PrepareLaunchMixin:
             # this was developed against, loading a module that contains texture or
             # surface calls makes every later texture/surface creation fail, so an
             # image bound after compilation would never get its device storage.
-            self._bind_images(full_values=args, backend=plan.backend)
-            plan.entry = self._compile(args, plan.arg_types, plan.self_types, plan.self_attrs, plan.owner, plan.sig,
+            self._bind_images(full_values=plan.args, backend=plan.backend)
+            # `plan.args`, not `args`: a scene has already been flattened into its four
+            # arrays, and the translator must declare exactly what the launch will pass.
+            plan.entry = self._compile(plan.args, plan.arg_types, plan.self_types, plan.self_attrs, plan.owner, plan.sig,
                                   plan.backend, plan.device_obj, instance,
                       self_struct_members=plan.self_struct_members,
-                      self_struct_type=plan.self_struct_type)
+                      self_struct_type=plan.self_struct_type,
+                      argument_names=list(plan.argument_names))
             self._cache[plan.cache_key] = plan.entry
         (_kernel_obj, _shape_sources, _work_size_dims, _local_sizes, _uses_global_id,
          _image_samplers, _returns, _outer_vars, _launch_meta) = plan.entry

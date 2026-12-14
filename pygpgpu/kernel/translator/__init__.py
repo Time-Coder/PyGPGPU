@@ -238,6 +238,7 @@ from .calls import _CallsMixin
 from .method_on_value import _MethodOnValueMixin
 from .foreign_cls import class_constant_values, receiver_passed_as_value
 from .builtin_emit import _BuiltinEmitMixin
+from .rt_trace import _RtTraceMixin
 from .random_emit import _RandomEmitMixin
 from .numpy_emit import _NumpyEmitMixin
 from .device_call import _DeviceCallMixin, _dependency_order
@@ -258,7 +259,7 @@ from .tail_recursion_setup import convert_tail_recursion
 from . import tail_recursion
 
 
-class FunctionTranslator(_InitMixin, _EmitMixin, _NamingMixin, _PhasesMixin, _CarriedScalarsMixin, _MagicLoopMixin, _HostRegionsMixin, _PerItemStateMixin, _OuterVarsMixin, _StatementsMixin, _ReturnsMixin, _AssignMixin, _AugassignMixin, _MemberAtomicMixin, _TargetsMixin, _TuplesMixin, _PrintEmitMixin, _ExpressionsMixin, _OperatorsMixin, _SubscriptsMixin, _ImagesMixin, _AttributesMixin, _DescriptorMixin, _ComplexValuesMixin, _QuaternionsMixin, _MagicMethodsMixin, _VectorOpsMixin, _FloorsMixin, _ShiftsMixin, _StructuresMixin, _CallsMixin, _MethodOnValueMixin, _BuiltinEmitMixin, _RandomEmitMixin, _NumpyEmitMixin, _DeviceCallMixin, _DeviceCallSiteMixin, _NativeRecursionMixin, _RenderMixin, _BuiltinPythonMixin, _NdIndexMixin, _PrivateArrayMixin, _NestedLaunchMixin):
+class FunctionTranslator(_InitMixin, _EmitMixin, _NamingMixin, _PhasesMixin, _CarriedScalarsMixin, _MagicLoopMixin, _HostRegionsMixin, _PerItemStateMixin, _OuterVarsMixin, _StatementsMixin, _ReturnsMixin, _AssignMixin, _AugassignMixin, _MemberAtomicMixin, _TargetsMixin, _TuplesMixin, _PrintEmitMixin, _ExpressionsMixin, _OperatorsMixin, _SubscriptsMixin, _ImagesMixin, _AttributesMixin, _DescriptorMixin, _ComplexValuesMixin, _QuaternionsMixin, _MagicMethodsMixin, _VectorOpsMixin, _FloorsMixin, _ShiftsMixin, _StructuresMixin, _CallsMixin, _MethodOnValueMixin, _BuiltinEmitMixin, _RtTraceMixin, _RandomEmitMixin, _NumpyEmitMixin, _DeviceCallMixin, _DeviceCallSiteMixin, _NativeRecursionMixin, _RenderMixin, _BuiltinPythonMixin, _NdIndexMixin, _PrivateArrayMixin, _NestedLaunchMixin):
         PRIVATE_ARRAY_MAX_UNROLL = 64
 
 

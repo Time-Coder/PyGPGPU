@@ -25,6 +25,11 @@ def looks_like_object(value:object)->bool:
     Without the exclusion it was claimed here, refused for reading no attributes -- `src[y,
     x]` is a subscript, not a member access -- and every GPU backend failed to compile a
     kernel that takes a texture while the interpreter ran it correctly.
+
+    A `Scene` (`pygpgpu.rt`) is excluded for the same kind of reason: it is an opaque
+    traversal handle, not a value to flatten. A ``trace`` call reads it without a member
+    access, so the scan would refuse it for reading nothing; the backend binding turns it
+    into that device's acceleration structure instead.
     """
     from ..structs import is_ctypes_record  # noqa: PLC0415 (import cycle)
 
@@ -39,6 +44,10 @@ def looks_like_object(value:object)->bool:
     from ...image import Image  # noqa: PLC0415 (import cycle)
 
     if isinstance(value, Image):
+        return False
+    from ...rt import Scene  # noqa: PLC0415 (import cycle)
+
+    if isinstance(value, Scene):
         return False
     if not isinstance(value, (type, Callable)):
         from ..translator import _is_device_handle  # noqa: PLC0415 (import cycle)

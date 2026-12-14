@@ -35,3 +35,7 @@ examples/*.pyi
 
 # The comparison writes each task's numpy answer here (see common.reference).
 benchmarks/compare/reference_*.npy
+
+# The ray-tracing reference render is a byproduct of running
+# examples/22_rt_reference.py, not a source file.
+rt_reference.png

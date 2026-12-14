@@ -36,6 +36,7 @@ from .predicates import (
 from .walk import (
     _NUMPY_DEVICE_TYPES,
 )
+from ..device_builtins.rt import TRACE_BUILTINS
 
 
 class _CallsMixin(_NestedLaunchMixin):
@@ -94,7 +95,11 @@ class _CallsMixin(_NestedLaunchMixin):
             # declared shape comes from.
             args:List[Translated] = []
             for position, argument in enumerate(node.args):
-                if (builtin in ATOMIC_BUILTINS and position == 1
+                if builtin in TRACE_BUILTINS and position == 0:
+                    # The scene is not a device value: the launch replaced it by four
+                    # arrays, so only its NAME reaches the emitter (see _scene_argument).
+                    args.append(self._scene_argument(argument, node))
+                elif (builtin in ATOMIC_BUILTINS and position == 1
                         and isinstance(argument, ast.Tuple)):
                     args.append(self._flatten_index(argument, node.args[0], node))
                 else:

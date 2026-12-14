@@ -22,7 +22,8 @@ class _CompileTranslateMixin:
                     owner:Optional[type], sig:str, backend:str, device_obj:object,
                     instance:object=None,
                     self_struct_members:Optional[Dict[str, str]]=None,
-                    self_struct_type:object=None)->object:
+                    self_struct_type:object=None,
+                    argument_names:Optional[List[str]]=None)->object:
         """The translator and the device code it renders.
 
         The translator is built over the caller's argument types and the body's own
@@ -62,7 +63,8 @@ class _CompileTranslateMixin:
         # answer. Keyed by parameter name, which is what the translator's expressions carry.
         # `structure_dtype_of` excludes the vector types, which are ctypes classes too.
         plan.struct_arg_classes:Dict[str, type] = {}
-        plan.parameter_names:List[str] = _positional_argument_names(self.raw_func)
+        plan.parameter_names:List[str] = (list(argument_names) if argument_names
+                                          else _positional_argument_names(self.raw_func))
         for plan.parameter_name, plan.value in zip(plan.parameter_names, args):
             # A union is a `ctypes` record as well but not a `Structure` subclass, so the
             # class is recognized through the shared predicate rather than `ctypes.Structure`.
@@ -85,7 +87,8 @@ class _CompileTranslateMixin:
             host_executed_lines=plan.executed_lines,
             type_map=self._type_map,
             argument_values=list(args),
-            object_array_members=(getattr(self, "_object_array_members", None) or {}))
+            object_array_members=(getattr(self, "_object_array_members", None) or {}),
+            argument_names=(list(argument_names) if argument_names else None))
         # `@kernel(domain="x")` names the parameter whose shape declares the iteration
         # domain. It is applied before `translate()` so the declaration is in place while the
         # magic loop is scanned -- a body cannot carry one of its own any more.

@@ -402,6 +402,10 @@ _refuse(_gpu, ["barrier", "get_global_id", "get_local_id", "get_group_id",
                "get_local_size", "get_global_size", "get_num_groups"],
         ("is a work-item or dispatch fact, not a differentiable quantity: it has no "
          "partial to take"))
+_refuse(_gpu, ["trace", "trace_any"],
+        ("traverses an acceleration structure and answers a hit record, a bool or an id, "
+         "none of which is a differentiable quantity; differentiate the surface function "
+         "over the hit point instead"))
 _refuse(_gpu, ["mul24", "mad24"],
         ("is named after a hardware instruction and OpenCL leaves it undefined outside "
          "24-bit inputs; the AD stage refuses it by name"))

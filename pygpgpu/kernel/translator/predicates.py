@@ -233,11 +233,30 @@ def infer_ctype(value:object, type_map:Optional[Dict[str, str]]=None)->DeviceTyp
         # A texture or surface reaches the device as an opaque 64-bit handle, which
         # the kernel reads through tex2D or writes through surf2Dwrite.
         return _handle_device_type(value)
-    raise SyntaxError(f"unsupported argument type: {type(value).__name__} (only numpy arrays, int/float/bool/complex scalars and texture handles are supported)") from None
+    if _is_scene(value):
+        # A scene has no device value of its own: the launch already flattened it into four
+        # arrays (see kernel/decorator/rt_scene.py), so this marker reaches the translator
+        # only for a scene that somehow survived that step.
+        return (SCENE, "")
+    raise SyntaxError(f"unsupported argument type: {type(value).__name__} (only numpy arrays, int/float/bool/complex scalars, texture handles and rt.Scene are supported)") from None
 
 
 TEXTURE_HANDLE_TYPES = ("TextureObject", "cudaTextureObject_t")
 SURFACE_HANDLE_TYPES = ("SurfaceObject", "cudaSurfaceObject_t")
+# The marker an ``rt.Scene`` argument gets: `(SCENE, name)`.
+SCENE = "scene"
+
+
+def is_scene(t:object)->bool:
+    """True for the marker an ``rt.Scene`` argument gets."""
+    return isinstance(t, tuple) and len(t) == 2 and t[0] == SCENE
+
+
+def _is_scene(value:object)->bool:
+    """True for an ``rt.Scene``, which a kernel traces through ``trace``."""
+    from ...rt import Scene  # noqa: PLC0415 (import cycle: rt imports kernel lazily)
+
+    return isinstance(value, Scene)
 
 
 def _is_device_handle(value:object)->bool:

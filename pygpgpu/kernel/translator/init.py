@@ -12,6 +12,7 @@ from .param_kinds import _refuse_parameter_kinds
 from .tail_recursion_setup import convert_tail_recursion
 from .notation import DeviceType, HostValueEntry, OuterVarEntry, ReturnLayoutEntry, ReturnPosition, Translated
 from .source_text import parse_kernel_body, _source_first_line, _trimmed_source
+from .rt_trace import named_arguments as _named_arguments
 
 if TYPE_CHECKING:
     from . import FunctionTranslator
@@ -35,6 +36,7 @@ class _InitMixin:
                      type_map:Optional[Dict[str, str]]=None,
                      argument_values:Optional[List[object]]=None,
                      object_array_members:Optional[Dict[str, List[Tuple[str, str]]]]=None,
+                     argument_names:Optional[List[str]]=None,
                      class_constants:Optional[Dict[str, object]]=None,
                      leading_skips:int=0,
                      private_pointer_params:Optional[Set[str]]=None):
@@ -428,6 +430,12 @@ class _InitMixin:
             args, param_types, receiver_type, self_param = \
                 bind_receiver_parameters(self, args, param_types)
             self.self_param = self_param
+            # A scene argument was replaced by four arrays on the launch side, and its four
+            # names travel separately. The parameter list is paired by POSITION, so the names
+            # have to be expanded the same way or every later parameter takes the wrong type
+            # (`o` answering `uint` because the scene's index buffer took its position).
+            if argument_names:
+                args = _named_arguments(list(self.tree.args.args), list(argument_names))
             if self.self_struct_members:
                 # The receiver struct is the type the caller's own list carries after
                 # the positional arguments (see PyKernel._invoke_inner); a body that

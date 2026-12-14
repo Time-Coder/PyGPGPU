@@ -114,6 +114,11 @@ from .vec_types import funcs          # dual-purpose function library: runs on t
 # in image.py, so one kernel yields the same numbers everywhere.
 from .image import Image, ImageAddress, ImageFilter
 
+# The ray-tracing host layer: a scene of triangles a kernel traverses with `trace`.
+# Host-only by construction (a Scene builds its device structure lazily at the first
+# launch), so re-exporting the subpackage costs importing it nothing but numpy.
+from . import rt  # noqa: E402
+
 
 # ---------- Top-level export: the import hook for handwritten kernel files ----------
 

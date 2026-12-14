@@ -46,6 +46,7 @@ from .math_tables import (
     SHARED_MATH_BUILTINS,
     SHARED_MATH_TEMPLATES,
 )
+from .rt import TRACE_BUILTINS
 from .floor import (
     HIP_ROUND_TOWARD_ZERO_HELPERS,
     HIP_ROUND_TOWARD_ZERO_SOURCES,

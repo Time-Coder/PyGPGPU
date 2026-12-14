@@ -180,6 +180,7 @@ from .atomic import (
     atomic_xchg,
     atomic_cas,
 )
+from .rt_trace import trace, trace_any
 
 __all__ = [
     # compile-time switch: False in python, True while a kernel is being translated
@@ -195,6 +196,8 @@ __all__ = [
     # atomics
     "atomic_add", "atomic_sub", "atomic_min", "atomic_max",
     "atomic_and", "atomic_or", "atomic_xor", "atomic_xchg", "atomic_cas",
+    # ray tracing (defined in pygpgpu.kernel.builtins.rt_trace)
+    "trace", "trace_any",
     # math and vector builtins (defined in pygpgpu.vec_types.funcs)
     "rsqrt", "exp2", "clamp", "mix", "mad", "saturate", "step", "smoothstep", "select",
     "any", "all",

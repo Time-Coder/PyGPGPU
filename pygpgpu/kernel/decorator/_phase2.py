@@ -87,8 +87,11 @@ class _BuildLaunchMixin:
         for param_name, members in (getattr(plan, "object_array_members", None) or {}).items():
             for member, _array in members:
                 plan.object_array_names.append(f"_{param_name}_{member}")
+        # The argument names are the LAUNCH's own, not the body's parameter list: a scene
+        # argument was replaced by four arrays, so the body's names are shorter and these
+        # positions would pair with the wrong values (`o` taking the scene's index buffer).
         plan.prefix_names:List[str] = (plan.receiver_name
-                                  + list(_positional_argument_names(self.raw_func))[:len(plan.args)]
+                                  + list(plan.argument_names)
                                   + plan.object_array_names
                                   + plan.self_attr_names
                                   + list(plan.launch_meta.get("carried") or []))

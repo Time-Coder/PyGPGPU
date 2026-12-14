@@ -2,9 +2,11 @@
 # per-component form.
 from __future__ import annotations
 import ast
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from ..device_builtins import (
+    HIP_ROUND_TOWARD_ZERO_HELPERS,
+    HIP_ROUND_TOWARD_ZERO_SOURCES,
     PYTHON_FLOOR_QUALIFIERS,
     UNSIGNED_C_TYPES,
     python_floor_name,
@@ -25,6 +27,22 @@ from .predicates import (
 
 
 class _FloorsMixin:
+
+    def _round_toward_zero_helper(self, device_name:str)->Optional[str]:
+        """The helper a round-toward-zero call needs, or None for an ordinary symbol.
+
+        The helper is emitted once for the whole source, the first time a call needs it.
+        It lives here because it is floor-family device code: the transforms are the same
+        kind of corrected arithmetic this module already carries.
+        """
+        if device_name not in HIP_ROUND_TOWARD_ZERO_HELPERS.values():
+            return None
+        key:str = next(key for key, value in HIP_ROUND_TOWARD_ZERO_HELPERS.items()
+                       if value == device_name)
+        source:str = HIP_ROUND_TOWARD_ZERO_SOURCES[key]
+        if source not in self.device_helpers:
+            self.device_helpers.append(source)
+        return device_name
 
     def _emit_floored(self, operations:Tuple[str, str], operation:str,
                       left:str, ctype:str, right:str, right_t:object,

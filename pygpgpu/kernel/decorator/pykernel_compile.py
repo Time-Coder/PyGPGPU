@@ -22,18 +22,23 @@ class _PykernelCompileMixin(
                  self_attrs:List[str], owner:Optional[type], sig:str,
                  backend:str, device_obj:object, instance:object=None,
                  self_struct_members:Optional[Dict[str, str]]=None,
-                 self_struct_type:object=None)->Tuple[object, List[str]]:
+                 self_struct_type:object=None,
+                 argument_names:Optional[List[str]]=None)->Tuple[object, List[str]]:
         """One compilation, in three parts.
 
         The parts share their state through `plan`, a plain namespace: the first
         translates the body, the second writes the generated source out, and the third
         compiles it and describes the launch it produces.
+
+        ``argument_names`` is the name of each argument AFTER the launch normalized it -- a
+        scene became four arrays with four names. It has to reach the translator, which pairs
+        names with types by position.
         """
         plan:object = CompilePlan()
         plan.backend = backend
         self._translate_body(plan, args, arg_types, self_types, self_attrs,
                              owner, sig, backend, device_obj, instance,
-                             self_struct_members, self_struct_type)
+                             self_struct_members, self_struct_type, argument_names)
         self._write_source(plan, args, arg_types, self_types, self_attrs,
                            owner, sig, backend, device_obj, instance,
                            self_struct_members, self_struct_type)
