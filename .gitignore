@@ -3,6 +3,7 @@ __clcache__
 __cucache__
 __hipcache__
 __metalcache__
+__optixcache__
 .VSCodeCounter
 *.egg-info
 .dsh-acl-recovery

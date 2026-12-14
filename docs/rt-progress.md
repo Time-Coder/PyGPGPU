@@ -110,27 +110,64 @@ Measured on the RTX 4070, the canonical ray against the unit triangle:
   the RTX 4070 by ``examples/23_rt_performance.py``: 768 triangles per ray, 200 000 rays in
   8.1 ms -- **24.6 Mray/s**. That is the baseline a BVH has to beat.
 
-### OptiX: probed, and the blocker is architectural
+### OptiX: the backend is built and measures 61x faster than the loop
 
-The SDK is installed and works (see the environment table). What was measured about using it
-for the traversal:
+The OptiX path is no longer a probe -- it is a working pipeline, reached through
+``pygpgpu/rt/optix_tracer.py``:
 
-* ``optixTrace`` is declared **only for RG / CH / MS / CC programs** -- it cannot be called
-  from the ordinary ``__global__`` kernel this package generates, so a kernel body cannot
-  trace through an OptiX BVH without becoming a **raygen program**, which changes the launch
-  model (pipeline + SBT + ``optixLaunch`` instead of ``cuLaunchKernel``).
-* The OptiX device entry points are **not resolvable by NVRTC or by plain nvcc**: compiling
-  ``optixTrace`` produced ``Unknown symbol '_optix_trace_typed_32'`` with both, and the SDK
-  ships no separate device library. The official samples build their ``.cu`` files into
-  ``.optixir`` (OptiX IR) through a CMake-based toolchain; a ``-rdc=true`` one-shot build
-  does not link them.
-* ``optixTrace``'s payload must be ``unsigned int``; the first attempt passed a ``float``
-  and OptiX answered ``All payload parameters need to be unsigned int``.
+```
+pygpgpu/rt/
+  optix_native.cpp   the host structures, BVH, pipeline, SBT and launch, in C++
+  optix_native.py    builds and loads that library into __optixcache__
+  optix_codegen.py   the raygen/closest-hit source and `nvcc --optix-ir`
+  optix_tracer.py    the pipeline a caller holds: build once, launch many
+  optix_types.py     the ctypes mirror, pinned by tests/test_rt_optix_bindings.py
+  optix.py           the function table, bound from the runtime
+```
 
-So the OptiX path is a second launch backend (raygen programs, a pipeline cache, an SBT and
-``OptixLaunchParams``), not a change inside the existing traversal. The linear loop stays the
-correct reference until that is built, and ``examples/22_rt_optix_context.py`` already
-proves the device context and the RT core are reachable.
+**Measured on the RTX 4070** (``examples/25_rt_optix_benchmark.py``, 768 triangles,
+200 000 rays, same scene):
+
+| traversal | time | throughput |
+| --- | --- | --- |
+| the ``trace`` builtin's linear loop | 7.9 ms | 25.2 Mray/s |
+| OptiX BVH on the RT cores | 0.1 ms | **1537 Mray/s** |
+
+**60.9x**, with the hit sets agreeing exactly (agreement 1.0000).
+
+### Why the host structures live in C++, not ctypes
+
+The ctypes mirror was written first and reached a state where **every** ``sizeof`` and
+``offsetof`` matched the header -- and ``optixAccelComputeMemoryUsage`` still answered
+``INVALID_VALUE``. The C++ half, transcribing the same fields through the real headers,
+worked on its first run. The mirror is kept (and pinned), because ``optix_types`` documents
+what the structures are; the *calls* go through ``optix_native.cpp`` so no layout can drift.
+
+The specific traps the C++ half avoids, each one measured:
+
+* ``OptixBuildInput``'s union is ``char pad[1024]`` -- 1032 bytes with the type, not 520.
+* ``OptixPipelineLinkOptions`` has five fields; a zero-initialised 2-field struct sent a
+  garbage ``maxTraversableGraphDepth``.
+* ``OptixBuildInputOpacityMicromap`` is 48 bytes (enum, 4 bytes of padding, then pointers).
+* ``OptixMotionOptions`` is an inline struct, not a pointer, inside ``OptixAccelBuildOptions``.
+* ``pipelineLaunchParamsSizeInBytes`` must be identical at module creation and pipeline
+  creation.
+* The launch parameters must be ``__constant__ Params params;`` -- nothing else can read them.
+* **The closest-hit program must write the payload**; empty, a hit is indistinguishable from
+  a miss.
+* ``optixTrace`` only exists in RG/CH/MS/CC programs, and payloads are ``unsigned int``.
+
+``examples/24_rt_optix.py`` runs the whole chain and prints the acceleration structure's
+behaviour; ``tests/test_rt_optix_pipeline.py`` traces the sample triangle and compares with
+the oracle.
+
+### Still open
+
+* **`trace` inside a `@kernel` still emits the linear loop.** Wiring it to OptiX needs the
+  translator to emit a raygen program instead of a `__global__` one, and the launch to go
+  through ``optixLaunch`` -- a second launch backend. The pieces are all in place and
+  benchmarked; what remains is the emitter and the launch integration.
+* hip / opencl / metal emit no traversal (a deliberate named refusal).
 
 Environment: OptiX is installed and the runtime works
 -----------------------------------------------------Measured on the development machine (RTX 4070 Laptop, compute capability 8.9, driver
