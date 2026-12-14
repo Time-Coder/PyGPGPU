@@ -34,11 +34,14 @@ namespace
         OptixModule             module = nullptr;
         OptixProgramGroup       raygen = nullptr;
         OptixProgramGroup       closesthit = nullptr;
+        OptixProgramGroup       miss = nullptr;
+        bool                    has_miss = false;
         OptixPipeline           pipeline = nullptr;
         CUdeviceptr             vertex_buffer = 0;
         CUdeviceptr             index_buffer = 0;
         CUdeviceptr             traversable = 0;
         std::uint64_t           traversable_size = 0;
+        CUdeviceptr             miss_record = 0;
         CUdeviceptr             raygen_record = 0;
         CUdeviceptr             hit_record = 0;
         std::uint64_t           triangle_count = 0;
@@ -96,9 +99,11 @@ namespace
         if (pipeline->traversable) cuMemFree(pipeline->traversable);
         if (pipeline->raygen_record) cuMemFree(pipeline->raygen_record);
         if (pipeline->hit_record) cuMemFree(pipeline->hit_record);
+        if (pipeline->miss_record) cuMemFree(pipeline->miss_record);
         if (pipeline->pipeline) optixPipelineDestroy(pipeline->pipeline);
         if (pipeline->raygen) optixProgramGroupDestroy(pipeline->raygen);
         if (pipeline->closesthit) optixProgramGroupDestroy(pipeline->closesthit);
+        if (pipeline->miss) optixProgramGroupDestroy(pipeline->miss);
         if (pipeline->module) optixModuleDestroy(pipeline->module);
         delete pipeline;
     }
@@ -129,7 +134,7 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
 
     OptixPipelineCompileOptions pipeline_options{};
     pipeline_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-    pipeline_options.numPayloadValues = 1;
+    pipeline_options.numPayloadValues = 4;
     pipeline_options.numAttributeValues = 0;
     pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
     pipeline_options.pipelineLaunchParamsVariableName = "params";
@@ -177,12 +182,36 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
         return nullptr;
     }
 
-    OptixProgramGroup groups[2] = {pipeline->raygen, pipeline->closesthit};
+    // The miss program clears the payload's hit flag, so `if hit:` reads false. It is optional:
+    // a program that never traces (the pipeline benchmarks do) need not declare one, and
+    // OptiX is asked for it only when the module says it has it.
+    OptixProgramGroupDesc miss_desc{};
+    miss_desc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    miss_desc.miss.module = pipeline->module;
+    miss_desc.miss.entryFunctionName = "__miss__main";
+    log_size = sizeof(log);
+    OptixResult miss_result = optixProgramGroupCreate(g_context, &miss_desc, 1,
+                                                      &group_options, log, &log_size,
+                                                      &pipeline->miss);
+    if (miss_result != OPTIX_SUCCESS)
+    {
+        // No miss program in this module: the group is absent and the SBT leaves that slot
+        // empty, which a program that never traces does not need.
+        pipeline->miss = nullptr;
+        pipeline->has_miss = false;
+    }
+    else
+    {
+        pipeline->has_miss = true;
+    }
+
+    OptixProgramGroup groups[3] = {pipeline->raygen, pipeline->closesthit, pipeline->miss};
+    const unsigned int group_count = pipeline->has_miss ? 3u : 2u;
     OptixPipelineLinkOptions link_options{};
     link_options.maxTraceDepth = 1;
     log_size = sizeof(log);
-    result = optixPipelineCreate(g_context, &pipeline_options, &link_options, groups, 2,
-                                 log, &log_size, &pipeline->pipeline);
+    result = optixPipelineCreate(g_context, &pipeline_options, &link_options, groups,
+                                 group_count, log, &log_size, &pipeline->pipeline);
     if (result != OPTIX_SUCCESS)
     {
         g_error = std::string("optixPipelineCreate: ") + std::string(log, log_size);
@@ -328,6 +357,21 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
         return nullptr;
     }
 
+    if (pipeline->has_miss)
+    {
+        char miss_record[OPTIX_SBT_RECORD_HEADER_SIZE];
+        result = optixSbtRecordPackHeader(pipeline->miss, miss_record);
+        if (result != OPTIX_SUCCESS ||
+            cuMemAlloc(&pipeline->miss_record, sizeof(miss_record)) != CUDA_SUCCESS ||
+            cuMemcpyHtoD(pipeline->miss_record, miss_record,
+                         sizeof(miss_record)) != CUDA_SUCCESS)
+        {
+            g_error = "could not build the miss record";
+            destroy_pipeline(pipeline);
+            return nullptr;
+        }
+    }
+
     return pipeline;
 }
 
@@ -354,6 +398,9 @@ PYGPGPU_OPTIX_EXPORT int pygpgpu_optix_launch(
     sbt.hitgroupRecordBase = pipeline->hit_record;
     sbt.hitgroupRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
     sbt.hitgroupRecordCount = 1;
+    sbt.missRecordBase = pipeline->miss_record;
+    sbt.missRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
+    sbt.missRecordCount = pipeline->has_miss ? 1u : 0u;
 
     OptixResult result = optixLaunch(pipeline->pipeline, 0, device_params, params_size, &sbt,
                                      width, 1, 1);

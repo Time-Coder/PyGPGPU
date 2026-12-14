@@ -29,10 +29,12 @@ from .hit import MISS, Hit, Ray, hit_dtype, miss
 from .instance import IDENTITY, Instance
 from .reconcile import Action, SceneState
 from .scene import Scene
+from .trace_api import trace_linear
 from .triangles import INDEX_DTYPE, VERTEX_DTYPE, Triangles
-from . import samples
+from . import optix_trace, samples
 
 __all__ = [
     "MISS", "Action", "Hit", "IDENTITY", "INDEX_DTYPE", "Instance", "Ray", "Scene",
-    "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype", "miss", "samples",
+    "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype", "miss", "optix_trace",
+    "samples", "trace_linear",
 ]

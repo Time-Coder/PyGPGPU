@@ -163,11 +163,28 @@ the oracle.
 
 ### Still open
 
-* **`trace` inside a `@kernel` still emits the linear loop.** Wiring it to OptiX needs the
-  translator to emit a raygen program instead of a `__global__` one, and the launch to go
-  through ``optixLaunch`` -- a second launch backend. The pieces are all in place and
-  benchmarked; what remains is the emitter and the launch integration.
+* **`trace` inside a `@kernel` still emits the linear loop**, and that is now a deliberate
+  boundary rather than a gap. An OptiX raygen program cannot be an ordinary kernel (see
+  below), so the two spellings have different launches; the RT-core path is
+  ``rt.trace_optix``, called from the host. ``examples/26_rt_optix_and_kernel.py`` shows both
+  side by side and checks that they agree.
 * hip / opencl / metal emit no traversal (a deliberate named refusal).
+
+### The scale curve, measured
+
+``rt.trace_optix`` against the ``@kernel`` linear loop, 50 000 rays, growing scene
+(RTX 4070):
+
+| triangles | linear | OptiX | speedup |
+| ---: | ---: | ---: | ---: |
+| 768 | 3.8 ms | 7.3 ms | 0.5x |
+| 3 072 | 8.6 ms | 6.5 ms | 1.3x |
+| 12 288 | 28.1 ms | 6.7 ms | 4.2x |
+| 49 152 | 117.6 ms | 9.2 ms | **12.7x** |
+
+The OptiX column is nearly flat because a BVH makes traversal logarithmic in the triangle
+count; the linear column grows with every triangle. A small scene therefore pays more for the
+OptiX launch and per-call buffers than it saves -- which is why both spellings stay.
 
 Environment: OptiX is installed and the runtime works
 -----------------------------------------------------Measured on the development machine (RTX 4070 Laptop, compute capability 8.9, driver

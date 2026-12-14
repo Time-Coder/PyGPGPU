@@ -32,7 +32,14 @@ def _hit_struct() -> str:
 
 
 class _RtTraceMixin:
-    """The emitter for the two ray-tracing builtins, composed into ``FunctionTranslator``."""
+    """The emitter for the two ray-tracing builtins, composed into ``FunctionTranslator``.
+
+    The traversal is the linear loop ``device_builtins/rt`` writes: correct on every CUDA
+    device, and the reference the interpreter compares against. The RT-core path is
+    ``rt.trace_optix``, a host API rather than a kernel builtin -- see ``rt/optix_trace.py``
+    for why (an OptiX raygen program cannot be an ordinary kernel, so the two do not share a
+    launch).
+    """
 
     def _emit_trace_builtin(self, name: str, args: List[Translated],
                             node: ast.Call) -> Translated:
@@ -56,6 +63,15 @@ class _RtTraceMixin:
         direction = self._ray_components(args[2], "direction", name, node)
         tmin_code: str = args[3][0] if len(args) > 3 else "1e-3f"
         tmax_code: str = args[4][0] if len(args) > 4 else "3.402823466e+38f"
+
+        record_type = _hit_struct()
+        self._declare_hit_record()
+        return self._emit_linear_trace(name, scene, origin, direction, tmin_code, tmax_code,
+                                       record_type, node)
+
+    def _emit_linear_trace(self, name: str, scene: str, origin, direction, tmin_code: str,
+                           tmax_code: str, record_type: str, node: ast.Call) -> Translated:
+        """The traversal as a loop over the scene's triangles."""
         vertices, indices, instances, count = scene_parameter_names(scene)
         for parameter in (vertices, indices, instances, count):
             if parameter not in {declared for declared, _t in self.params}:
@@ -63,8 +79,6 @@ class _RtTraceMixin:
                     f"gpu.{name}() traces '{scene}', but this launch did not bind the "
                     f"scene's arrays to the kernel", node)
 
-        record_type = _hit_struct()
-        self._declare_hit_record()
         self._emit_trace_helper()
         local = f"_rt_hit_{len(self.device_helpers)}"
         self._hoist_declaration(local, record_type, zero=None)
