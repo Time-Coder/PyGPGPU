@@ -134,7 +134,10 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
 
     OptixPipelineCompileOptions pipeline_options{};
     pipeline_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-    pipeline_options.numPayloadValues = 4;
+    // The generated record needs all eight: distance, primitive, a three-float normal, the hit
+    // flag and two barycentrics. This is a property of the pipeline rather than of one
+    // program, and the module is refused when its `optixTrace` asks for more than this says.
+    pipeline_options.numPayloadValues = 8;
     pipeline_options.numAttributeValues = 0;
     pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
     pipeline_options.pipelineLaunchParamsVariableName = "params";
@@ -441,4 +444,13 @@ PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_triangle_count(void* handle)
 {
     Pipeline* pipeline = reinterpret_cast<Pipeline*>(handle);
     return pipeline == nullptr ? 0 : pipeline->triangle_count;
+}
+
+// The device address of the world-space vertex list the structure was built from. The
+// closest-hit program reads it to answer the geometric normal, so it must be the same bytes
+// the build saw -- one buffer, not a second upload that could drift.
+PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_vertices(void* handle)
+{
+    Pipeline* pipeline = reinterpret_cast<Pipeline*>(handle);
+    return pipeline == nullptr ? 0 : static_cast<std::uint64_t>(pipeline->vertex_buffer);
 }

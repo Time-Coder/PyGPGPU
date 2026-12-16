@@ -1,9 +1,10 @@
 """Progress log for the ray-tracing layer.
 
 Plan:    ``docs/rt-plan.md`` (the contract this file reports against).
-Status:  M0 (host scene model) and M1 (python oracle) landed and tested. M2 (translator
-         recognition, device emission, backend plumbing) and M3-M5 (the device paths)
-         remain; nothing below M1 has run on a device yet.
+Status:  M0-M5 landed. The ``python`` backend runs the brute-force oracle; CUDA traces through
+         the ``trace``/``trace_any`` kernel builtins in a linear device loop; OptiX runs the
+         same queries as a ray-generation program on the RT cores, reached from the host
+         through ``rt.trace_optix``. hip, opencl and metal refuse traversal by name.
 
 What landed
 -----------
@@ -29,6 +30,10 @@ Tests
     ``tests/test_rt_oracle.py``      every ``Hit`` field, misses, windows, transforms, ids.
     ``tests/test_rt_python_backend.py``  ``trace``/``trace_any`` from a real ``@kernel`` body.
     ``tests/test_rt_optix_probe.py`` SDK discovery, the ABI table, the exact table size.
+    ``tests/test_rt_optix_pipeline.py``  the pipeline and a traced triangle against the oracle.
+    ``tests/test_rt_optix_trace_api.py``  ``rt.trace_optix`` against ``rt.trace_linear``: the
+                                     hit set, every record field (including the normal and the
+                                     barycentrics), the instance mapping and the ray window.
 
 Examples
     ``examples/22_rt_reference.py``  a CPU Whitted render over ``rt.Scene``; run it to
@@ -39,6 +44,16 @@ Examples
     ``examples/22_rt_core_check.py`` reports whether the GPU is RT-capable, whether the
                                      OptiX runtime loads and answers the ABI table, and
                                      samples the RT-pipeline counters.
+    ``examples/23_rt_performance.py`` the linear device loop's throughput, the baseline the
+                                     BVH has to beat.
+    ``examples/24_rt_optix.py``      the whole OptiX chain, with the acceleration structure's
+                                     own behaviour printed.
+    ``examples/25_rt_optix_benchmark.py``  the linear loop against the RT cores, same scene.
+    ``examples/26_rt_optix_and_kernel.py`` ``trace`` inside a ``@kernel`` against
+                                     ``rt.trace_optix`` side by side, and their agreement.
+    ``examples/27_rt_shadow_rays.py`` the host render loop: two RT-core batches per frame
+                                     (camera, then shadow), shaded and printed beside the
+                                     ``trace_linear`` reference.
 
 Known limits found while landing M0/M1
 --------------------------------------
@@ -186,6 +201,72 @@ The OptiX column is nearly flat because a BVH makes traversal logarithmic in the
 count; the linear column grows with every triangle. A small scene therefore pays more for the
 OptiX launch and per-call buffers than it saves -- which is why both spellings stay.
 
+### The batch API: `rt.trace_optix`, and where it is called from
+
+`trace_optix` is a **host** call, not a second emission of the `trace` builtin, and the reason
+is a hard OptiX rule: `optixTrace` is only legal inside a ray-generation, closest-hit, miss or
+callable program. A `__global__` kernel is none of those, so a `@kernel` body cannot contain
+`optixTrace` at all. What the backend does instead is generate a raygen program of its own and
+launch it over a batch of rays.
+
+The two spellings therefore answer different questions, and both are needed:
+
+| spelling | runs in | a batch is |
+| --- | --- | --- |
+| `trace(scene, o, d)` | a `@kernel` body | the work items the launch already has |
+| `rt.trace_optix(scene, o, d)` | ordinary Python | every row of `o`/`d` |
+
+Inside a `@kernel`, `trace` still lowers to the linear device loop -- deliberately, and the
+docs' "Still open" note above records it. The RT-core path is the host batch call.
+
+That shape is what a render loop wants anyway. A frame is a sequence of batches whose sizes are
+all known before each launch:
+
+```
+camera rays    --trace_optix--> hits
+hit points     --trace_optix, tmax = light distance--> shadow rays
+shading        --numpy, or a @kernel over the flat arrays--> pixels
+```
+
+and a path tracer is the same loop with one batch per bounce. `examples/27_rt_shadow_rays.py`
+is that loop: 64x36 camera rays, one shadow batch, a Lambert shade, printed twice -- once from
+`trace_optix` and once from `trace_linear` -- with the largest per-pixel difference printed
+after. On the RTX 4070 it reports `0.000000`.
+
+### The record is the same one `trace` answers
+
+A hit record is only usable for shading if it carries what a shading pass needs, so the raygen
+program fills all of it, not just "did it hit and where":
+
+| field | from |
+| --- | --- |
+| `t` | `optixGetRayTmax()` |
+| `prim_id` | `optixGetPrimitiveIndex()` |
+| `position` | `origin + direction * t` (host side, one vector op) |
+| `normal` | the world-space corners' `cross(v2 - v1, v0 - v1)`, normalized, then flipped against the ray |
+| `uv` | `optixGetTriangleBarycentrics()` |
+| `inst_id` | recovered from `prim_id` through `triangle_instances(scene)` |
+
+The normal's formula is the oracle's own -- `cross(v2 - v1, v0 - v1)` rather than
+Moller-Trumbore's `edge1 x edge2`, which points the opposite way -- and the face-forwarding
+matches too, so both paths answer the same normal for the same hit. `tmin`/`tmax` are the same
+window `trace` takes: a shadow ray is `tmax=distance_to_light`, and there is no second
+"is there anything in this window" call.
+
+Eight payload slots is the maximum `optixTrace` carries, and this record uses all eight:
+`0` distance, `1` primitive, `2..4` the normal's three floats (as `__float_as_uint` bits),
+`5` the hit flag, `6..7` the barycentrics. `OptixPipelineCompileOptions.numPayloadValues` says
+`8` and OptiX refuses the module when a program asks for more than the pipeline declares -- a
+mismatch reads as a compile error naming the payload index, not as a wrong answer.
+
+The closest-hit program reads the world-space corners from the **build's own** vertex buffer
+(`pygpgpu_optix_vertices`), not from a second upload: the corners the normal is computed from
+must be the corners the acceleration structure was built on.
+
+A miss is spelled the way the oracle spells it -- `hit` 0, `t` `inf`, both ids `0xFFFFFFFF`,
+`normal` and `uv` zero -- and the host build of the record array never multiplies a direction
+by an infinite `t`, so a miss cannot produce a `nan` position.
+
 Environment: OptiX is installed and the runtime works
 -----------------------------------------------------Measured on the development machine (RTX 4070 Laptop, compute capability 8.9, driver
 621.47), after the SDK was installed:
@@ -215,13 +296,19 @@ version -- the "is the hardware there" answer, before any kernel is launched on 
 
 What has NOT been verified
 --------------------------
-**No ray has been traced on the device yet.** What is verified is the layer below: the
-runtime loads, the ABI table fills, a device context is created, and the device reports an
-RT core. What is not verified is a *launch* -- there is no pipeline, no acceleration
-structure build and no ``optixTrace`` call yet, so the RT-core usage counters
-(``sm__pipe_rt_cycles_active``) have not moved. "RT Core lit" in the sense of "a traversal
-ran on the hardware" requires M5's build + pipeline + SBT + launch, and then the counter
-check in ``examples/22_rt_core_check.py`` is the measurement.
+* **hip, opencl and metal.** No traversal is emitted for them. That is a refusal by name, not
+  a silent fallback: the generated code would have no `optixTrace` equivalent, and Metal's ray
+  tracing (`MTLAccelerationStructure`) has no binding here yet.
+* **The RT-core utilisation counters.** ``examples/22_rt_core_check.py`` samples them, and the
+  throughput table above (1537 Mray/s against 25.2 Mray/s for the linear loop) is the
+  behavioural evidence that the traversal really runs on the RT cores -- a linear loop cannot
+  be 61x slower than a BVH unless the BVH is the hardware's. A counter sweep at the same
+  instant has not been recorded.
+* **Everything on a machine other than the development one.** The measured numbers are from an
+  RTX 4070 Laptop (compute capability 8.9, driver 621.47). OptiX needs a current CUDA context
+  on the calling thread, which `trace_optix` sets up itself.
 
-The image in ``rt_reference.png`` is the oracle's CPU render of the scene model, not a
-device result.
+The image in ``rt_reference.png`` is the oracle's CPU render of the scene model, not a device
+result; ``examples/27_rt_shadow_rays.py`` prints the device frame beside the reference one and
+reports their largest per-pixel difference.
+

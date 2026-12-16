@@ -20,8 +20,14 @@ if TYPE_CHECKING:
     from .scene import Scene
 
 
-def trace_linear(scene: "Scene", origins: np.ndarray, directions: np.ndarray) -> np.ndarray:
-    """One ``Hit`` record per ray, walked over the scene's triangles."""
+def trace_linear(scene: "Scene", origins: np.ndarray, directions: np.ndarray,
+                 tmin: float = 1e-3, tmax: float = float("inf")) -> np.ndarray:
+    """One ``Hit`` record per ray, walked over the scene's triangles.
+
+    ``tmin``/``tmax`` are the ray's search window, the same pair ``trace`` takes: a shadow
+    ray is ``trace_linear(scene, o, d, tmin=eps, tmax=distance_to_light)``, and a hit past
+    ``tmax`` is a miss.
+    """
     origins = np.ascontiguousarray(np.asarray(origins, dtype=np.float32).reshape(-1, 3))
     directions = np.ascontiguousarray(
         np.asarray(directions, dtype=np.float32).reshape(-1, 3))
@@ -31,7 +37,8 @@ def trace_linear(scene: "Scene", origins: np.ndarray, directions: np.ndarray) ->
             f"{directions.shape[0]}")
     records = np.zeros(origins.shape[0], dtype=hit_dtype())
     for index in range(origins.shape[0]):
-        hit = trace(scene, origins[index], directions[index])
+        hit = trace(scene, origins[index], directions[index], tmin=float(tmin),
+                    tmax=float(tmax))
         records["hit"][index] = 1.0 if hit else 0.0
         records["t"][index] = hit.t
         records["prim_id"][index] = int(hit.prim_id)

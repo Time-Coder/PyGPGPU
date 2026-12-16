@@ -167,6 +167,8 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
     library.pygpgpu_optix_traversable.argtypes = [ctypes.c_void_p]
     library.pygpgpu_optix_triangle_count.restype = ctypes.c_uint64
     library.pygpgpu_optix_triangle_count.argtypes = [ctypes.c_void_p]
+    library.pygpgpu_optix_vertices.restype = ctypes.c_uint64
+    library.pygpgpu_optix_vertices.argtypes = [ctypes.c_void_p]
     library.pygpgpu_optix_destroy.restype = None
     library.pygpgpu_optix_destroy.argtypes = [ctypes.c_void_p]
     library.pygpgpu_optix_error.restype = ctypes.c_char_p

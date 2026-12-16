@@ -72,6 +72,17 @@ class OptixTracer:
         self._require_live()
         return int(self.library.pygpgpu_optix_triangle_count(self._handle))
 
+    @property
+    def vertices(self) -> int:
+        """The device address of the world-space vertex list the structure was built from.
+
+        The closest-hit program reads it to answer the geometric normal in the oracle's own
+        formula, so a hit record carries the same normal on both paths. It is the build's
+        own buffer rather than a second upload, because two copies could drift.
+        """
+        self._require_live()
+        return int(self.library.pygpgpu_optix_vertices(self._handle))
+
     def launch(self, params: bytes, width: int = 1) -> None:
         """Copy the parameter block and run the raygen over ``width`` work items."""
         self._require_live()
