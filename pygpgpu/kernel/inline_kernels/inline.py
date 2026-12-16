@@ -1,15 +1,17 @@
 # The `inline` singleton: the outermost `with` item, and the catcher of a block.
 """`with inline, kernel(...):` needs two objects, and this is the outer one.
 
-The inner item (`kernel(...)`, a `_KernelSpec`) is entered second and raises
-:class:`~.site.InlineBlock` from its `__enter__`; this singleton's `__exit__` catches that
-exception, which is what suppresses the body. Suppressing it is the mechanism, not a trick: a
-`with` body only runs when its head returns normally, so raising from the last head item and
-returning True here means the caller's frame never executes a line of device code.
+The inner item (`kernel(...)`, a `_KernelSpec`, or the bare `kernel` factory object) is
+entered second and raises :class:`~.site.InlineBlock` from its `__enter__`; this singleton's
+`__exit__` catches that exception, which is what suppresses the body. Suppressing it is the
+mechanism, not a trick: a `with` body only runs when its head returns normally, so raising
+from the last head item and returning True here means the caller's frame never executes a
+line of device code.
 
-`inline` must therefore come **first**. `with kernel(...), inline:` enters the manager first,
-so its exception escapes before this catcher is on the stack -- the failure its own `__exit__`
-names. `inline` alone is refused too, because the block would otherwise silently do nothing.
+`inline` must therefore come **first**. `with kernel, inline:` enters the manager first, so
+its exception escapes before this catcher is on the stack -- the capture refuses it there,
+because it finds no `with` headed by `inline` to match. `inline` alone is refused too,
+because the block would otherwise silently do nothing.
 
 There is no result slot. A `with` statement has no value of its own, and a block's `return`
 is refused (`refusals._refuse_a_return`: CPython has no way for `__exit__` to make the
@@ -57,9 +59,10 @@ class _Inline:
             return True
         if exc_type is None:
             raise SyntaxError(
-                "`inline` must be paired with `kernel(...)`: the block is a kernel body, and "
-                "without a `kernel(...)` head there is nothing to launch. Write "
-                "`with inline, kernel(...):` and put the body under it")
+                "`inline` must be paired with `kernel`: the block is a kernel body, and "
+                "without a `kernel` head there is nothing to launch. Write "
+                "`with inline, kernel:` (or `with inline, kernel(...):` with options) and put "
+                "the body under it")
         return False                                # a real error from the head propagates
 
 

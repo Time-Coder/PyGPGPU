@@ -112,8 +112,6 @@ Python >= 3.7. Bring your own GPU runtime — any one of them is enough:
 
 Without an explicit backend, `@kernel` probes **cuda -> hip -> metal -> opencl** and takes the first that enumerates a device — except on **macOS**, where **metal** leads (`metal -> cuda -> hip -> opencl`): Apple machines ship no CUDA or HIP runtime, and macOS's OpenCL is deprecated, so the native backend is what a Mac should find first.
 
-Each backend reads its sources with a tree-sitter grammar, installed automatically as a dependency: `tree-sitter-opencl`, `tree-sitter-cuda37`, and [tree-sitter-metal](https://github.com/Time-Coder/tree-sitter-metal) (our own distribution — no MSL grammar was published on PyPI). All of them are built against the tree-sitter ABI that CPython 3.7 can load, so one install works from 3.7 through the current release.
-
 ## What importing pygpgpu changes
 
 `import pygpgpu` has two deliberate, process-wide effects. Both are needed by the package's design; both are worth knowing about before they surprise you.
@@ -248,7 +246,7 @@ a = np.arange(1024, dtype=np.float32)
 b = np.arange(1024, dtype=np.float32) * 2.0
 out = np.zeros(1024, dtype=np.float32)
 
-with inline, kernel(default_device="cuda"):
+with inline, kernel(device="cuda"):
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0 + b[i]
 
@@ -259,7 +257,7 @@ with inline, kernel(default_device="cuda"):
 
 ```python
 factor = 2.5
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * factor          # `factor` and `a` are captured; no parameters written
 
@@ -268,12 +266,12 @@ class Layer:
         self.bias = bias
 
     def apply(self, x, out):
-        with inline, kernel():
+        with inline, kernel:
             for i in range(out.shape[0]):
                 out[i] = x[i] + self.bias   # `self` travels as the receiver structure
 ```
 
-**The head carries options, in the decorator's own spelling.** `default_device=` (or its alias `device=`), `int=` and `float=` mean exactly what they mean on `@kernel`, and `blocks_per_grid=` / `threads_per_block=` state the work size from the head, in the same `(blocks, threads)` spelling a bracket uses:
+**The head carries options only when you need them.** With no options, write it bare: `with inline, kernel:`. The empty call `with inline, kernel():` is exactly equivalent. With options, `device=`, `int=` and `float=` mean exactly what they mean on `@kernel`, and `blocks_per_grid=` / `threads_per_block=` state the work size from the head, in the same `(blocks, threads)` spelling a bracket uses:
 
 ```python
 with inline, kernel(blocks_per_grid=8, threads_per_block=128):
@@ -285,7 +283,7 @@ with inline, kernel(blocks_per_grid=8, threads_per_block=128):
 
 ```python
 # the block's domain: the loop bound IS the work size
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0
 ```
@@ -293,7 +291,7 @@ with inline, kernel():
 **A `return` in the block is refused.** The block runs as a device launch when the `with` statement exits, and CPython has no way for a `with` to make the enclosing function return — python reading the same block as ordinary code would return from the enclosing function, so the statement would read two ways. The answer reaches your frame through what the body writes:
 
 ```python
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0
     answer[0] = a[0]          # an array element, a captured object's member, or a module `global`
@@ -303,7 +301,7 @@ print(answer[0])              # the value the body wrote
 
 A launch that answers a value is a `@kernel` function's call — `with inline as result` is refused too, since the slot it bound was the return answer's carrier.
 
-**`inline` must come first.** The block is suppressed by raising from the head and catching that signal in `inline.__exit__`, so `with kernel(...), inline:` enters the head before the catcher exists — that order is refused with a message saying so. `with inline:` on its own is refused too, since there would be nothing to launch.
+**`inline` must come first.** The block is suppressed by raising from the head and catching that signal in `inline.__exit__`, so `with kernel, inline:` (or `with kernel(...), inline:`) enters the head before the catcher exists — that order is refused with a message saying so. `with inline:` on its own is refused too, since there would be nothing to launch.
 
 **A block is one kernel per site.** Executing one block inside a loop builds its translation once and launches the same `PyKernel` each time, exactly as a decorated kernel does.
 
@@ -544,28 +542,12 @@ The numbered scripts in [examples/](examples/) are standalone end-to-end tours; 
 | Scientific math and `device_function` | [16](examples/16_scientific_math.py) |
 | The Metal backend | [17](examples/17_metal_backend.py), [18](examples/18_metal_device_check.py) |
 
-What a `@kernel` or `@graph` body may contain, what is refused and why, the one
-behaviour that diverges from python by design, and the shapes verified free of
-silent errors are listed in
-[docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md).
-
-The design and implementation notes under [docs/](docs/) go deeper on one area each:
-
-| Document | Subject |
-|---|---|
-| [kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md) | What a `@kernel`/`@graph` body may contain, what is refused, the one platform limit, and the verified-working list |
-| [generated-source.md](docs/generated-source.md) | The generated C layout: file placement, includes, naming hashes, the source-digest invalidation, blank lines |
-| [inline-kernel-notes.md](docs/inline-kernel-notes.md) | The `with inline, kernel(...)` block: its mechanism, its refusals and its module map |
-| [autodiff-plan.md](docs/autodiff-plan.md) | Automatic differentiation: the design rationale, the landed milestones and the decisions behind the API |
-| [genvec-unification-notes.md](docs/genvec-unification-notes.md) | The vector base-class unification with pygf: a before/after review record |
-
 ## Third-party components
 
-The package ships three kinds of third-party material, each kept verbatim and covered by its own license; [NOTICE](NOTICE) names them all:
+The package ships two kinds of third-party material, each kept verbatim and covered by its own license; [NOTICE](NOTICE) names them all:
 
 - **The bundled C preprocessor** ([pygpgpu/cparser/pcpp/](pygpgpu/cparser/pcpp/)) -- pcpp by Niall Douglas and David Beazley, whose BSD-style license ships beside it in that directory;
-- **The vendor runtime headers** (`pygpgpu/cuda/driver/include/`, `pygpgpu/opencl/driver/include/`) -- the NVIDIA CUDA and Khronos OpenCL SDK headers, copied verbatim so the ctypes layer builds without an SDK installed;
-- **The tree-sitter grammars** -- `tree-sitter-opencl`, `tree-sitter-cuda37` and `tree-sitter-metal` install as dependencies under their own licenses (`tree-sitter-metal` is this project's own distribution of the MSL grammar).
+- **The vendor runtime headers** (`pygpgpu/cuda/driver/include/`, `pygpgpu/opencl/driver/include/`) -- the NVIDIA CUDA and Khronos OpenCL SDK headers, copied verbatim so the ctypes layer builds without an SDK installed.
 
 ## License
 

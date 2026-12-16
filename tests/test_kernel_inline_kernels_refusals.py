@@ -111,6 +111,13 @@ def test_inline_must_come_first()->None:
             out[0] = 1.0
 
 
+def test_a_bare_kernel_head_without_inline_is_refused()->None:
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with pytest.raises(Exception, match="inline"):
+        with kernel, inline:
+            out[0] = 1.0
+
+
 def test_a_return_in_a_block_is_refused()->None:
     """A block's `return` would read two ways, so the block refuses it.
 

@@ -1,8 +1,9 @@
 # Inline kernel blocks: the implemented design
 
-`with inline, kernel(...):` writes a `@kernel` body at its launch site, with no `def`. This
-record is the contract -- what the code does, why each piece exists, and the places a change
-would break quietly.
+`with inline, kernel(...):` writes a `@kernel` body at its launch site, with no `def`. When no
+options are needed the head may also be written bare as `with inline, kernel:`, which is
+equivalent to the empty call `with inline, kernel():`. This record is the contract -- what the
+code does, why each piece exists, and the places a change would break quietly.
 
 ## 1. What it is, and what it deliberately is not
 
@@ -17,7 +18,7 @@ What is new is only *where the body lives* and *where its data comes from*:
 a   = np.arange(1024, dtype=np.float32)
 out = np.zeros(1024, dtype=np.float32)
 
-with inline, kernel(default_device="cuda"):
+with inline, kernel(device="cuda"):
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0
 ```
@@ -31,17 +32,19 @@ given the same body. That single decision is what lets every downstream stage st
 ### 2.1 The signal
 
 `inline` is a fixed singleton and must be the **first** `with` item. The block manager
-(`_KernelSpec`, returned by `kernel(...)`) raises `InlineBlock` from its `__enter__`; the
-singleton's `__exit__` catches it, suppresses it, and launches. Suppressing the exception is
-what stops the body from running -- a `with` body only executes when every head item returned
-normally.
+(`_KernelSpec`, returned by `kernel(...)`, or the `kernel` factory object itself when the head
+is the bare `kernel` name) raises `InlineBlock` from its `__enter__`; the singleton's `__exit__`
+catches it, suppresses it, and launches. Suppressing the exception is what stops the body from
+running -- a `with` body only executes when every head item returned normally.
 
 Four consequences, each load-bearing:
 
-- **`inline` must come first.** `with kernel(...), inline:` enters the manager first, so its
+- **`inline` must come first.** `with kernel, inline:` enters the manager first, so its
   exception escapes before the catcher is on the stack. That is a real failure, and both
-  orders get a message naming the correct spelling (`kernel`'s own `__exit__`, and
-  `inline.__exit__` for the `with inline:` alone case).
+  wrong spellings get a message naming the correct one: the capture finds no `with` whose
+  first item is `inline`, so `site._find_with` refuses it, and `inline.__exit__` refuses
+  `with inline:` alone (after the body has run as ordinary python, which is why the message
+  says there is nothing to launch).
 - **The launch happens in `__exit__`, exactly once.** `InlineBlock.consumed` guards a
   re-raise; without it a body could be launched twice.
 - **There is no result slot.** A `with` has no value of its own, and a block's `return` is
@@ -65,9 +68,10 @@ the line is the identity.
 
 The node is then chosen among the `ast.With` nodes **whose span contains that line**, keeping
 the innermost (largest `lineno`) -- an enclosing `with` can span the same line
-(`with open(...):\n    with inline, kernel():`). The candidates are filtered to those whose
-first item is the `inline` singleton *by identity* and whose last item is a `Call`, so the
-match does not depend on the spelling of the name.
+(`with open(...):\n    with inline, kernel:`). The candidates are filtered to those whose
+first item is the `inline` singleton *by identity* and whose last item is a `Call` or a bare
+`Name` resolving *by identity* to the entering `kernel` factory object, so the match does not
+depend on the spelling of either name.
 
 ### 2.3 Rebuilding the body as a function
 
@@ -157,7 +161,7 @@ catch it.
 
 `_SITES` maps `(filename, with line, block text digest, options digest)` to the `PyKernel` and
 the launch shape. The text digest means an edited block is re-translated; the options digest
-means a changed `default_device=`/`int=`/`float=`/work-size pair is a different kernel.
+means a changed `device=`/`int=`/`float=`/work-size pair is a different kernel.
 
 Executing one site twice builds one kernel; a test asserts this on the cache length and on
 object identity, not on timing.

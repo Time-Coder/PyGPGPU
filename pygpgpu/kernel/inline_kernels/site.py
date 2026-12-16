@@ -53,7 +53,7 @@ class InlineBlock(Exception):
                  filename:str, names:List[str])->None:
         super().__init__(
             "an inline kernel block is launched when its `with` statement exits, not "
-            "entered: write it as `with inline, kernel(...):`")
+            "entered: write it as `with inline, kernel:` or `with inline, kernel(...):`")
         self.spec:object = spec
         self.node:ast.With = node
         self.frame:FrameType = frame
@@ -98,7 +98,24 @@ def _is_the_inline_object(node:ast.expr, frame:FrameType, inline_object:object)-
     return value is inline_object
 
 
-def _find_with(frame:FrameType, inline_object:object)->Tuple[ast.With, List[str], str]:
+def _is_the_kernel_head(node:ast.expr, frame:FrameType,
+                        bare_head:Optional[object])->bool:
+    """True when the last `with` item is `kernel(...)` or the bare `kernel` object.
+
+    A call needs no identity check: only the block head's own `__enter__` reaches capture,
+    and it raises before a call to anything else could. A bare name is matched by identity
+    against the entering object, so an alias (`with inline, k:`) still works.
+    """
+    if isinstance(node, ast.Call):
+        return True
+    if bare_head is None or not isinstance(node, ast.Name):
+        return False
+    value:object = frame.f_locals.get(node.id, frame.f_globals.get(node.id))
+    return value is bare_head
+
+
+def _find_with(frame:FrameType, inline_object:object,
+               bare_head:Optional[object]=None)->Tuple[ast.With, List[str], str]:
     """The `ast.With` node of the statement being entered, the file's lines, and its name.
 
     The line number is the identity: `frame.f_lineno` inside the manager's `__enter__` is
@@ -115,12 +132,12 @@ def _find_with(frame:FrameType, inline_object:object)->Tuple[ast.With, List[str]
         node for node in ast.walk(tree)
         if isinstance(node, ast.With)
         and node.lineno <= line <= (node.end_lineno or node.lineno)
-        and isinstance(node.items[-1].context_expr, ast.Call)
+        and _is_the_kernel_head(node.items[-1].context_expr, frame, bare_head)
         and _is_the_inline_object(node.items[0].context_expr, frame, inline_object)]
     if not candidates:
         raise SyntaxError(
-            "`kernel(...)` was entered as a context manager, which only an inline kernel "
-            "does: it must be the last item of `with inline, kernel(...):`")
+            "`kernel` was entered as a context manager, which only an inline kernel does: "
+            "it must be the last item of `with inline, kernel:` or `with inline, kernel(...):`")
     return max(candidates, key=lambda found: found.lineno), source_lines, filename
 
 
@@ -188,17 +205,19 @@ def captured_names(node:ast.With, frame:FrameType)->List[str]:
     return names
 
 
-def capture(spec:object, inline_object:object)->InlineBlock:
+def capture(spec:object, inline_object:object,
+            bare_head:Optional[object]=None)->InlineBlock:
     """Turn the caller's `with` statement into the block the launch will translate.
 
     Everything refused here is refused *before* translation, because the alternative is a
     translator message about syntax the user never believed they wrote. The refusals live in
-    `refusals.py`; the order below is the one their docstrings describe.
+    `refusals.py`; the order below is the one their docstrings describe. `bare_head` is the
+    `kernel` factory object when the head was the bare `kernel` name, and None for a call.
     """
     _refuse_a_block_inside_a_kernel_body()
     _refuse_a_domain_option(spec)
     frame:FrameType = _caller_frame()
-    node, _source, filename = _find_with(frame, inline_object)
+    node, _source, filename = _find_with(frame, inline_object, bare_head)
     _refuse_an_as_target(node)
     _refuse_a_one_line_body(node)
     _refuse_a_top_level_jump(node)

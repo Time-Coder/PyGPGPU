@@ -71,6 +71,32 @@ def test_kernel_still_returns_a_decorator_factory()->None:
     _close(out, data + 1.0)
 
 
+def test_a_bare_kernel_head_is_an_empty_call(backend, monkeypatch)->None:
+    """`with inline, kernel:` is the block head with no options."""
+    from pygpgpu import config
+
+    monkeypatch.setattr(config, "default_device", backend)
+    a:np.ndarray = np.arange(8, dtype=np.float32)
+    out:np.ndarray = np.zeros(8, dtype=np.float32)
+    with inline, kernel:
+        for i in range(out.shape[0]):
+            out[i] = a[i] * 2.0 + 1.0
+    _close(out, a * 2.0 + 1.0)
+
+
+def test_a_bare_kernel_head_matches_an_alias_by_identity(backend, monkeypatch)->None:
+    """The capture matches the object the name resolves to, not the spelling `kernel`."""
+    from pygpgpu import config, kernel as k
+
+    monkeypatch.setattr(config, "default_device", backend)
+    a:np.ndarray = np.arange(4, dtype=np.float32)
+    out:np.ndarray = np.zeros(4, dtype=np.float32)
+    with inline, k:
+        for i in range(out.shape[0]):
+            out[i] = a[i] + 3.0
+    _close(out, a + 3.0)
+
+
 # ---------------------------------------------------------------------------
 # The launch itself
 # ---------------------------------------------------------------------------

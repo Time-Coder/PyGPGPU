@@ -112,8 +112,6 @@ Python >= 3.7。GPU 运行时按需自备——任一即可:
 
 `@kernel` 未指定后端时, 按 **cuda -> hip -> metal -> opencl** 顺序探测, 取第一个枚举到设备的后端 —— **macOS 上例外**: Metal 排在最前 (`metal -> cuda -> hip -> opencl`)。Apple 机器没有 CUDA/HIP 运行时, macOS 自带的 OpenCL 又已废弃, 所以原生后端才是 Mac 应该最先找到的。
 
-每个后端都用 tree-sitter 语法读取源码, 通过依赖自动安装: `tree-sitter-opencl`、`tree-sitter-cuda37`, 以及 [tree-sitter-metal](https://github.com/Time-Coder/tree-sitter-metal)(本项目自己的发行版 —— PyPI 上没有可用的 MSL 语法)。它们都按 CPython 3.7 也能加载的 tree-sitter ABI 构建, 因此同一份安装从 3.7 一直到当前版本都可用。
-
 ## 导入 pygpgpu 会改变什么
 
 `import pygpgpu` 有两个刻意的、进程级的效果。它们都是这个包的设计所必需的；也都值得在使用前了解。
@@ -248,7 +246,7 @@ a = np.arange(1024, dtype=np.float32)
 b = np.arange(1024, dtype=np.float32) * 2.0
 out = np.zeros(1024, dtype=np.float32)
 
-with inline, kernel(default_device="cuda"):
+with inline, kernel(device="cuda"):
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0 + b[i]
 
@@ -259,7 +257,7 @@ with inline, kernel(default_device="cuda"):
 
 ```python
 factor = 2.5
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * factor          # `factor` 和 `a` 被捕获; 不用写参数
 
@@ -268,12 +266,12 @@ class Layer:
         self.bias = bias
 
     def apply(self, x, out):
-        with inline, kernel():
+        with inline, kernel:
             for i in range(out.shape[0]):
                 out[i] = x[i] + self.bias   # `self` 作为接收者结构体传输
 ```
 
-**头部只带选项, 拼写与装饰器一致。** `default_device=`(别名 `device=`)、`int=`、`float=` 的含义与 `@kernel` 上完全相同; `blocks_per_grid=` / `threads_per_block=` 从头部直接给出 work size, 用的就是中括号那套 `(blocks, threads)` 拼写:
+**只有需要选项时才写头部。** 不需要任何选项时直接写成 `with inline, kernel:`; 空调用 `with inline, kernel():` 与它完全等价。带选项时, `device=`、`int=`、`float=` 的含义与 `@kernel` 上完全相同; `blocks_per_grid=` / `threads_per_block=` 从头部直接给出 work size, 用的就是中括号那套 `(blocks, threads)` 拼写:
 
 ```python
 with inline, kernel(blocks_per_grid=8, threads_per_block=128):
@@ -285,7 +283,7 @@ with inline, kernel(blocks_per_grid=8, threads_per_block=128):
 
 ```python
 # 块的迭代域: 循环上界就是 work size
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0
 ```
@@ -293,7 +291,7 @@ with inline, kernel():
 **块里的 `return` 会被拒绝。** 块在 `with` 语句退出时作为设备发射运行, 而 CPython 没有任何办法让 `with` 使外层函数 return——按普通 python 阅读同一段代码, 这条 `return` 会从外层函数返回, 所以一条语句会读出两种意思。答案通过函数体写出的东西到达你的帧:
 
 ```python
-with inline, kernel():
+with inline, kernel:
     for i in range(out.shape[0]):
         out[i] = a[i] * 2.0
     answer[0] = a[0]          # 数组元素、捕获对象的成员, 或模块 `global`
@@ -303,7 +301,7 @@ print(answer[0])              # 函数体写出的值
 
 要得到一个带返回值的发射, 写成 `@kernel` 函数调用——`with inline as result` 也一并被拒绝, 因为它绑定的 slot 正是原来承载 return 答案的地方。
 
-**`inline` 必须写在前面。** 压制函数体的方式是从头部抛出内部信号、由 `inline.__exit__` 捕获; 所以 `with kernel(...), inline:` 会在捕获者存在之前就进入头部——这种顺序会被拒绝并说明原因。只有 `with inline:` 也会被拒绝, 因为没有东西可发射。
+**`inline` 必须写在前面。** 压制函数体的方式是从头部抛出内部信号、由 `inline.__exit__` 捕获; 所以 `with kernel, inline:`(或 `with kernel(...), inline:`)会在捕获者存在之前就进入头部——这种顺序会被拒绝并说明原因。只有 `with inline:` 也会被拒绝, 因为没有东西可发射。
 
 **一个块在一个位置只编译一个 kernel。** 在循环里执行同一个块, 只翻译一次, 之后每次发射同一个 `PyKernel`, 与装饰过的 kernel 完全一样。
 
@@ -544,25 +542,12 @@ wp.launch(saxpy, dim=n, inputs=[x, y, out, 2.0])
 | 科学计算函数与 `device_function` | [16](examples/16_scientific_math.py) |
 | Metal 后端 | [17](examples/17_metal_backend.py)、[18](examples/18_metal_device_check.py) |
 
-`@kernel` 和 `@graph` 函数体支持哪些写法、哪些会被拒绝及原因、唯一一处按设计不同于 python 的行为, 以及经过验证不会静默出错的写法清单, 见 [docs/kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md)(英文)。
-
-[docs/](docs/) 下的设计/实现笔记各深入一个方面:
-
-| 文档 | 主题 |
-|---|---|
-| [kernel-and-graph-reference.md](docs/kernel-and-graph-reference.md) | `@kernel`/`@graph` 函数体能写什么、拒绝什么、唯一的平台限制、已验证可用清单 |
-| [generated-source.md](docs/generated-source.md) | 生成 C 代码的布局: 文件位置、include、命名哈希、源摘要失效、空行规则 |
-| [inline-kernel-notes.md](docs/inline-kernel-notes.md) | `with inline, kernel(...)` 内联块: 机制、拒绝项与模块划分 |
-| [autodiff-plan.md](docs/autodiff-plan.md) | 自动微分: 设计理由、已落地里程碑与 API 决策 |
-| [genvec-unification-notes.md](docs/genvec-unification-notes.md) | 与 pygf 的向量基类统一: 前后对照评审记录 |
-
 ## 第三方组件
 
-本包原样携带三类第三方材料，各自遵循其原有许可；[NOTICE](NOTICE) 列出了全部明细：
+本包原样携带两类第三方材料，各自遵循其原有许可；[NOTICE](NOTICE) 列出了全部明细：
 
 - **内置的 C 预处理器**（[pygpgpu/cparser/pcpp/](pygpgpu/cparser/pcpp/)）——Niall Douglas 与 David Beazley 的 pcpp，其 BSD 风格许可证随目录一同发布；
-- **厂商运行时头文件**（`pygpgpu/cuda/driver/include/`、`pygpgpu/opencl/driver/include/`）——NVIDIA CUDA 与 Khronos OpenCL 的 SDK 头文件，原样复制以便在未安装 SDK 的机器上构建 ctypes 层；
-- **tree-sitter 语法**——`tree-sitter-opencl`、`tree-sitter-cuda37` 与 `tree-sitter-metal` 作为依赖按各自许可安装（`tree-sitter-metal` 是本项目自行发布的 MSL 语法分发版）。
+- **厂商运行时头文件**（`pygpgpu/cuda/driver/include/`、`pygpgpu/opencl/driver/include/`）——NVIDIA CUDA 与 Khronos OpenCL 的 SDK 头文件，原样复制以便在未安装 SDK 的机器上构建 ctypes 层。
 
 ## 许可证
 

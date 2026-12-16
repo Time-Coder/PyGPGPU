@@ -26,7 +26,7 @@ def element_wise(backend:str)->None:
     b = np.arange(8, dtype=np.float32) * 2.0
     out = np.zeros(8, dtype=np.float32)
 
-    with inline, kernel(default_device=backend):
+    with inline, kernel(device=backend):
         for i in range(out.shape[0]):
             out[i] = a[i] * 2.0 + b[i]
 
@@ -40,7 +40,7 @@ def a_captured_scalar(backend:str)->None:
     out = np.zeros(4, dtype=np.float32)
     factor = 2.5
 
-    with inline, kernel(default_device=backend):
+    with inline, kernel(device=backend):
         for i in range(out.shape[0]):
             out[i] = a[i] * factor
 
@@ -54,7 +54,7 @@ def two_passes(backend:str)->None:
     mid = np.zeros(4, dtype=np.float32)
     out = np.zeros(4, dtype=np.float32)
 
-    with inline, kernel(default_device=backend):
+    with inline, kernel(device=backend):
         for i in range(mid.shape[0]):
             mid[i] = a[i] + 1.0
         for i in range(out.shape[0]):
@@ -71,7 +71,7 @@ def a_host_region(backend:str)->None:
     out = np.zeros(4, dtype=np.float32)
     flag = np.zeros(1, dtype=np.float32)
 
-    with inline, kernel(default_device=backend):
+    with inline, kernel(device=backend):
         width = a.shape[0]                     # host region, before the launch
         for i in range(out.shape[0]):
             out[i] = a[i] + width
@@ -91,7 +91,7 @@ def working_size(backend:str)->None:
     a = np.arange(8, dtype=np.float32)
     out = np.zeros(8, dtype=np.float32)
 
-    with inline, kernel(default_device=backend, blocks_per_grid=2, threads_per_block=4):
+    with inline, kernel(device=backend, blocks_per_grid=2, threads_per_block=4):
         for i in range(out.shape[0]):
             out[i] = a[i] + 1.0
 
@@ -107,7 +107,7 @@ def one_kernel_per_site(backend:str)->None:
     a = np.arange(4, dtype=np.float32)
     before = len(_SITES)
     for _ in range(3):
-        with inline, kernel(default_device=backend):
+        with inline, kernel(device=backend):
             for i in range(out.shape[0]):
                 out[i] = out[i] + a[i] + 1.0
     assert len(_SITES) == before + 1, (before, len(_SITES))
@@ -125,14 +125,14 @@ def refusals(backend:str)->None:
         print(f"  inline alone -> SyntaxError: {str(error).splitlines()[0]}")
 
     try:
-        with inline, kernel(default_device=backend, domain="out"):
+        with inline, kernel(device=backend, domain="out"):
             for i in range(out.shape[0]):
                 out[i] = 1.0
     except SyntaxError as error:
         print(f"  domain= on a block -> SyntaxError: {str(error).splitlines()[0]}")
 
     try:
-        with inline, kernel(default_device=backend):
+        with inline, kernel(device=backend):
             lane = get_global_id(0)
             if lane < out.shape[0]:
                 out[lane] = 1.0
@@ -140,7 +140,7 @@ def refusals(backend:str)->None:
         print(f"  gid-style body -> SyntaxError: {str(error).splitlines()[0]}")
 
     try:
-        with inline, kernel(default_device=backend):
+        with inline, kernel(device=backend):
             for i in range(out.shape[0]):
                 out[i] = 1.0
             return 42

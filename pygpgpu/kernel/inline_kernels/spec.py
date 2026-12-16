@@ -3,8 +3,8 @@
 
 Called with a function, it is the decorator (see `decorator/factory.py`). Called as the last
 item of `with inline, kernel(...):`, it is the **block head**: it carries the options and,
-when entered, captures the block. The two spellings share one callable, because the `with`
-line is written `kernel(...)` either way.
+when entered, captures the block. A bare `with inline, kernel:` head enters the `kernel`
+factory object directly and captures the same way with no options (see `decorator/factory.py`).
 
 What the head does *not* carry is the data. A `@kernel` body reads its values from its
 parameters, a closure cell or a module global; a block has no parameter list, so the values
@@ -118,9 +118,10 @@ class _KernelSpec:
 
     def __exit__(self, exc_type:object, exc:object,
                  traceback:object)->bool:
-        # Unreachable through the documented spelling: `inline` is entered first, so its
-        # `__exit__` catches the signal before this one unwinds. Reaching here means the
-        # order was written the other way round, which is the loud failure the message names.
+        # The context-manager protocol needs this method, and a checker needs it to accept
+        # `with inline, kernel(...):`. It never runs for a block: `__enter__` raises the
+        # signal, and a manager whose `__enter__` raised is never exited. The wrong order is
+        # refused by `site._find_with`, which finds no `with` headed by `inline`.
         raise SyntaxError(
             "`inline` must come first: write `with inline, kernel(...):`. Written the other "
             "way round (`with kernel(...), inline:`), the kernel head is entered before the "
