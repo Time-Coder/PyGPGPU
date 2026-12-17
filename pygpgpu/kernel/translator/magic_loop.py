@@ -299,10 +299,7 @@ class _MagicLoopMixin(_NdIndexMixin, _RangeDispatchMixin, _ElementDispatchMixin)
         # multi-dimensional head does.
         self.work_item_indices = [target]
         self._define(target, "int", loop.target)
-        if self._opencl_syntax:
-            self._emit(f"const int {target} = get_global_id(0);")
-        else:
-            self._emit(f"const int {target} = (int)(blockIdx.x * blockDim.x + threadIdx.x);")
+        self._emit(f"const int {target} = {self._work_item_id()};")
         self._emit(f"if ({target} >= {gid_bound})")
         self._emit("{")
         self._emit("    return;")

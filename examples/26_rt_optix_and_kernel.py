@@ -1,15 +1,10 @@
 """Trace many rays through a scene on the RT cores with a ``@kernel`` body.
 
-Two spellings reach the RT cores, and the difference between them is the point of this
-example:
-
-* ``scene_trace`` below is a ``@kernel``: the `trace` builtin walks the scene's triangles
-  inside the work item. It runs on every backend (CUDA, HIP, OpenCL, Metal) and needs no
-  OptiX, and its cost is linear in the triangle count.
-* ``rt.trace_optix`` builds a BVH once and lets the RT cores traverse it. It is what a
-  renderer's inner loop wants on a large scene, at the cost of depending on OptiX.
-
-Both answer the same ``rt.Hit`` records, which is why the script prints them side by side.
+``scene_trace`` below is a ``@kernel`` whose body calls ``trace``. On CUDA with OptiX
+usable the compiler lowers the body to an OptiX raygen program and its ``trace`` calls run
+on the RT cores through ``optixTrace``; without OptiX (or on a backend without a raygen
+lowering) the same kernel falls back to the linear device traversal, whose cost is linear
+in the triangle count. The call site and the ``Hit`` fields are identical either way.
 
 Run it::
 
@@ -22,8 +17,6 @@ import time
 import numpy as np
 
 from pygpgpu import float3, kernel, rt, trace
-
-from pygpgpu.rt import optix_trace
 
 
 @kernel
@@ -50,14 +43,12 @@ def main() -> None:
     scene = _scene(64)
     rays = 20_000
     generator = np.random.default_rng(0)
-    flat = np.stack([
-        np.stack([generator.uniform(-5, 5, rays),
-                  generator.uniform(-5, 5, rays),
-                  np.full(rays, 6.0)], axis=1).astype(np.float32),
-        np.tile(np.array([[0.0, 0.0, -1.0]], np.float32), (rays, 1)),
-    ], axis=1)
-    origins_flat = flat[:, 0]
-    directions_flat = flat[:, 1]
+    origins_flat = np.stack([
+        generator.uniform(-5, 5, rays),
+        generator.uniform(-5, 5, rays),
+        np.full(rays, 6.0),
+    ], axis=1).astype(np.float32)
+    directions_flat = np.tile(np.array([[0.0, 0.0, -1.0]], np.float32), (rays, 1))
 
     origins = np.zeros(rays, dtype=float3)
     directions = np.zeros(rays, dtype=float3)
@@ -70,23 +61,9 @@ def main() -> None:
     start = time.perf_counter()
     scene_trace["cuda"](out, scene, origins, directions)
     kernel_seconds = time.perf_counter() - start
-    print(f"@kernel trace:   {kernel_seconds * 1000:7.1f} ms  "
-          f"{rays / kernel_seconds / 1e6:6.2f} Mray/s")
-
-    usable, reason = optix_trace.available()
-    if not usable:
-        print(f"rt.trace_optix:  unavailable ({reason})")
-        return
-    records = optix_trace.trace_optix(scene, origins_flat, directions_flat)   # build once
-    start = time.perf_counter()
-    records = optix_trace.trace_optix(scene, origins_flat, directions_flat)
-    optix_seconds = time.perf_counter() - start
-    print(f"rt.trace_optix:  {optix_seconds * 1000:7.1f} ms  "
-          f"{rays / optix_seconds / 1e6:6.2f} Mray/s")
-
-    kernel_hits = out >= 0.0
-    optix_hits = records["hit"] > 0.0
-    print(f"hit agreement:   {float(np.mean(kernel_hits == optix_hits)):.4f}")
+    hits = int(np.count_nonzero(out >= 0.0))
+    print(f"@kernel trace: {kernel_seconds * 1000:7.1f} ms  "
+          f"{rays / kernel_seconds / 1e6:6.2f} Mray/s  hits={hits}/{rays}")
 
 
 if __name__ == "__main__":

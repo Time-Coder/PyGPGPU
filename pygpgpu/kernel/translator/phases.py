@@ -183,7 +183,14 @@ class _PhasesMixin:
                 host_creation_values=self.host_creation_values,
                 host_region_values=self.host_region_values,
                 host_executed_lines=sorted(self.host_statement_lines),
-                type_map=self.type_map)
+                type_map=self.type_map,
+                argument_values=list(self.argument_values),
+                object_array_members=dict(self.object_array_members),
+                argument_names=(list(self.argument_names) if self.argument_names else None),
+                optix=self._optix_syntax,
+                optix_scene_names=self._optix_scene_names,
+                optix_callable_entries=self._optix_callable_entries,
+                optix_callable_slots=self._optix_callable_slots)
             # The tree is the same function, so the phase is visited by transplanting its
             # statements onto the phase translator's own tree.
             phase.tree.body = body

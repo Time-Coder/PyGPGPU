@@ -72,8 +72,7 @@ class _RangeDispatchMixin:
             # is a translation error at the statement.
             self._error("range() arg 3 must not be zero", step)
         target:str = loop.target.id
-        gid:str = ("get_global_id(0)" if self._opencl_syntax
-                   else "(int)(blockIdx.x * blockDim.x + threadIdx.x)")
+        gid:str = self._work_item_id()
         start_code:str = "0" if start is None else self._visit_expression(start)[0]
         stop_code:str = self._visit_expression(stop)[0]
         step_code:str = "1" if step is None else self._visit_expression(step)[0]

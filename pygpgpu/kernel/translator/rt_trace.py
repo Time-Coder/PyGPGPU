@@ -14,14 +14,14 @@ name can be traced, and the four arrays were named after it.
 from __future__ import annotations
 
 import ast
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from .. import structs
 from ..device_builtins import rt as rt_codegen
 from ..device_builtins.rt import TRACE_BUILTINS
 from .notation import Translated
 from .predicates import is_vec
-from ..device_builtins.rt import scene_parameter_names
+from ..device_builtins.rt import scene_handle_parameter_name, scene_parameter_names
 
 
 def _hit_struct() -> str:
@@ -34,40 +34,253 @@ def _hit_struct() -> str:
 class _RtTraceMixin:
     """The emitter for the two ray-tracing builtins, composed into ``FunctionTranslator``.
 
-    The traversal is the linear loop ``device_builtins/rt`` writes: correct on every CUDA
-    device, and the reference the interpreter compares against. The RT-core path is
-    ``rt.trace_optix``, a host API rather than a kernel builtin -- see ``rt/optix_trace.py``
-    for why (an OptiX raygen program cannot be an ordinary kernel, so the two do not share a
-    launch).
+    The default traversal is the linear loop ``device_builtins/rt`` writes: correct on
+    every CUDA device, and the reference the interpreter compares against. When the body
+    is compiled a second time as an OptiX raygen program (``optix=True``), the call lowers
+    to ``optixTrace`` instead; see ``pygpgpu/rt/optix_codegen.py``.
     """
+
+    def _scene_parameter_name(self, name: str) -> Optional[str]:
+        """The scene parameter ``name`` names, when the four flattened arrays are present."""
+        if not name.isidentifier():
+            return None
+        vertices, indices, instances, count = scene_parameter_names(name)
+        declared = {parameter for parameter, _type in self.params}
+        if all(parameter in declared for parameter in (vertices, indices, instances, count)):
+            return name
+        return None
+
+    def _visit_scene_method_trace(self, node: ast.Call) -> Optional[Translated]:
+        """``scene.trace(...)`` / ``scene.trace_any(...)`` as sugar for the builtins.
+
+        The Scene parameter is flattened to four device arrays before translation, so the
+        receiver is recognized by the four array names it produced rather than by a device
+        Scene value. Both positional and the builtin's keyword arguments are accepted, and
+        ``scene.trace(ray)`` accepts a single :class:`rt.Ray` value.
+        """
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+            return None
+        name = func.attr
+        if name not in TRACE_BUILTINS:
+            return None
+        scene = self._scene_parameter_name(func.value.id)
+        if scene is None:
+            return None
+        names = ("origin", "direction", "tmin", "tmax")
+        if len(node.args) > len(names):
+            self._error(
+                f"scene.{name}(origin, direction[, tmin[, tmax]]) or scene.{name}(ray) "
+                f"takes at most 4 arguments, got {len(node.args)}", node)
+        supplied: List[Optional[ast.expr]] = [None, None, None, None]
+        for position, argument in enumerate(node.args):
+            supplied[position] = argument
+        for keyword in node.keywords:
+            if keyword.arg is None:
+                self._error(f"scene.{name}() does not accept **kwargs", node)
+            if keyword.arg not in names:
+                self._error(
+                    f"scene.{name}() got an unexpected keyword argument '{keyword.arg}'",
+                    node)
+            position = names.index(keyword.arg)
+            if supplied[position] is not None:
+                self._error(
+                    f"scene.{name}() got multiple values for argument '{keyword.arg}'",
+                    node)
+            supplied[position] = keyword.value
+        origin_node = supplied[0]
+        direction_node = supplied[1]
+        if origin_node is None:
+            self._error(f"scene.{name}() requires a ray, or origin and direction", node)
+        origin_value = self._visit_expression(origin_node)
+        if self._ray_access(origin_value[1]) is not None:
+            translated: List[Translated] = [(scene, "scene"), origin_value]
+            if direction_node is not None:
+                translated.append(self._visit_expression(direction_node))
+            if supplied[2] is not None:
+                translated.append(self._visit_expression(supplied[2]))
+            if supplied[3] is not None:
+                translated.append(self._visit_expression(supplied[3]))
+            return self._emit_trace_builtin(name, translated, node)
+        if direction_node is None:
+            self._error(
+                f"scene.{name}() requires origin and direction, or a single Ray", node)
+        translated = [
+            (scene, "scene"),
+            origin_value,
+            self._visit_expression(direction_node),
+        ]
+        tmin_node = supplied[2]
+        tmax_node = supplied[3]
+        if tmin_node is not None:
+            translated.append(self._visit_expression(tmin_node))
+        elif tmax_node is not None:
+            # Keep tmax in its positional slot while using the builtin's own tmin default.
+            translated.append(("1e-3f", "float"))
+        if tmax_node is not None:
+            translated.append(self._visit_expression(tmax_node))
+        return self._emit_trace_builtin(name, translated, node)
+
+    def _ray_access(self, t: object) -> Optional[str]:
+        """The member-access prefix for a ``Ray`` record value or pointer, or None."""
+        from ...rt.hit import ray_dtype  # noqa: PLC0415 (import cycle)
+        from .predicates import is_ptr  # noqa: PLC0415 (sibling helper)
+
+        if isinstance(t, tuple) and is_ptr(t):
+            dtype = structs.dtype_for(t[1]) if isinstance(t[1], str) else None
+            return "->" if dtype == ray_dtype() else None
+        if isinstance(t, str):
+            dtype = structs.dtype_for(t)
+            return "." if dtype == ray_dtype() else None
+        return None
 
     def _emit_trace_builtin(self, name: str, args: List[Translated],
                             node: ast.Call) -> Translated:
-        """``trace(scene, origin, direction[, tmin[, tmax]])`` or its ``trace_any`` twin."""
-        if self.launch_backend != "cuda":
+        """``trace(scene, ray)`` or ``trace(scene, origin, direction[, tmin[, tmax]])``."""
+        self.uses_trace = True
+        if self.launch_backend not in ("cuda", "hip", "metal"):
             self._error(
                 f"gpu.{name}() has no {self.launch_backend} implementation: ray tracing is "
-                f"available on the CUDA backend, and on the python backend as a serial "
-                f"oracle. The traversal is emitted per backend and only the CUDA one exists "
-                f"so far", node)
-        if not 3 <= len(args) <= 5:
+                f"available on the CUDA backend (OptiX or linear), the HIP backend (HIP RT), "
+                f"the Metal backend (Metal Ray Tracing), and on the python backend as a "
+                f"serial oracle; the traversal is emitted per backend and only those "
+                f"implementations exist so far", node)
+        if not args:
             self._error(
-                f"gpu.{name}(scene, origin, direction[, tmin[, tmax]]) takes 3 to 5 "
-                f"arguments, got {len(args)}", node)
+                f"gpu.{name}() needs a scene and a ray: trace(scene, ray) or "
+                f"trace(scene, origin, direction)", node)
         scene = _scene_name(args[0][0] if isinstance(args[0], tuple) else str(args[0]))
         if scene is None:
             self._error(
                 f"gpu.{name}()'s first argument must be an rt.Scene kernel parameter named "
                 f"directly", node)
-        origin = self._ray_components(args[1], "origin", name, node)
-        direction = self._ray_components(args[2], "direction", name, node)
-        tmin_code: str = args[3][0] if len(args) > 3 else "1e-3f"
-        tmax_code: str = args[4][0] if len(args) > 4 else "3.402823466e+38f"
-
+        if len(args) >= 2:
+            access: Optional[str] = self._ray_access(args[1][1])
+            if access is not None:
+                if len(args) != 2:
+                    self._error(
+                        f"gpu.{name}(scene, ray) takes exactly 2 arguments: a Ray carries "
+                        f"its own origin, direction, tmin and tmax. Use the origin/direction "
+                        f"shorthand when you want an explicit window", node)
+                ray_code: str = args[1][0]
+                ray_prefix: str = f"({ray_code}){access}"
+                origin = (f"{ray_prefix}origin.x", f"{ray_prefix}origin.y",
+                          f"{ray_prefix}origin.z")
+                direction = (f"{ray_prefix}direction.x", f"{ray_prefix}direction.y",
+                             f"{ray_prefix}direction.z")
+                tmin_code = f"{ray_prefix}tmin"
+                tmax_code = f"{ray_prefix}tmax"
+            else:
+                if not 3 <= len(args) <= 5:
+                    self._error(
+                        f"gpu.{name}(scene, origin, direction[, tmin[, tmax]]) takes 3 to 5 "
+                        f"arguments, or a single Ray as gpu.{name}(scene, ray); got "
+                        f"{len(args)}", node)
+                origin = self._ray_components(args[1], "origin", name, node)
+                direction = self._ray_components(args[2], "direction", name, node)
+                tmin_code = args[3][0] if len(args) > 3 else "1e-3f"
+                tmax_code = args[4][0] if len(args) > 4 else "3.402823466e+38f"
+        else:
+            self._error(
+                f"gpu.{name}() needs a ray: pass trace(scene, ray) or "
+                f"trace(scene, origin, direction)", node)
         record_type = _hit_struct()
         self._declare_hit_record()
+        if self._optix_syntax:
+            return self._emit_optix_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, record_type, node)
+        if self.launch_backend == "hip":
+            return self._emit_hiprt_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, record_type, node)
+        if self.launch_backend == "metal":
+            return self._emit_metal_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, record_type, node)
         return self._emit_linear_trace(name, scene, origin, direction, tmin_code, tmax_code,
                                        record_type, node)
+
+    def _emit_optix_trace(self, name: str, scene: str, origin, direction, tmin_code: str,
+                          tmax_code: str, record_type: str, node: ast.Call) -> Translated:
+        """The same call lowered to ``optixTrace`` inside the generated raygen program."""
+        from ...rt import optix_codegen  # noqa: PLC0415 (rt imports kernel lazily)
+
+        vertices, indices, instances, count = scene_parameter_names(scene)
+        for parameter in (vertices, indices, instances, count):
+            if parameter not in {declared for declared, _t in self.params}:
+                self._error(
+                    f"gpu.{name}() traces '{scene}', but this launch did not bind the "
+                    f"scene's arrays to the kernel", node)
+        local = f"_rt_hit_optix_{self._next_temp()}"
+        self._hoist_declaration(local, record_type, zero=None)
+        scene_index = (self._optix_scene_names.index(scene)
+                       if scene in self._optix_scene_names else 0)
+        handle_code:str = self._optix_scene_handle_params.get(scene) or \
+            optix_codegen.scene_handle_local(scene_index)
+        call = optix_codegen.trace_call(
+            handle_code, instances,
+            origin, direction, f"({tmin_code})", f"({tmax_code})", record=local,
+            sbt_offset=str(scene_index))
+        if name == "trace_any":
+            return f"(({call}).hit != 0.0f)", "bool"
+        return call, record_type
+
+    def _emit_hiprt_trace(self, name: str, scene: str,
+                          origin, direction, tmin_code: str, tmax_code: str,
+                          record_type: str, node: ast.Call) -> Translated:
+        """The same call lowered to HIP RT inside an ordinary HIP kernel."""
+        vertices, indices, instances, count = scene_parameter_names(scene)
+        handle_name: str = (self._optix_scene_handle_params.get(scene)
+                            or scene_handle_parameter_name(scene))
+        declared = {parameter for parameter, _t in self.params}
+        for parameter in (vertices, indices, instances, count, handle_name):
+            if parameter not in declared:
+                self._error(
+                    f"gpu.{name}() traces '{scene}', but this launch did not bind the "
+                    f"scene's arrays and handle to the kernel", node)
+        self._emit_hiprt_trace_helper()
+        local = f"_rt_hit_hiprt_{self._next_temp()}"
+        self._hoist_declaration(local, record_type, zero=None)
+        call = rt_codegen.hiprt_trace_call(
+            handle_name, instances, origin, direction, f"({tmin_code})", f"({tmax_code})",
+            any_hit=(name == "trace_any"), record=local)
+        if name == "trace_any":
+            return f"(({call}).hit != 0.0f)", "bool"
+        return call, record_type
+
+    def _emit_hiprt_trace_helper(self) -> None:
+        """Declare the HIP RT traversal helper once per translation unit."""
+        source = rt_codegen.hiprt_trace_source()
+        if source not in self.device_helpers:
+            self.device_helpers.append(source)
+
+    def _emit_metal_trace(self, name: str, scene: str,
+                          origin, direction, tmin_code: str, tmax_code: str,
+                          record_type: str, node: ast.Call) -> Translated:
+        """The same call lowered to Metal Ray Tracing inside an MSL compute kernel."""
+        vertices, indices, instances, count = scene_parameter_names(scene)
+        handle_name: str = (self._optix_scene_handle_params.get(scene)
+                            or scene_handle_parameter_name(scene))
+        declared = {parameter for parameter, _t in self.params}
+        for parameter in (vertices, indices, instances, count, handle_name):
+            if parameter not in declared:
+                self._error(
+                    f"gpu.{name}() traces '{scene}', but this launch did not bind the "
+                    f"scene's arrays and handle to the kernel", node)
+        self._emit_metal_trace_helper()
+        local = f"_rt_hit_metal_{self._next_temp()}"
+        self._hoist_declaration(local, record_type, zero=None)
+        call = rt_codegen.metal_trace_call(
+            handle_name, vertices, instances, count, origin, direction,
+            f"({tmin_code})", f"({tmax_code})", any_hit=(name == "trace_any"),
+            record=local)
+        if name == "trace_any":
+            return f"(({call}).hit != 0.0f)", "bool"
+        return call, record_type
+
+    def _emit_metal_trace_helper(self) -> None:
+        """Declare the Metal Ray Tracing helper once per translation unit."""
+        source = rt_codegen.metal_trace_source()
+        if source not in self.device_helpers:
+            self.device_helpers.append(source)
 
     def _emit_linear_trace(self, name: str, scene: str, origin, direction, tmin_code: str,
                            tmax_code: str, record_type: str, node: ast.Call) -> Translated:

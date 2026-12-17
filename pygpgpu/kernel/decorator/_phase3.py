@@ -333,6 +333,10 @@ class _RunLaunchMixin:
                 # so the chain is driven by the backend's futures, not by a waiting
                 # thread (see _phase_async).
                 return self._launch_phases_async(plan, args, instance)
+            if self._optix_plan_enabled(plan) and self._optix_supported(plan):
+                # The OptiX raygen launch on a worker; its completion settles the future,
+                # and the host tail runs there exactly as the CUDA stream callback does.
+                return self._launch_optix_async(plan, args, instance)
             plan.bound_async = (plan.active_kernels[0][plan.phase_geometry]
                            if plan.phase_geometry is not None else plan.active_kernels[0])
             plan.future:object = plan.bound_async.launch(*plan.launch_args)
@@ -367,6 +371,13 @@ class _RunLaunchMixin:
                 plan.outer_writable, plan.return_state, plan.returns, plan.full, plan.created,
                 object_binding=plan.object_binding, print_drain=plan.print_drain)
         for plan.position, plan.phase_kernel in enumerate(plan.active_kernels):
+            if plan.position == 0 and len(plan.active_kernels) == 1 \
+                    and not plan.zero_work \
+                    and self._optix_plan_enabled(plan) and self._optix_supported(plan):
+                # The single-phase raygen path; when its arguments cannot be packed
+                # the ordinary CUDA kernel below runs.
+                self._launch_optix(plan)
+                break
             if plan.zero_work:
                 # A zero-length domain launches nothing (K-12): the host tail
                 # below runs, and nothing on the device was there to run.
@@ -414,15 +425,19 @@ class _RunLaunchMixin:
                     and plan.phase_created_names == list(plan.created)
                     and plan.phase_names == plan.first_names
                     and not plan.written_parameters):
-                plan.bound_kernel(*plan.launch_args)
-                self._drain_metal_print(plan, plan.position)
+                plan.phase_launch_values:List[object] = list(plan.launch_args)
             else:
                 plan.phase_launch_args:List[object] = self._build_phase_args(
                     plan, plan.phase_shapes, plan.phase_created_names, plan.position,
                     plan.phase_claims[plan.position]
                     if plan.position < len(plan.phase_claims) else True)
-                plan.bound_kernel(*plan.phase_launch_args)
-                self._drain_metal_print(plan, plan.position)
+                plan.phase_launch_values = list(plan.phase_launch_args)
+            if not plan.zero_work and self._optix_plan_enabled(plan) \
+                    and self._optix_supported(plan, plan.position, plan.phase_launch_values):
+                self._launch_optix(plan, plan.position, plan.phase_launch_values)
+            else:
+                plan.bound_kernel(*plan.phase_launch_values)
+            self._drain_metal_print(plan, plan.position)
         # The statements after the last loop are python: they run once, on the host, now that
         # every work item has finished -- the same moment python would run them.
         # A raise recorded by a work item is checked *before* the host tail: the tail is the

@@ -18,7 +18,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..structs import dtype_for as structs_dtype_for
 from .notation import PTR, Translated
-from .predicates import infer_ctype, is_ptr
+from .predicates import infer_ctype, is_ptr, is_scene
 from .vectors import is_vec
 
 
@@ -101,7 +101,34 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
             # made this call refuse with "changes address space of pointer" (K-22's
             # other half) -- the space follows the VALUE, not the type.
             private_value_slots.add(index)
-    call_codes:List[str] = [c for c, _ in args]
+    call_codes:List[str] = []
+    expanded_codes:int = 0
+    for argument_code, argument_type in args:
+        if is_scene(argument_type):
+            from ..device_builtins.rt import (
+                scene_parameter_names,
+            )
+            scene_name:str = (argument_type[1]
+                              if isinstance(argument_type, tuple)
+                              and len(argument_type) > 1
+                              and isinstance(argument_type[1], str) else "")
+            if not scene_name:
+                raise SyntaxError("a scene argument needs its kernel parameter name")
+            names = scene_parameter_names(scene_name)
+            call_codes.extend(names)
+            handle_code:Optional[str] = caller._optix_scene_handle_params.get(scene_name)
+            if handle_code is None:
+                if caller._optix_syntax:
+                    from ...rt import optix_codegen  # noqa: PLC0415
+                    scene_index = (caller._optix_scene_names.index(scene_name)
+                                   if scene_name in caller._optix_scene_names else 0)
+                    handle_code = optix_codegen.scene_handle_local(scene_index)
+                else:
+                    handle_code = "((unsigned long long)0)"
+            call_codes.append(handle_code)
+            expanded_codes += len(names)
+        else:
+            call_codes.append(argument_code)
     # The receiver is a method's first parameter, exactly as in the signature the
     # callee builds (see FunctionTranslator.__init__), so it is passed first. The
     # array attributes come after the caller's arguments, as their own parameters.
@@ -139,7 +166,7 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
     supplied:int = len(args) + declared_head
     _bind_omitted_defaults(name, raw_func, args, call_codes, param_types, node,
                            caller.type_map, supplied_count=supplied,
-                           code_head=supplied)
+                           code_head=supplied + expanded_codes)
     # Map the by-address VALUE slots onto the callee's own parameter names, which is what
     # its signature declares (see `FunctionTranslator.private_pointer_params`). The callee's
     # declared parameters line up with the slots after the leading skips and the receiver.

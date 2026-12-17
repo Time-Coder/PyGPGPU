@@ -91,7 +91,13 @@ class _PhaseAsyncMixin:
                 phase_kernel: object = plan.active_kernels[position]
                 bound = (phase_kernel[plan.phase_geometry]
                          if plan.phase_geometry is not None else phase_kernel)
-                inner: object = bound.launch(*phase_args)
+                if self._optix_plan_enabled(plan) \
+                        and self._optix_supported(plan, position, phase_args):
+                    self._launch_optix(plan, position, phase_args)
+                    inner: object = Future()
+                    inner.set_result(None)
+                else:
+                    inner = bound.launch(*phase_args)
             except BaseException as error:  # noqa: BLE001
                 settle_error(error)
                 return

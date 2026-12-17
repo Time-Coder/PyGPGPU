@@ -280,13 +280,16 @@ class ObjC:
         return ObjC.describe(text) if text else ""
 
     @staticmethod
-    def struct_result(obj:int, sel_name:str, fields:int)->tuple:
+    def struct_result(obj:int, sel_name:str, fields:int,
+                      argtypes:tuple = (), *args)->tuple:
         """Send a message returning an N-field NSUInteger struct (MTLSize, MTLOrigin).
 
         objc_msgSend's result type is set to a ctypes Structure built on the fly,
         which is what makes the call read the returned bytes correctly: a small
         struct travels in registers on arm64 and through the stret convention on
         x86_64, and ctypes picks the platform's convention from the declared type.
+        ``argtypes``/``args`` carry any arguments the method takes (for example
+        ``accelerationStructureSizesWithDescriptor:``).
         """
         field_names = [f"f{index}" for index in range(fields)]
         # `NSUInteger` fields are pointer-sized: `c_size_t`, never `c_ulong`, whose
@@ -300,7 +303,7 @@ class ObjC:
         # call's return convention.
         with ObjC._send_lock:
             msg.restype = struct_type
-            msg.argtypes = [c_void_p, c_void_p]
-            result = msg(obj, ObjC.sel(sel_name))
+            msg.argtypes = [c_void_p, c_void_p, *argtypes]
+            result = msg(obj, ObjC.sel(sel_name), *args)
         return tuple(getattr(result, name) for name in field_names)
 

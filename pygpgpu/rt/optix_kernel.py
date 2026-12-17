@@ -1,0 +1,268 @@
+"""Host side of a ``@kernel`` trace body lowered to an OptiX raygen program.
+
+The compiled entry carries the generated raygen source (its Params struct, the translated
+body and the closest-hit/miss programs). This module owns the launch: it compiles the
+program to OptiX IR once per source, builds/caches the pipeline and acceleration structures
+per scene revision, packs the kernel's launch arguments into the ``Params`` block, runs
+``optixLaunch`` and copies the written buffers home.
+
+A launch whose arguments the raygen cannot bind -- an ``np.void`` pointer, an empty scene,
+an unsupported field -- is rejected by :func:`supports_launch_reason` so the ordinary CUDA
+kernel runs as the fallback, with its reason recorded in ``launch_meta['optix_reason']``.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+import threading
+from typing import Dict, List, Optional, Sequence, Tuple, cast
+
+import numpy as np
+from typing_extensions import Protocol
+
+from . import optix_codegen
+from .optix_bind import (
+    bind_pointer,
+    scene_field_groups,
+    schema_from_meta,
+    set_scalar,
+    support_reason,
+)
+from .optix_kernel_params import _Schema, _Unsupported, can_lower
+from .optix_memory import _Allocations, _alloc, _free, _upload
+from .optix_tracer import OptixTracer
+from .reconcile import SceneState
+from .scene import Scene
+
+
+class _DeviceContext(Protocol):
+    id: object
+
+    def make_current(self) -> None: ...
+
+
+class _DeviceLike(Protocol):
+    default_context: _DeviceContext
+
+
+class _OptixPlan(Protocol):
+    launch_meta: Dict[str, object]
+    launch_args: List[object]
+    scene_arguments: object
+    device_obj: _DeviceLike
+    flat_items: int
+
+
+def program_source(header_lines: Sequence[str], helper_pieces: Sequence[str],
+                   declarations: Sequence[str], kernel_body: str,
+                   scene_count: int = 1) -> str:
+    """The complete OptiX program source for one compiled kernel entry."""
+    return optix_codegen.traced_program_source(
+        header_lines, helper_pieces, declarations, kernel_body, scene_count=scene_count)
+
+
+class _Entry:
+    __slots__ = ("tracer", "instances")
+
+    def __init__(self, tracer: OptixTracer, instances: List[int]) -> None:
+        self.tracer = tracer
+        self.instances = instances
+
+    def release(self) -> None:
+        self.tracer.release()
+        for address in self.instances:
+            _free(address)
+        self.instances = []
+
+
+_ENTRIES: Dict[Tuple[str, tuple, int, tuple], _Entry] = {}
+_ENTRY_LOCK = threading.RLock()
+_IR_CACHE: Dict[str, bytes] = {}
+_IR_LOCK = threading.Lock()
+
+
+def _ir_for(source: str, source_dir: str) -> bytes:
+    with _IR_LOCK:
+        cached = _IR_CACHE.get(source)
+        if cached is not None:
+            return cached
+        with tempfile.TemporaryDirectory(prefix="pygpgpu_optix_ir_") as scratch:
+            ir_path = os.path.join(scratch, "kernel.optixir")
+            optix_codegen.compile_to_optix_ir(
+                source, ir_path, include_dirs=[source_dir] if source_dir else None)
+            with open(ir_path, "rb") as handle:
+                data = handle.read()
+        _IR_CACHE[source] = data
+        return data
+
+
+def _context_handle(device_obj: _DeviceLike) -> int:
+    context = device_obj.default_context
+    context.make_current()
+    raw = getattr(context.id, "value", context.id)
+    return int(raw) if isinstance(raw, int) else 0
+
+
+def _release_stale(digest: str, context_handle: int, versions: tuple) -> None:
+    stale = [key for key in _ENTRIES
+             if key[0] == digest and key[2] == context_handle and key[1] != versions]
+    for key in stale:
+        entry = _ENTRIES.pop(key)
+        entry.release()
+
+
+def _scene_version(scene: Scene) -> tuple:
+    """What the cached OptiX pipeline for one scene depends on."""
+    state = SceneState.snapshot(scene.instances)
+    return (id(scene), state.structure, state.geometries, state.transforms)
+
+
+def _scenes_of(scene_arguments: object) -> List[Tuple[str, Scene]]:
+    if not isinstance(scene_arguments, list):
+        return []
+    scenes: List[Tuple[str, Scene]] = []
+    for entry in scene_arguments:
+        if not (isinstance(entry, tuple) and len(entry) == 2):
+            return []
+        name, scene = entry
+        if not isinstance(name, str) or not isinstance(scene, Scene):
+            return []
+        scenes.append((name, scene))
+    return scenes
+
+
+def _entry_for(source: str, source_dir: str, schema: _Schema,
+               scenes: List[Tuple[str, Scene]], device_obj: _DeviceLike,
+               callables: List[str]) -> _Entry:
+    context_handle = _context_handle(device_obj)
+    versions = tuple(_scene_version(scene) for _name, scene in scenes)
+    digest = hashlib.md5(source.encode("utf-8")).hexdigest()
+    key = (digest, versions, context_handle, tuple(callables))
+    with _ENTRY_LOCK:
+        entry = _ENTRIES.get(key)
+        if entry is not None:
+            return entry
+        _release_stale(digest, context_handle, versions)
+        ir = _ir_for(source, source_dir)
+        from ..kernel.decorator.rt_scene import flattened_arrays
+
+        scene_triangles: List[np.ndarray] = []
+        instance_tables: List[np.ndarray] = []
+        for _name, scene in scenes:
+            vertices, _indices, instances, _count = flattened_arrays(scene)
+            scene_triangles.append(vertices)
+            instance_tables.append(np.ascontiguousarray(instances, dtype=np.uint32))
+        tracer = OptixTracer(
+            source, None, launch_params_size=schema.size,
+            device_context=context_handle, ir=ir,
+            include_dirs=[source_dir] if source_dir else None,
+            scene_triangles=scene_triangles, callable_entries=callables)
+        instance_addresses: List[int] = []
+        try:
+            for table in instance_tables:
+                address = _alloc(int(table.nbytes))
+                instance_addresses.append(address)
+                _upload(address, table)
+        except BaseException:
+            tracer.release()
+            for address in instance_addresses:
+                _free(address)
+            raise
+        entry = _Entry(tracer, instance_addresses)
+        _ENTRIES[key] = entry
+        return entry
+
+
+def supports_launch_reason(plan: _OptixPlan, phase_index: int = 0,
+                           launch_args: Optional[Sequence[object]] = None) -> Tuple[bool, str]:
+    """Whether this call's values can be packed for the compiled OptiX raygen."""
+    meta = plan.launch_meta
+    if not isinstance(meta, dict):
+        return False, ""
+    values: Sequence[object] = plan.launch_args if launch_args is None else launch_args
+    return support_reason(meta, list(values), plan.scene_arguments, phase_index)
+
+
+def supports_launch(plan: _OptixPlan, phase_index: int = 0) -> bool:
+    """Whether this call's values can be packed for the compiled OptiX raygen."""
+    return supports_launch_reason(plan, phase_index)[0]
+
+
+def _schema_for_plan(meta: Dict[str, object], phase_index: int = 0) -> _Schema:
+    schema, error = schema_from_meta(meta, phase_index)
+    if schema is None:
+        raise _Unsupported(error or "the compiled entry has no OptiX Params schema")
+    return schema
+
+
+def _field_map(scene_names: List[str]) -> "tuple[set, dict]":
+    zero_fields: set = set()
+    instance_fields: Dict[str, int] = {}
+    for index, scene_name in enumerate(scene_names):
+        vertices, indices, instances, _count = scene_field_groups(scene_name)
+        zero_fields.add(vertices)
+        zero_fields.add(indices)
+        instance_fields[instances] = index
+    return zero_fields, instance_fields
+
+
+def launch(plan: _OptixPlan, phase_index: int = 0,
+           launch_args: Optional[Sequence[object]] = None) -> None:
+    """Run one trace kernel (or one pass of it) as an ``optixLaunch``."""
+    meta = plan.launch_meta
+    source = meta.get("optix_source")
+    phase_sources = meta.get("optix_phase_sources")
+    if isinstance(phase_sources, list) and phase_sources:
+        if phase_index >= len(phase_sources) or not isinstance(
+                phase_sources[phase_index], str):
+            raise RuntimeError(
+                f"the compiled entry has no OptiX program source for phase {phase_index}")
+        source = phase_sources[phase_index]
+    if not isinstance(source, str):
+        raise RuntimeError("the compiled entry has no OptiX program source")
+    schema = _schema_for_plan(meta, phase_index)
+    args = list(plan.launch_args if launch_args is None else launch_args)
+    scenes = _scenes_of(plan.scene_arguments)
+    if not scenes:
+        raise RuntimeError("the compiled entry has no OptiX scene argument")
+    scene_names = [name for name, _scene in scenes]
+    phase_flags = meta.get("optix_phase_pointer_flags")
+    raw_flags: object = meta.get("optix_pointer_flags") or {}
+    if isinstance(phase_flags, list) and phase_index < len(phase_flags):
+        raw_flags = phase_flags[phase_index]
+    pointer_flags = cast(Dict[str, Tuple[bool, bool]], raw_flags)
+    source_dir = str(meta.get("optix_source_dir") or "")
+    raw_callables = meta.get("optix_callables")
+    callables: List[str] = ([item for item in raw_callables if isinstance(item, str)]
+                            if isinstance(raw_callables, list) else [])
+    entry = _entry_for(source, source_dir, schema, scenes, plan.device_obj, callables)
+    params = schema.structure()
+    for index in range(len(scenes)):
+        setattr(params, optix_codegen.scene_handle_field(index),
+                entry.tracer.traversable_at(index))
+        setattr(params, optix_codegen.scene_triangles_field(index),
+                entry.tracer.vertices_at(index))
+    zero_fields, instance_fields = _field_map(scene_names)
+    allocations = _Allocations()
+    try:
+        for field, value in zip(schema.fields, args):
+            if field.name in zero_fields:
+                setattr(params, field.name, 0)
+                continue
+            if field.name in instance_fields:
+                setattr(params, field.name, entry.instances[instance_fields[field.name]])
+                continue
+            if field.pointer:
+                bind_pointer(params, field, value, pointer_flags, allocations)
+            else:
+                set_scalar(params, field, value)
+        width = max(int(plan.flat_items), 1)
+        entry.tracer.launch(bytes(params), width=width)
+        allocations.download_all()
+    finally:
+        allocations.free_all()
+
+
+__all__ = ["can_lower", "launch", "program_source", "supports_launch",
+           "supports_launch_reason"]

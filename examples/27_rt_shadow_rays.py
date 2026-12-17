@@ -1,25 +1,11 @@
-"""Where ``rt.trace_optix`` lives: the render loop, not a kernel body.
+"""A shadowed ASCII render from one ``@kernel`` body.
 
-``trace_optix`` launches a raygen program of its own, so it is called from ordinary Python --
-a batch in, a batch of ``Hit`` records out. A frame is therefore staged, and each stage is a
-batch:
-
-    camera rays  --(trace_optix)--> hits
-    hit points   --(trace_optix, tmax = light distance)--> shadow rays
-    shading      --(numpy over the flat arrays, or a @kernel)--> pixels
-
-That is the same shape a path tracer has (one batch per bounce), and it is why the RT-core
-spelling is a host call: every batch's size is known before the launch, and the code that
-turns a hit into the next ray is the caller's own.
-
-Two things about the record make the shading stage possible without a second traversal: the
-normal is the surface's own (face-forwarded against the ray that hit it), and ``uv`` is the
-hit's barycentrics. Both are what ``trace``'s device helper fills, so a shading pass reads the
-same fields whichever tracer produced them.
-
-The script renders a 64x36 frame twice -- once on the RT cores, once with the interpreter's
-``trace_linear`` -- and prints both, so the RT path is checked against a reference that shares
-no code with it.
+The whole frame -- camera ray, nearest hit, shadow ray and Lambert shading -- runs inside
+the per-pixel work item of ``render``. No ray batches are staged in Python: ``out_image``
+is the only output, and ``np.ndindex(out_image.shape[0], out_image.shape[1])`` is the
+work-item dispatch. With CUDA the body is compiled as an OptiX raygen program on the RT
+cores; the same body on the ``python`` backend is the interpreter's serial oracle, so the
+script prints both frames and their largest per-pixel difference.
 
 Run it::
 
@@ -32,7 +18,7 @@ from typing import Tuple
 
 import numpy as np
 
-from pygpgpu import rt
+from pygpgpu import float3, kernel, list_devices, rt
 
 WIDTH, HEIGHT = 64, 36
 _RAMP = " .:-=+*#%@"
@@ -40,6 +26,39 @@ _RAMP = " .:-=+*#%@"
 #: cube's top and its two camera-facing sides catch different amounts of it and its shadow lands
 #: on the floor just below and behind it.
 _LIGHT = np.array([0.30, 0.90, 0.34], np.float32)
+_LIGHT = _LIGHT / np.linalg.norm(_LIGHT)
+#: Camera direction, normalized, and the orthographic camera's world scale.
+_CAMERA_DIR = np.array([0.0, -0.30, -1.0], np.float32)
+_CAMERA_DIR = _CAMERA_DIR / np.linalg.norm(_CAMERA_DIR)
+_CAMERA_Z = 3.6
+_TOP_Y = 2.0
+_PIXEL = 0.0611
+
+
+@kernel
+def render(out_image, scene, lx, ly, lz, dx, dy, dz, cam_z, top_y, half_width, pixel):
+    for y, x in np.ndindex(out_image.shape[0], out_image.shape[1]):
+        ox = -half_width + x * pixel
+        oy = top_y - y * pixel
+        origin = float3(ox, oy, cam_z)
+        direction = float3(dx, dy, dz)
+        h = scene.trace(origin, direction)
+        if h:
+            shadow_origin = float3(
+                h.position[0] + h.normal[0] * 5e-3,
+                h.position[1] + h.normal[1] * 5e-3,
+                h.position[2] + h.normal[2] * 5e-3)
+            blocked = scene.trace_any(shadow_origin, float3(lx, ly, lz), 1e-3, 12.0)
+            lambert = h.normal[0] * lx + h.normal[1] * ly + h.normal[2] * lz
+            if lambert < 0.0:
+                lambert = 0.0
+            albedo = 0.85 if h.inst_id == 0 else 0.60
+            lit = 0.0 if blocked else 1.0
+            out_image[y, x] = albedo * (0.10 + 0.90 * lambert * lit)
+        else:
+            # The rows that miss both surfaces look past the floor's far edge; the backdrop
+            # stays dark so the cube's third visible face remains readable in ASCII.
+            out_image[y, x] = 0.05
 
 
 def _rotate(pitch: float, yaw: float) -> np.ndarray:
@@ -67,13 +86,7 @@ def _transform(rotation: np.ndarray, offset: "Tuple[float, float, float]") -> np
 
 
 def _scene() -> rt.Scene:
-    """A tilted cube floating over a floor: the shape that shows a cast shadow.
-
-    ``rt.samples.quad()`` is a ``z = 0`` plane, so the floor is that quad turned a quarter turn
-    about x -- which puts it in the ``y = 0`` plane with its normal pointing up -- and then
-    lowered. Left unrotated it would be a backdrop wall behind the cube, and a shadow ray from it
-    would travel through the cube instead of across a surface.
-    """
+    """A tilted cube floating over a floor: the shape that shows a cast shadow."""
     body_vertices, body_indices = rt.samples.cube()
     body = rt.Triangles(np.ascontiguousarray(body_vertices * np.float32(1.1)),
                         body_indices)
@@ -88,61 +101,14 @@ def _scene() -> rt.Scene:
                                  id=1)])
 
 
-_PIXEL = 0.0611
-
-
-def _camera() -> "Tuple[np.ndarray, np.ndarray]":
-    """One orthographic ray per pixel, looking slightly down from ``z = 3.6``.
-
-    Pixels are ``_PIXEL`` world units, so the frame is square. Rows above ``y = 0.83`` reach the
-    floor past its far edge, which is where the sky shows through. The rows start high because
-    the view is oblique: a point close to the camera projects well above one at the same height
-    further away, so the cube's near top corner is the highest thing in the frame.
-    """
+def _render_frame(backend: str) -> np.ndarray:
+    """Render the frame with the one kernel body on ``backend``."""
+    out_image = np.zeros((HEIGHT, WIDTH), np.float32)
     half_width = (WIDTH - 1) * _PIXEL * 0.5
-    columns = np.linspace(-half_width, half_width, WIDTH, dtype=np.float32)
-    rows = np.linspace(2.0, 2.0 - (HEIGHT - 1) * _PIXEL, HEIGHT, dtype=np.float32)
-    grid_x, grid_y = np.meshgrid(columns, rows)
-    origins = np.stack([grid_x.ravel(), grid_y.ravel(),
-                        np.full(grid_x.size, 3.6, np.float32)], axis=1)
-    direction = np.array([0.0, -0.30, -1.0], np.float32)
-    direction /= np.linalg.norm(direction)
-    directions = np.tile(direction, (origins.shape[0], 1))
-    return origins, directions
-
-
-def _raytrace(trace_batch) -> np.ndarray:
-    """The frame's luminance, with ``trace_batch`` doing both ray passes."""
-    scene = _scene()
-    light = _LIGHT / np.linalg.norm(_LIGHT)
-
-    origins, directions = _camera()
-    primary = trace_batch(scene, origins, directions)
-
-    hit = primary["hit"] > 0.5
-    normals = primary["normal"]
-    lambert = np.clip((normals * light[None, :]).sum(axis=1), 0.0, 1.0)
-    # A different albedo per instance: the cube and the floor would otherwise shade alike
-    # wherever their normals happen to match.
-    albedo = np.where(primary["inst_id"] == 0, 0.85, 0.60).astype(np.float32)
-
-    # A shadow ray starts just off the surface and stops at the light: `tmax` is what makes a
-    # blocker beyond the light count as no occlusion at all.
-    inside = np.flatnonzero(hit)
-    shadow_origins = primary["position"][inside] + normals[inside] * 5e-3
-    shadow_directions = np.tile(light, (inside.size, 1))
-    shadow = trace_batch(scene, shadow_origins, shadow_directions, tmax=12.0)
-
-    lit = np.zeros(hit.size, np.float32)
-    lit[inside] = 1.0 - (shadow["hit"] > 0.5).astype(np.float32)
-    shade = albedo * (0.10 + 0.90 * lambert * lit)
-
-    # The rows that miss both surfaces look past the floor's far edge. The backdrop is kept dark
-    # on purpose: the cube's third visible face is dimmer than the other two, and at a sky
-    # brightness near it the face would vanish into the background in this ASCII rendering.
-    sky = 0.02 + 0.11 * (np.arange(HEIGHT, dtype=np.float32) / max(HEIGHT - 1, 1))[::-1]
-    luminance = np.where(hit, shade, np.repeat(sky, WIDTH))
-    return luminance.reshape(HEIGHT, WIDTH)
+    render[backend](out_image, _scene(), float(_LIGHT[0]), float(_LIGHT[1]),
+                    float(_LIGHT[2]), float(_CAMERA_DIR[0]), float(_CAMERA_DIR[1]),
+                    float(_CAMERA_DIR[2]), _CAMERA_Z, _TOP_Y, half_width, _PIXEL)
+    return out_image
 
 
 def _frame(luminance: np.ndarray) -> str:
@@ -152,19 +118,16 @@ def _frame(luminance: np.ndarray) -> str:
 
 
 def main() -> None:
-    reference = _raytrace(rt.trace_linear)
+    reference = _render_frame("python")
     print(_frame(reference))
 
-    usable, reason = rt.optix_trace.available()
-    print(f"\n{WIDTH}x{HEIGHT} = {WIDTH * HEIGHT} camera rays, then one shadow batch")
-    if not usable:
-        print(f"rt.trace_optix is unavailable here ({reason}); the reference frame is above.")
+    if "cuda:0" not in list_devices():
+        print("\nno cuda device; the interpreter frame is above.")
         return
-
-    on_rt_cores = _raytrace(rt.optix_trace.trace_optix)
+    on_rt_cores = _render_frame("cuda")
     print()
     print(_frame(on_rt_cores))
-    print(f"largest per-pixel difference from the reference: "
+    print(f"largest per-pixel difference from the interpreter: "
           f"{float(np.abs(on_rt_cores - reference).max()):.6f}")
 
 

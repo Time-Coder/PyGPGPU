@@ -25,7 +25,7 @@ import numpy as np
 
 from ...rt.reconcile import Action
 from ...rt.scene import Scene
-from ..device_builtins.rt import scene_parameter_names
+from ..device_builtins.rt import scene_handle_parameter_name, scene_parameter_names
 
 
 def _host_bytes(array: object) -> np.ndarray:
@@ -99,6 +99,32 @@ def flatten_scene_arguments(func: object, self_param: str, args: List[object],
         if not isinstance(value, Scene):
             flattened.append(value)
             flattened_names.append(name)
+            continue
+        if backend in ("hip", "metal"):
+            # HIP RT and Metal Ray Tracing traverse a host-built acceleration
+            # structure; its handle travels as a hidden fifth parameter next to
+            # the four flattened arrays. When the backend's ray tracing is not
+            # usable the handle is 0 and the translation stage refuses a tracing
+            # body by name (a body that does not trace still runs normally).
+            if backend == "hip":
+                from ...rt import hiprt_scene as scene_backend
+            else:
+                from ...rt import metal_scene as scene_backend
+
+            action = value.reconcile(backend, device)
+            handle = scene_backend.scene_handle(value, action, backend, device)
+            vertices, indices, instances, count = flattened_arrays(value)
+            if count == 0:
+                # The accelerator launch path cannot bind a zero-byte device
+                # buffer; an empty scene still carries a null handle and count 0,
+                # so the device helper misses and these placeholders are never read.
+                vertices = np.zeros((1, 3), dtype=np.float32)
+                indices = np.zeros((1, 3), dtype=np.uint32)
+                instances = np.zeros(1, dtype=np.uint32)
+            flattened.extend((vertices, indices, instances, count))
+            flattened_names.extend(scene_parameter_names(name))
+            flattened.append(np.uint64(handle))
+            flattened_names.append(scene_handle_parameter_name(name))
             continue
         scene_action(value, backend, device)
         flattened.extend(flattened_arrays(value))

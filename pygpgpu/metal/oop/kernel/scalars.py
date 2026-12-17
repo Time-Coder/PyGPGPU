@@ -19,15 +19,17 @@ Extents = Union[int, Tuple[int, ...]]
 # slot carries, and which **argument table** the slot belongs to. The tables are
 # Metal's own and the distinction is load-bearing: buffers and scalars share the
 # buffer index space (a scalar's bytes are bound with `setBytes:` at a buffer
-# index), a texture has its own (`setTexture:atIndex:`) and a sampler its own
-# (`setSamplerState:atIndex:`) -- so a texture argument in the middle of the
-# signature does not shift the buffer indices after it, which a plain position
-# count would do.
+# index), an acceleration structure shares that table through
+# `setAccelerationStructure:atBufferIndex:`, a texture has its own
+# (`setTexture:atIndex:`) and a sampler its own (`setSamplerState:atIndex:`) --
+# so a texture argument in the middle of the signature does not shift the buffer
+# indices after it, which a plain position count would do.
 BOUND_BUFFER:str = "buffer"
 BOUND_BYTES:str = "bytes"
+BOUND_ACCELERATION:str = "acceleration"
 BOUND_TEXTURE:str = "texture"
 BOUND_SAMPLER:str = "sampler"
-BoundEntry = Tuple[int, Union["Buffer", bytes, "SamplerState", "Texture"], str]
+BoundEntry = Tuple[int, Union["Buffer", bytes, "SamplerState", "Texture", int], str]
 
 
 # MTLSize is a three-NSUInteger struct, passed by value to the dispatch calls.

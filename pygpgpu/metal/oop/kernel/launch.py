@@ -22,8 +22,8 @@ from ...driver.metal import MetaMetal, _wait_ready
 from ...driver.objc import ObjC
 from .copyback import _finish_buffer
 from .launch_async import _Entries, _BoundKernelAsyncMixin
-from .scalars import (BOUND_BUFFER, BOUND_SAMPLER, BOUND_TEXTURE, BoundEntry,
-                      Extents, MTLSize, _axis_extents, _mtl_size)
+from .scalars import (BOUND_ACCELERATION, BOUND_BUFFER, BOUND_SAMPLER, BOUND_TEXTURE,
+                      BoundEntry, Extents, MTLSize, _axis_extents, _mtl_size)
 
 if TYPE_CHECKING:
     from ..buffer import Buffer
@@ -181,6 +181,13 @@ class BoundKernel(_BoundKernelAsyncMixin):
                 ObjC.send(encoder, "setSamplerState:atIndex:",
                           (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t),
                           ctypes.c_void_p, value.id, index)
+            elif kind == BOUND_ACCELERATION:
+                # An acceleration structure occupies a slot in the buffer argument
+                # table like a buffer, but is bound by its own selector and the
+                # value is the MTLAccelerationStructure handle itself.
+                ObjC.send(encoder, "setAccelerationStructure:atBufferIndex:",
+                          (ctypes.c_void_p, ctypes.c_size_t),
+                          ctypes.c_void_p, int(value), index)
             else:
                 payload:bytes = value
                 # `setBytes:` reads from the pointer for the duration of the call

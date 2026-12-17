@@ -50,6 +50,10 @@ class _OuterVarsMixin:
         # Names the body defines locally never reach the scope; parameters are already bound.
         bound:Set[str] = self._local_names() | set(self.self_attr_types)
         bound |= {name for name, _ in self.params}
+        # A flattened scene parameter keeps its Python name as a scope alias; it is
+        # bound by the launch's flattened arrays, not a free variable that a module
+        # global of the same name could supply.
+        bound |= set(getattr(self, "_scene_parameter_aliases", ()))
         if self.self_param:
             bound.add(self.self_param)
         # `co_names` also holds attribute names (`x.shape` contributes "shape") and the

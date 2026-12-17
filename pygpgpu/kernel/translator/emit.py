@@ -62,6 +62,18 @@ class _EmitMixin:
     def _emit(self, line:str)->None:
         self.lines.append("    " * self._indent + line)
 
+    def _work_item_id(self)->str:
+        """The flat work-item index expression of this launch.
+
+        CUDA and OpenCL read their grid ids; a kernel lowered to an OptiX raygen program
+        has no grid, and ``optixLaunch`` hands the lane number through the launch index.
+        """
+        if self._optix_syntax:
+            return "(int)optixGetLaunchIndex().x"
+        if self._opencl_syntax:
+            return "get_global_id(0)"
+        return "(int)(blockIdx.x * blockDim.x + threadIdx.x)"
+
 
     def _aggregate_carries_vector(self, type_text:str)->bool:
         """Whether the structure `type_text` names has a vector-typed member.

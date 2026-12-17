@@ -7,6 +7,7 @@ import numpy as np
 from ..device_builtins import (
     INDEX_VECTOR_AXES_CUDA,
     INDEX_VECTOR_AXES_OPENCL,
+    INDEX_VECTOR_AXES_OPTIX,
     INDEX_VECTOR_BUILTINS,
 )
 from .notation import (
@@ -294,7 +295,9 @@ class _AttributesMixin:
         if axis < 0:
             return None
         table:Dict[str, Tuple[str, str, str]] = (
-            INDEX_VECTOR_AXES_OPENCL if self._opencl_syntax else INDEX_VECTOR_AXES_CUDA)
+            INDEX_VECTOR_AXES_OPENCL if self._opencl_syntax
+            else (INDEX_VECTOR_AXES_OPTIX if self._optix_syntax
+                  else INDEX_VECTOR_AXES_CUDA))
         return table[base.id][axis]
 
 

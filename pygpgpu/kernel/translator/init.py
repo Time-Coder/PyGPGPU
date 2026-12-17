@@ -7,12 +7,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tupl
 
 import numpy as np
 
-from .init_receiver import bind_receiver_parameters
 from .param_kinds import _refuse_parameter_kinds
 from .tail_recursion_setup import convert_tail_recursion
 from .notation import DeviceType, HostValueEntry, OuterVarEntry, ReturnLayoutEntry, ReturnPosition, Translated
 from .source_text import parse_kernel_body, _source_first_line, _trimmed_source
-from .rt_trace import named_arguments as _named_arguments
 
 if TYPE_CHECKING:
     from . import FunctionTranslator
@@ -39,7 +37,17 @@ class _InitMixin:
                      argument_names:Optional[List[str]]=None,
                      class_constants:Optional[Dict[str, object]]=None,
                      leading_skips:int=0,
-                     private_pointer_params:Optional[Set[str]]=None):
+                     private_pointer_params:Optional[Set[str]]=None,
+                     optix:bool=False,
+                     optix_scene_names:Optional[List[str]]=None,
+                     optix_callable_entries:Optional[List[str]]=None,
+                     optix_callable_slots:Optional[Dict[object, int]]=None):
+            # `@kernel(domain="x")` names the parameter whose shape declares the iteration
+            # domain. The flattened scene names (when a Scene argument became four arrays)
+            # have to travel to a phase translator too, or its positional parameters pair
+            # with the wrong types (`origins` receiving the scene's `uint` index buffer).
+            self.argument_names:Optional[List[str]] = (
+                list(argument_names) if argument_names else None)
             self.func:Callable = func
             self.filename:str = getattr(getattr(func, "__code__", None), "co_filename", "<kernel>")
             self.backend:str = backend
@@ -57,6 +65,28 @@ class _InitMixin:
             self._opencl_syntax:bool = backend in ("opencl", "metal")
             self._metal_syntax:bool = backend == "metal"
             self._c_syntax:bool = backend in ("cuda", "hip")
+            # True while translating the raygen program of a kernel that calls trace: the
+            # work item comes from OptiX's launch index and trace/ trace_any emit optixTrace.
+            self._optix_syntax:bool = bool(optix)
+            # The flattened scene parameter names in launch order, so the OptiX raygen
+            # can pick the matching handle local and SBT offset for each trace call.
+            self._optix_scene_names:List[str] = list(optix_scene_names or ())
+            # A helper that receives an rt.Scene gets hidden per-scene device arguments;
+            # this maps its Python scene name to the hidden handle argument's C name.
+            self._optix_scene_handle_params:Dict[str, str] = {}
+            # Original scene parameter names the body can hand to helpers (flattened
+            # to four arrays in the device signature).
+            self._scene_parameter_aliases:Set[str] = set()
+            # The shared callable registry for this OptiX translation: every promoted
+            # monomorphized helper has one stable SBT slot and entry name.
+            self._optix_callable_entries:List[str] = (
+                optix_callable_entries if optix_callable_entries is not None else [])
+            self._optix_callable_slots:Dict[object, int] = (
+                optix_callable_slots if optix_callable_slots is not None
+                else {})
+            self._optix_calls_callable:bool = False
+            self.uses_trace:bool = False
+            self.uses_barrier:bool = False
             self.resolve_global:Callable[[str], Any] = resolve_global
             self.device_cache:Dict[object, object] = device_cache
             self.is_kernel:bool = is_kernel
@@ -422,66 +452,6 @@ class _InitMixin:
             # Default values are accepted: a kernel argument is always supplied by the
             # caller, so a default is a convenience for reading the signature rather than
             # something the device code has to represent.
-            # The receiver's own binding (a `_self_` field set, a structure pointer, a
-            # value handed on through a helper, or a cross-class classmethod's
-            # constant-bound cls) lives in bind_receiver_parameters -- the four shapes
-            # were the longest stretch of this constructor (see init_receiver.py).
-            scope:Dict[str, DeviceType] = {}
-            args, param_types, receiver_type, self_param = \
-                bind_receiver_parameters(self, args, param_types)
-            self.self_param = self_param
-            # A scene argument was replaced by four arrays on the launch side, and its four
-            # names travel separately. The parameter list is paired by POSITION, so the names
-            # have to be expanded the same way or every later parameter takes the wrong type
-            # (`o` answering `uint` because the scene's index buffer took its position).
-            if argument_names:
-                args = _named_arguments(list(self.tree.args.args), list(argument_names))
-            if self.self_struct_members:
-                # The receiver struct is the type the caller's own list carries after
-                # the positional arguments (see PyKernel._invoke_inner); a body that
-                # never assigns a member leaves the pointer read-only.
-                struct_type:object = (param_types[len(args)] if len(param_types) > len(args)
-                                   else self.self_struct_type)
-                if self.self_struct_type is None:
-                    self.self_struct_type = struct_type
-                self.params.append((self.self_param, struct_type))
-                # The receiver name joins the scope as the struct pointer it is: a member
-                # store (`self.scale = v`) reaches the emission through an ordinary
-                # expression visit of the receiver name first, so an expression-level
-                # `_lookup(self_param)` has to answer -- without it, the store path was
-                # unreachable ("unknown name 'self'") and every member write failed.
-                scope[self.self_param] = struct_type
-            if receiver_type is not None:
-                # The receiver is not a `_self_` field set: it is one structure pointer,
-                # spelled by the function's own first parameter name.
-                scope[self.self_param] = receiver_type
-                self.params.append((self.self_param, receiver_type))
-            for arg, t in zip(args, param_types):
-                # Annotations are accepted but ignored: the device type comes from the
-                # actual argument at call time (see infer_ctype), because one kernel is
-                # specialized per argument-type signature.
-                scope[arg.arg] = t
-                self.params.append((arg.arg, t))
-            for attr, t in self.self_attr_types.items():
-                if attr in self.self_struct_members:
-                    continue                  # carried inside the receiver struct
-                pname:str = f"_self_{attr}"
-                scope[pname] = t
-                self.params.append((pname, t))
-            # An object ARGUMENT's ndarray members: the member left the synthesized
-            # structure and travels as its own parameter named `_<param>_<member>`,
-            # appended after the positional arguments -- the same position the launch
-            # packs them at (see _prepare_launch). `param_types` is the positional
-            # types only, so each member's own type is the appended tail's entry.
-            if self.object_array_members:
-                tail:List[object] = param_types[len(args):]
-                position:int = 0
-                for param_name, members in self.object_array_members.items():
-                    for member, _device_note in members:
-                        pname:str = f"_{param_name}_{member}"
-                        array_t:object = (tail[position] if position < len(tail)
-                                          else ("*", "float"))
-                        position += 1
-                        scope[pname] = array_t
-                        self.params.append((pname, array_t))
-            self.scopes.append(scope)
+            from .init_binding import bind_parameter_scope  # noqa: PLC0415
+
+            bind_parameter_scope(self, args, param_types, argument_names)

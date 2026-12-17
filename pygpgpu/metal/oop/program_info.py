@@ -99,6 +99,17 @@ class VarInfo:
         return "sample"
 
     @property
+    def is_acceleration_structure(self)->bool:
+        """True for a Metal ``primitive_acceleration_structure`` kernel parameter.
+
+        The host binds it with ``setAccelerationStructure:atBufferIndex:`` and the
+        launch argument is the acceleration structure's Objective-C handle, not a
+        scalar or a buffer.
+        """
+        base:str = self.type_str.split("<", 1)[0].strip()
+        return base.endswith("acceleration_structure")
+
+    @property
     def is_sampler(self)->bool:
         """True for a `sampler` parameter (the sampling state an image read binds)."""
         return self.type_str == "sampler"
@@ -267,6 +278,12 @@ class ArgInfo(VarInfo):
                 raise TypeError(
                     f"argument '{self.name}' is a sampler parameter; the "
                     f"launch supplies its state from the sampled Image")
+            return
+        if self.is_acceleration_structure:
+            if not isinstance(value, (int, np.integer)):
+                raise TypeError(
+                    f"argument '{self.name}' must be an acceleration-structure "
+                    f"handle (an int), got {type(value).__name__}")
             return
         if self.is_ptr:
             # A structure pointer accepts the ctypes record the stub published for

@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 
 from .launch import BoundKernel as BoundKernel
 from .scalars import (
+    BOUND_ACCELERATION,
     BOUND_BUFFER,
     BOUND_BYTES,
     BOUND_SAMPLER,
@@ -273,6 +274,11 @@ class MetalKernel:
                                                           str(_address_spec))
                     bound.append((sampler_index, state, BOUND_SAMPLER))
                     sampler_index += 1
+                elif arg_info.is_acceleration_structure:
+                    if self.type_checked:
+                        arg_info.check_type(argument)
+                    bound.append((buffer_index, int(argument), BOUND_ACCELERATION))
+                    buffer_index += 1
                 elif arg_info.is_ptr:
                     is_struct_param:bool = (self._program.structs.get(arg_info.base_type_str)
                                             is not None)

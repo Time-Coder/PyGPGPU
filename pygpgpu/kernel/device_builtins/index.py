@@ -42,6 +42,14 @@ INDEX_VECTOR_OPENCL:Dict[str, Tuple[str, str]] = {
 
 
 
+INDEX_VECTOR_BUILTINS_OPTIX:Dict[str, Tuple[str, str]] = {
+    "blockIdx": ("int3", "make_int3(0, 0, 0)"),
+    "threadIdx": ("int3", "make_int3((int)optixGetLaunchIndex().x, 0, 0)"),
+    "blockDim": ("int3", "make_int3((int)optixGetLaunchDimensions().x, 0, 0)"),
+    "gridDim": ("int3", "make_int3(1, 1, 1)"),
+}
+
+
 # The scalars behind each axis, so `threadIdx.x` is one launch term rather than
 # "build the whole int3, then take its first component". Both tables above answer the same
 # three numbers, so this is the same fact spelled once per backend: a reader who wants an
@@ -63,6 +71,14 @@ INDEX_VECTOR_AXES_OPENCL:Dict[str, Tuple[str, str, str]] = {
 }
 
 
+INDEX_VECTOR_AXES_OPTIX:Dict[str, Tuple[str, str, str]] = {
+    "blockIdx": ("0", "0", "0"),
+    "threadIdx": ("(int)optixGetLaunchIndex().x", "0", "0"),
+    "blockDim": ("(int)optixGetLaunchDimensions().x", "0", "0"),
+    "gridDim": ("1", "1", "1"),
+}
+
+
 
 def dim_component(dim:int)->str:
     if dim not in (0, 1, 2):
@@ -81,6 +97,27 @@ def emit_index(name:str, dim:int, backend:str)->str:
         return f"{opencl_name}({dim})"
     return cuda_template.format(c=component)
 
+
+
+def emit_optix_index(name:str, dim:int)->str:
+    """One work-item query inside an OptiX raygen program.
+
+    A raygen launch has one flat set of lanes and no thread groups: the launch index is
+    the work item, and the launch dimensions are the grid. The group-local spellings
+    answer the whole-lane value so a body that still asks for them reads a number the
+    launch actually carries rather than an undeclared CUDA grid symbol.
+    """
+    if dim not in (0, 1, 2):
+        return "0"
+    if name in ("get_global_id", "get_local_id"):
+        return "(int)optixGetLaunchIndex().x" if dim == 0 else "0"
+    if name in ("get_global_size", "get_local_size"):
+        return f"(int)optixGetLaunchDimensions(){dim_component(dim)}"
+    if name == "get_num_groups":
+        return "1"
+    if name == "get_group_id":
+        return "0"
+    return "0"
 
 
 def emit_barrier(backend:str)->str:

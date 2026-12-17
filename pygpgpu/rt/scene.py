@@ -14,10 +14,13 @@ whole update API. Changing the *set* of instances is not an in-place edit: const
 """
 from __future__ import annotations
 
-from typing import Dict, Iterator, List, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence
 
 from .instance import Instance
 from .reconcile import Action, SceneState
+
+if TYPE_CHECKING:
+    from .hit import Hit
 
 
 class Scene:
@@ -59,6 +62,25 @@ class Scene:
         """Every instance's resolved id, in order."""
         return [instance.resolved_id(index)
                 for index, instance in enumerate(self._instances)]
+
+    def trace(self, origin: object, direction: Optional[object] = None,
+              tmin: Optional[float] = None, tmax: Optional[float] = None) -> "Hit":
+        """Host-side shorthand for ``trace(self, origin, direction, tmin, tmax)``.
+
+        Inside a ``@kernel`` body the same spelling is lowered to the device builtin; on
+        the ``python`` backend (or ordinary Python) it walks the scene through the oracle.
+        ``scene.trace(ray)`` accepts an :class:`rt.Ray` instead of origin/direction.
+        """
+        from . import oracle  # noqa: PLC0415 (import cycle)
+
+        return oracle.trace(self, origin, direction, tmin, tmax)
+
+    def trace_any(self, origin: object, direction: Optional[object] = None,
+                  tmin: Optional[float] = None, tmax: Optional[float] = None) -> bool:
+        """Host-side shorthand for ``trace_any(self, origin, direction, tmin, tmax)``."""
+        from . import oracle  # noqa: PLC0415 (import cycle)
+
+        return oracle.trace_any(self, origin, direction, tmin, tmax)
 
     # -- reconciliation --
 

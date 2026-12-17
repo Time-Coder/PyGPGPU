@@ -18,6 +18,7 @@ from .walk import (
 from .scalar_recursion import (
     mark_in_progress,
 )
+from .callable_program import callable_call_code, callable_definition
 
 
 
@@ -148,6 +149,12 @@ class _DeviceCallMixin:
                 # never draws directly.
                 self._adopt_random_helper(entry)
                 argument_codes.append(self._random_state())
+            if entry.get("uses_trace"):
+                self.uses_trace = True
+            callable_call:Optional[Translated] = callable_call_code(entry, argument_codes)
+            if callable_call is not None:
+                self._optix_calls_callable = True
+                return callable_call
             return (f"{entry['c_name']}({', '.join(argument_codes)})",
                     entry["return_type"])
 
@@ -181,7 +188,11 @@ class _DeviceCallMixin:
                 # default while its caller was mapped to a double.
                 type_map=self.type_map,
                 private_pointer_params=private_pointer_names,
-                leading_skips=leading_skips)
+                leading_skips=leading_skips,
+                optix=self._optix_syntax,
+                optix_scene_names=self._optix_scene_names,
+                optix_callable_entries=self._optix_callable_entries,
+                optix_callable_slots=self._optix_callable_slots)
             # A helper that raises writes `base + local id` into the slot, so it has to know
             # where its sites land in *this* caller's table **before** it translates -- the
             # number is baked into the emitted code, which is also why the base is part of
@@ -219,6 +230,8 @@ class _DeviceCallMixin:
             # pure-scalar by the bar the site checked, so its call needs no shape
             # argument (see _finish_recursive_sites).
             callee._finish_recursive_sites()
+            if callee.uses_trace:
+                self.uses_trace = True
             # A callee that writes its receiver's members makes THIS caller's receiver
             # writable too: the same structure travels down, the stores land in it, and
             # the launch has to read it back. The caller's signature must lose its
@@ -230,10 +243,23 @@ class _DeviceCallMixin:
                     and getattr(callee, "member_writes", None)
                     and callee_param_name in callee.member_writes):
                 self.member_writes.add(self.self_param)
+            callable_entry:Optional[Tuple[str, int, str]] = None
+            if self._optix_syntax:
+                callable_entry = callable_definition(
+                    raw_func, param_types, c_name, callee, shape_params,
+                    self._optix_callable_entries, self._optix_callable_slots)
+            if callable_entry is not None:
+                entry_name, optix_slot, rendered_code = callable_entry
+            else:
+                entry_name, optix_slot, rendered_code = c_name, -1, ""
             entry = {
                 "status": "done",
                 "c_name": c_name,
+                "optix_callable": callable_entry is not None,
+                "optix_entry": entry_name,
+                "optix_slot": optix_slot,
                 "return_type": callee.return_type,
+                "uses_trace": bool(callee.uses_trace),
                 # A tuple return's element types: the call site appends one `T*`
                 # destination per element and passes it after every other argument
                 # (render_device appends the matching declarations).
@@ -247,7 +273,8 @@ class _DeviceCallMixin:
                 # them onto its own list when it forwards the call (see the call-site
                 # branches), because the id the device writes indexes the *kernel's* table.
                 "raise_sites": list(getattr(callee, "raise_sites", None) or []),
-                "code": callee.render_device(c_name, shape_params),
+                "code": (rendered_code if callable_entry is not None
+                         else callee.render_device(c_name, shape_params)),
                 "shape_params": [list(shape) for shape in shape_params],
                 "outer_codes": outer_codes,
                 # The callee's outer-scope entries, in the order `outer_codes` forwards
@@ -331,6 +358,12 @@ class _DeviceCallMixin:
             # own, which it must therefore carry even when it never draws directly.
             self._adopt_random_helper(entry)
             argument_codes.append(self._random_state())
+        if entry.get("uses_trace"):
+            self.uses_trace = True
+        callable_call = callable_call_code(entry, argument_codes)
+        if callable_call is not None:
+            self._optix_calls_callable = True
+            return callable_call
         return (f"{entry['c_name']}({', '.join(argument_codes)})", entry["return_type"])
 
 

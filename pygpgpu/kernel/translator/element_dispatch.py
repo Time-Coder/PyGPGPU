@@ -47,11 +47,7 @@ class _ElementDispatchMixin:
         value_name:str = loop.target.id
         self.work_item_indices = [index_name]
         self._define(index_name, "int", None)
-        if self._opencl_syntax:
-            self._emit(f"const int {index_name} = get_global_id(0);")
-        else:
-            self._emit(f"const int {index_name} = "
-                       f"(int)(blockIdx.x * blockDim.x + threadIdx.x);")
+        self._emit(f"const int {index_name} = {self._work_item_id()};")
         self._emit(f"if ({index_name} >= {self._shape_var(param, 0)})")
         self._emit("{")
         self._emit("    return;")

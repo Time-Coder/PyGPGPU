@@ -43,6 +43,20 @@ class _CallsMixin(_NestedLaunchMixin):
 
     def _visit_call(self, node:ast.Call)->Translated:
         func:ast.expr = node.func
+        # `module.Class(...)` is a structure constructor too (for example `rt.Ray(...)`),
+        # exactly like the bare imported class name. Handled before keyword reordering,
+        # because a structure constructor takes member names as keywords.
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            owner:object = self.resolve_global(func.value.id)
+            if inspect.ismodule(owner):
+                candidate:object = getattr(owner, func.attr, None)
+                if isinstance(candidate, type):
+                    if self._is_structure_class(candidate):
+                        return self._visit_structure_constructor_call(node, candidate)
+                    implied:Optional[np.dtype] = self._structure_from_construction(candidate)
+                    if implied is not None:
+                        self.plain_class_dtypes.add(implied)
+                        return self._visit_structure_constructor_call(node, implied)
         # A random draw is decided before anything else, because its spellings belong to
         # the standard library and numpy rather than to this package: `random.random()`
         # and `np.random.random()` are ordinary module attributes whose meaning inside a
@@ -50,6 +64,9 @@ class _CallsMixin(_NestedLaunchMixin):
         random_result:Optional[Translated] = self._emit_random_call(node)
         if random_result is not None:
             return random_result
+        trace_method:Optional[Translated] = self._visit_scene_method_trace(node)
+        if trace_method is not None:
+            return trace_method
         if node.keywords:
             # A structure constructor takes member names as keywords -- Ray(origin=p) is
             # how python's ctypes spelling addresses members -- so it is translated before

@@ -160,15 +160,35 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_uint64,          # vertex count
         ctypes.c_uint32,          # launch parameter size
     ]
+    library.pygpgpu_optix_create_scenes.restype = ctypes.c_void_p
+    library.pygpgpu_optix_create_scenes.argtypes = [
+        ctypes.c_uint64,          # CUcontext
+        ctypes.c_char_p,          # the compiled .optixir
+        ctypes.c_uint64,          # its size
+        ctypes.c_uint32,          # launch parameter size
+        ctypes.c_uint32,          # scene count
+        ctypes.POINTER(ctypes.c_float),   # concatenated world-space vertices
+        ctypes.POINTER(ctypes.c_uint64),  # triangle count per scene
+        ctypes.POINTER(ctypes.c_char_p),  # callable program entry names
+        ctypes.c_uint32,          # callable count
+    ]
     library.pygpgpu_optix_launch.restype = ctypes.c_int
     library.pygpgpu_optix_launch.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
     library.pygpgpu_optix_traversable.restype = ctypes.c_uint64
     library.pygpgpu_optix_traversable.argtypes = [ctypes.c_void_p]
+    library.pygpgpu_optix_traversable_at.restype = ctypes.c_uint64
+    library.pygpgpu_optix_traversable_at.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     library.pygpgpu_optix_triangle_count.restype = ctypes.c_uint64
     library.pygpgpu_optix_triangle_count.argtypes = [ctypes.c_void_p]
+    library.pygpgpu_optix_triangle_count_at.restype = ctypes.c_uint64
+    library.pygpgpu_optix_triangle_count_at.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     library.pygpgpu_optix_vertices.restype = ctypes.c_uint64
     library.pygpgpu_optix_vertices.argtypes = [ctypes.c_void_p]
+    library.pygpgpu_optix_vertices_at.restype = ctypes.c_uint64
+    library.pygpgpu_optix_vertices_at.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    library.pygpgpu_optix_scene_count.restype = ctypes.c_uint32
+    library.pygpgpu_optix_scene_count.argtypes = [ctypes.c_void_p]
     library.pygpgpu_optix_destroy.restype = None
     library.pygpgpu_optix_destroy.argtypes = [ctypes.c_void_p]
     library.pygpgpu_optix_error.restype = ctypes.c_char_p

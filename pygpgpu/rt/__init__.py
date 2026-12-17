@@ -25,16 +25,14 @@ device side is ``trace`` (nearest hit, answering an :class:`rt.Hit`) and ``trace
 """
 from __future__ import annotations
 
-from .hit import MISS, Hit, Ray, hit_dtype, miss
+from .hit import MISS, Hit, Ray, hit_dtype, miss, ray_dtype
 from .instance import IDENTITY, Instance
 from .reconcile import Action, SceneState
 from .scene import Scene
-from .trace_api import trace_linear
 from .triangles import INDEX_DTYPE, VERTEX_DTYPE, Triangles
-from . import optix_trace, samples
+from . import samples
 
 __all__ = [
     "MISS", "Action", "Hit", "IDENTITY", "INDEX_DTYPE", "Instance", "Ray", "Scene",
-    "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype", "miss", "optix_trace",
-    "samples", "trace_linear",
+    "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype", "miss", "ray_dtype", "samples",
 ]

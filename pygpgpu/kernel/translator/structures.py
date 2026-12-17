@@ -1,6 +1,6 @@
 from __future__ import annotations
 import ast
-from typing import (Dict, List, Optional)
+from typing import (Dict, List, Optional, Tuple)
 import numpy as np
 from .notation import (
     Translated,
@@ -13,6 +13,31 @@ from .vectors import (
     _vec_field_names,
     is_vec,
 )
+
+
+def _is_float_component_pointer(t: object, member_type: object) -> bool:
+    """True when ``t`` is a pointer to the scalar component matching ``member_type``."""
+    if not (is_ptr(t) and isinstance(member_type, str)):
+        return False
+    expected = {"float3": "float", "double3": "double"}.get(member_type)
+    return expected is not None and t[1] == expected
+
+
+def _is_ray_dtype(dtype: np.dtype) -> bool:
+    from ...rt.hit import ray_dtype  # noqa: PLC0415 (import cycle)
+
+    return dtype == ray_dtype()
+
+
+def _ray_member_default(dtype: np.dtype, member: str) -> Optional[Tuple[str, object]]:
+    """The default a ``Ray`` constructor fills into an omitted window member."""
+    if not _is_ray_dtype(dtype):
+        return None
+    if member == "tmin":
+        return "1e-3f", False
+    if member == "tmax":
+        return "3.402823466e+38f", False
+    return None
 
 
 class _StructuresMixin:
@@ -141,8 +166,20 @@ class _StructuresMixin:
 
         parts:List[str] = []
         positional_parts:List[str] = []
+        if _is_ray_dtype(dtype):
+            for required in ("origin", "direction"):
+                if required not in supplied:
+                    self._error(
+                        f"Ray(origin, direction[, tmin][, tmax]) requires '{required}'",
+                        node)
         for member in order:
             if member not in supplied:
+                default:Optional[Tuple[str, object]] = _ray_member_default(dtype, member)
+                if default is not None:
+                    code, _unused = default
+                    parts.append(f".{member} = {code}")
+                    positional_parts.append(code)
+                    continue
                 # A missing member is zero, which is what a C aggregate does with an
                 # unmentioned field; it keeps `Ray(origin)` working. CUDA/HIP are C++ and
                 # cannot skip a field in a positional initialiser, so they spell the zero
@@ -220,6 +257,9 @@ class _StructuresMixin:
                 f"after construction instead", node)
         if is_vec(member_type):
             if t != member_type:
+                if _is_float_component_pointer(t, member_type):
+                    parts = [f"({code})[{axis}]" for axis in range(3)]
+                    return self._vec_maker(member_type, ", ".join(parts))
                 self._error(
                     f"{struct_name}(...): member '{member}' is a {member_type}, got {t}", node)
             return code

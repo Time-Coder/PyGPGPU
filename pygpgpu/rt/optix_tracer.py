@@ -15,7 +15,7 @@ from __future__ import annotations
 import ctypes
 import os
 import tempfile
-from typing import Optional
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -23,36 +23,88 @@ from . import optix_native
 from .optix_codegen import compile_to_optix_ir
 
 
+def available() -> Tuple[bool, str]:
+    """Whether the OptiX RT backend can be used here, and the reason when it cannot."""
+    from . import optix_probe
+
+    if not optix_probe.sdk_include_dirs():
+        return False, "no OptiX SDK headers (set OPTIX_PATH to the SDK root)"
+    report = optix_probe.probe()
+    if not report["usable"]:
+        return False, f"the OptiX runtime answered {report.get('result_name')}"
+    buildable, reason = optix_native.is_buildable()
+    return bool(buildable), str(reason)
+
+
 class OptixTracer:
     """A pipeline plus one scene's acceleration structure, ready to launch."""
 
-    def __init__(self, source: str, triangles: np.ndarray, launch_params_size: int,
-                 device_context: Optional[int] = None) -> None:
-        vertices = np.ascontiguousarray(
-            np.asarray(triangles, dtype=np.float32).reshape(-1, 3))
-        if vertices.shape[0] % 3 != 0:
-            raise ValueError(
-                f"a scene's vertices must be a multiple of three, got {vertices.shape[0]}")
+    def __init__(self, source: Optional[str], triangles: Optional[np.ndarray],
+                 launch_params_size: int,
+                 device_context: Optional[int] = None, *,
+                 ir: Optional[bytes] = None,
+                 include_dirs: Optional[List[str]] = None,
+                 scene_triangles: Optional[Sequence[np.ndarray]] = None,
+                 callable_entries: Optional[Sequence[str]] = None) -> None:
+        sources: List[np.ndarray] = []
+        raw_scenes = list(scene_triangles) if scene_triangles is not None else (
+            [triangles] if triangles is not None else [])
+        if not raw_scenes:
+            raise ValueError("an OptixTracer needs at least one scene's triangles")
+        triangle_counts: List[int] = []
+        for scene_index, triangles_array in enumerate(raw_scenes):
+            vertices = np.ascontiguousarray(
+                np.asarray(triangles_array, dtype=np.float32).reshape(-1, 3))
+            if vertices.shape[0] % 3 != 0:
+                raise ValueError(
+                    f"scene {scene_index}'s vertices must be a multiple of three, got "
+                    f"{vertices.shape[0]}")
+            if vertices.shape[0] == 0:
+                raise ValueError(f"scene {scene_index} has no triangles")
+            sources.append(vertices)
+            triangle_counts.append(int(vertices.shape[0] // 3))
         self.library = optix_native.load_library()
         self.launch_params_size = int(launch_params_size)
-        self.triangle_count = int(vertices.shape[0] // 3)
-        self._vertices = vertices
+        self.scene_count = len(sources)
+        self._triangle_counts = triangle_counts
+        # Keep the per-scene arrays alive for the call; the concatenation is the host
+        # pointer handed to the native build.
+        self._scene_vertices = sources
+        self._vertices = np.ascontiguousarray(np.concatenate(sources, axis=0), dtype=np.float32)
+        self.triangle_count = triangle_counts[0]
         self._handle: Optional[int] = None
 
-        ir = self._compile(source)
-        pointer = vertices.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        handle = self.library.pygpgpu_optix_create(
-            ctypes.c_uint64(device_context or 0), ir, ctypes.c_uint64(len(ir)), pointer,
-            ctypes.c_uint64(vertices.shape[0]), ctypes.c_uint32(self.launch_params_size))
+        if ir is None:
+            if source is None:
+                raise ValueError("an OptixTracer needs either a program source or its IR")
+            ir = self._compile(source, include_dirs)
+        else:
+            # The caller already compiled this program; only the pipeline and BVH are new,
+            # which is what lets a scene rebuild reuse one kernel's own IR.
+            ir = bytes(ir)
+        counts = np.ascontiguousarray(triangle_counts, dtype=np.uint64)
+        pointer = self._vertices.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        count_ptr = counts.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+        entries: List[str] = [str(entry) for entry in (callable_entries or ())]
+        self.callable_entries = entries
+        entry_array = ((ctypes.c_char_p * len(entries))(
+            *(entry.encode("utf-8") for entry in entries)) if entries else None)
+        handle = self.library.pygpgpu_optix_create_scenes(
+            ctypes.c_uint64(device_context or 0), ir, ctypes.c_uint64(len(ir)),
+            ctypes.c_uint32(self.launch_params_size), ctypes.c_uint32(self.scene_count),
+            pointer, count_ptr,
+            (ctypes.cast(entry_array, ctypes.POINTER(ctypes.c_char_p))
+             if entry_array is not None else ctypes.POINTER(ctypes.c_char_p)()),
+            ctypes.c_uint32(len(entries)))
         if not handle:
             raise RuntimeError(self._error("the OptiX pipeline did not build"))
         self._handle = handle
 
-    def _compile(self, source: str) -> bytes:
+    def _compile(self, source: str, include_dirs: Optional[List[str]] = None) -> bytes:
         """Compile the device program to OptiX IR and read the bytes back."""
         with tempfile.TemporaryDirectory(prefix="pygpgpu_optix_") as scratch:
             ir_path = os.path.join(scratch, "program.optixir")
-            compile_to_optix_ir(source, ir_path)
+            compile_to_optix_ir(source, ir_path, include_dirs=include_dirs)
             with open(ir_path, "rb") as handle:
                 return handle.read()
 
@@ -61,27 +113,35 @@ class OptixTracer:
         text = detail.decode("utf-8", "replace") if detail else ""
         return f"{prefix}: {text}" if text else prefix
 
+    def traversable_at(self, scene: int) -> int:
+        """The traversable handle for scene ``scene``."""
+        self._require_live()
+        return int(self.library.pygpgpu_optix_traversable_at(self._handle,
+                                                             ctypes.c_uint32(scene)))
+
     @property
     def traversable(self) -> int:
-        """The traversable handle the generated program traces through."""
+        """The traversable handle scene 0's generated program traces through."""
+        return self.traversable_at(0)
+
+    def triangle_count_built_at(self, scene: int) -> int:
         self._require_live()
-        return int(self.library.pygpgpu_optix_traversable(self._handle))
+        return int(self.library.pygpgpu_optix_triangle_count_at(self._handle,
+                                                                ctypes.c_uint32(scene)))
 
     @property
     def triangle_count_built(self) -> int:
+        return self.triangle_count_built_at(0)
+
+    def vertices_at(self, scene: int) -> int:
+        """The device address of scene ``scene``'s world-space vertex list."""
         self._require_live()
-        return int(self.library.pygpgpu_optix_triangle_count(self._handle))
+        return int(self.library.pygpgpu_optix_vertices_at(self._handle,
+                                                          ctypes.c_uint32(scene)))
 
     @property
     def vertices(self) -> int:
-        """The device address of the world-space vertex list the structure was built from.
-
-        The closest-hit program reads it to answer the geometric normal in the oracle's own
-        formula, so a hit record carries the same normal on both paths. It is the build's
-        own buffer rather than a second upload, because two copies could drift.
-        """
-        self._require_live()
-        return int(self.library.pygpgpu_optix_vertices(self._handle))
+        return self.vertices_at(0)
 
     def launch(self, params: bytes, width: int = 1) -> None:
         """Copy the parameter block and run the raygen over ``width`` work items."""
@@ -122,4 +182,4 @@ class OptixTracer:
             pass
 
 
-__all__ = ["OptixTracer"]
+__all__ = ["OptixTracer", "available"]

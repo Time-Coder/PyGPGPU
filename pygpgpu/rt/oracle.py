@@ -15,11 +15,11 @@ The constants and the barycentric formula are the contract's, written once here.
 """
 from __future__ import annotations
 
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
-from .hit import Hit, _hit, miss
+from .hit import Hit, Ray, _hit, miss
 from .scene import Scene
 from .triangles import Triangles
 
@@ -136,9 +136,32 @@ def _ray_vector(value: object, what: str) -> np.ndarray:
     return array
 
 
-def trace(scene: Scene, origin: object, direction: object,
-          tmin: float = 1e-3, tmax: float = float("inf")) -> Hit:
+def _ray_window(origin: object, direction: Optional[object],
+                tmin: Optional[float], tmax: Optional[float]) -> Tuple[object, object, float, float]:
+    """``(origin, direction, tmin, tmax)`` from either spelling.
+
+    A ``Ray`` carries its own window, so no second argument is accepted with it; the
+    origin/direction shorthand keeps the explicit ``tmin=1e-3`` / ``tmax=+inf`` defaults.
+    """
+    if isinstance(origin, Ray):
+        if direction is not None or tmin is not None or tmax is not None:
+            raise TypeError(
+                "trace(scene, ray) takes only the scene and the ray: a Ray carries its own "
+                "origin, direction, tmin and tmax")
+        return origin.origin, origin.direction, float(origin.tmin), float(origin.tmax)
+    if direction is None:
+        raise TypeError(
+            "trace(scene, origin, direction) needs a direction, or pass one rt.Ray as "
+            "trace(scene, ray)")
+    return (origin, direction,
+            1e-3 if tmin is None else float(tmin),
+            float("inf") if tmax is None else float(tmax))
+
+
+def trace(scene: Scene, origin: object, direction: Optional[object] = None,
+          tmin: Optional[float] = None, tmax: Optional[float] = None) -> Hit:
     """The nearest hit of a ray against the scene, or a miss."""
+    origin, direction, tmin, tmax = _ray_window(origin, direction, tmin, tmax)
     triangles, instance_ids, primitive_ids = _world_triangles(scene)
     if triangles.shape[0] == 0:
         return miss()
@@ -161,9 +184,10 @@ def trace(scene: Scene, origin: object, direction: object,
                 int(instance_ids[index]), uv)
 
 
-def trace_any(scene: Scene, origin: object, direction: object,
-              tmin: float = 1e-3, tmax: float = float("inf")) -> bool:
+def trace_any(scene: Scene, origin: object, direction: Optional[object] = None,
+              tmin: Optional[float] = None, tmax: Optional[float] = None) -> bool:
     """Whether any triangle in the scene blocks the ray inside the window."""
+    origin, direction, tmin, tmax = _ray_window(origin, direction, tmin, tmax)
     triangles, _instance_ids, _primitive_ids = _world_triangles(scene)
     if triangles.shape[0] == 0:
         return False

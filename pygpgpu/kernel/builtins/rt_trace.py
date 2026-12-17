@@ -17,7 +17,7 @@ is traversed serially -- the interpreter's answer, not a device one.
 """
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from ...rt.hit import Hit
@@ -27,20 +27,21 @@ T_MIN = 1e-3
 T_MAX = float("inf")
 
 
-def trace(scene: "Scene", origin: object, direction: object,
-          tmin: float = T_MIN, tmax: float = T_MAX) -> "Hit":
+def trace(scene: "Scene", origin: object, direction: Optional[object] = None,
+          tmin: Optional[float] = None, tmax: Optional[float] = None) -> "Hit":
     """The nearest hit of the ray against ``scene``, inside ``[tmin, tmax]``.
 
     Returns an :class:`rt.Hit`; ``if hit:`` is the miss test. The device backends
     traverse an accelerated structure, the ``python`` backend walks the scene's
     triangles, and both answer the same record (``docs/rt-plan.md``, section 4).
+    ``trace(scene, ray)`` accepts an :class:`rt.Ray` instead of origin/direction.
     """
     from ...rt import oracle
     return oracle.trace(scene, origin, direction, tmin, tmax)
 
 
-def trace_any(scene: "Scene", origin: object, direction: object,
-              tmin: float = T_MIN, tmax: float = T_MAX) -> bool:
+def trace_any(scene: "Scene", origin: object, direction: Optional[object] = None,
+              tmin: Optional[float] = None, tmax: Optional[float] = None) -> bool:
     """Whether any triangle blocks the ray inside ``[tmin, tmax]`` (a shadow ray)."""
     from ...rt import oracle
     return oracle.trace_any(scene, origin, direction, tmin, tmax)

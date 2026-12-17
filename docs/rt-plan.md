@@ -1,10 +1,12 @@
 # Ray tracing: design and v1 plan
 
-**Status:** v1 design settled; not yet implemented. This document is the executable
-contract for v1 — every item below is either a rule the code must follow or a test that
-must exist before the bullet is considered done. The code will live in `pygpgpu/rt/`;
-the kernel-side builtins in `pygpgpu/kernel/builtins/` + `pygpgpu/kernel/device_builtins/`;
-the per-backend bindings in `pygpgpu/{cuda,hip,metal}/`.
+**Status:** v1 design landed; the CUDA backend compiles a ``@kernel`` trace body into an
+OptiX raygen program on the RT cores when OptiX is usable, keeping the linear device loop
+as the fallback. This document is the executable contract for v1 -- every item below is
+either a rule the code must follow or a test that must exist before the bullet is
+considered done. The code lives in `pygpgpu/rt/`; the kernel-side builtins in
+`pygpgpu/kernel/builtins/` + `pygpgpu/kernel/device_builtins/`; the per-backend bindings in
+`pygpgpu/{cuda,hip,metal}/`.
 
 Sections are labelled the way `docs/autodiff-plan.md` labels its own:
 
@@ -33,10 +35,17 @@ by object identity the way `atomic_add` is.
 
 **Non-goals for v1** (each has a v2/v3 home in the design discussion, none is in scope):
 custom primitives, spheres, curves, motion blur, vertex normals, multi-level scenes,
-per-geometry shading dispatch, `trace` inside a device helper, `trace` inside `@graph`,
-handwritten `.cl`/`.cu`/`.hip` use of the unified layer, gnp device-resident geometry built
-zero-copy, and the USD adapter (host-side, may land later without touching the kernel
-surface).
+per-geometry shading dispatch, `trace` inside `@graph`, handwritten `.cl`/`.cu`/`.hip` use
+of the unified layer, gnp device-resident geometry built zero-copy, and the USD adapter
+(host-side, may land later without touching the kernel surface).
+
+**Landed extensions beyond the initial v1 cut:** first-class `rt.Ray` overloads and
+`Scene.trace`/`Scene.trace_any` kernel sugar; OptiX continuation callables (a tracing Python
+helper called from a kernel body, promoted without a decorator); and the unified
+cross-backend implementations (CUDA/OptiX + linear fallback, HIP RT, Metal Ray Tracing,
+Python oracle, OpenCL named refusal). See `docs/rt-progress.md`, `docs/rt-ray-plan.md`,
+`docs/rt-callables-plan.md`, `docs/rt-optix-binding-gaps.md` and
+`docs/rt-backends-plan.md`.
 
 ---
 
@@ -152,6 +161,13 @@ trace_any(scene, origin, direction, tmin=1e-3, tmax=float("inf")) -> bool
 a future version may add it as a trailing keyword without breaking the four positional
 forms above.
 
+**Decision -- the free functions are canonical, and `Scene.trace(...)` /
+`Scene.trace_any(...)` are equivalent method sugar.** The host methods delegate to the
+oracle; inside a kernel body the translator recognizes the Scene parameter (by the four
+flattened arrays it produced) and lowers both spellings through the same builtin path,
+including keyword `tmin`/`tmax`. This is one emitted traversal, not a second device
+implementation.
+
 ### 4.2 The `Hit` record
 
 | Field | Type | Meaning |
@@ -196,8 +212,10 @@ ordinary member access and truthiness.
 
 * a `trace`/`trace_any` call in a **host region** (above the first magic loop, between
   passes, or in the tail) — the host has no scene to traverse;
-* a `trace`/`trace_any` call inside a **device helper** (v1; the argument forwarding that
-  would make it legal is v2 work);
+* a `trace`/`trace_any` call inside a **device helper** on a backend/context that cannot
+  forward the scene handle (CUDA/OptiX promotes tracing helpers to continuation callables;
+  HIP RT and Metal forward the hidden scene handle; the refusal is explicit where a shape is
+  not supported);
 * a `trace`/`trace_any` call inside a **`@graph` body** (OptiX's launch is not graph-capturable
   and the other backends have no graph accelerator node);
 * an argument 0 that is not an `rt.Scene` parameter;
@@ -217,7 +235,7 @@ spelling), wrong shape, an empty geometry, a non-4×4 transform, an id outside `
 | geometry | `optixBuildInput` triangles | `hiprtTriangleMeshPrimitive` | triangle geometry descriptor |
 | instance | IAS instance | `hiprtGeomInstance` | instance descriptor |
 | `trace` | `optixTrace` + synthesized payload | `hiprtSceneTrace` | `intersector::intersect` |
-| `trace_any` | `TERMINATE_ON_FIRST_HIT` | any-hit query flag | `accept_first_intersection` |
+| `trace_any` | `optixTrace` hit flag (same payload/window) | any-hit query flag | `accept_first_intersection` |
 | hit read | synthesized `__closesthit__` + one SBT record per instance | inline + auto-bound vertex buffers | inline + auto-bound vertex buffers |
 | work-item id | `optixGetLaunchIndex` (raygen) | existing HIP launch | existing MSL dispatch |
 | kernel args | params struct via SBT/constant | ordinary args + scene handle | ordinary args + `setAccelerationStructure` |
@@ -280,6 +298,12 @@ first on hardware because it is the smallest binding that proves the unified sem
 against the oracle; M5 is last because its pipeline complexity would otherwise stall the
 feedback loop.
 
+**Status of delivery:** M0–M2 and M5 landed; M3 (HIP RT) landed and verified on the
+development AMD GPU; M4's Metal implementation landed in source but remains
+hardware-unverified on the Windows development machine (capability probe/named refusal and
+skip-aware tests); M6's tracing example suite is covered by `examples/26_rt_*`,
+`examples/27_rt_shadow_rays.py` and `tests/test_rt_cross_backend.py`.
+
 **M0 is committed to the full adopt-or-copy rule** (not "copy first, adopt later"): the
 dirty-tracking tests would otherwise have to be rewritten.
 
@@ -306,7 +330,8 @@ dirty-tracking tests would otherwise have to be rewritten.
 
 ## 11. Decisions taken (summary)
 
-1. Two functions, two value types; no `Ray`, no `Scene` method.
+1. Two traversal functions plus `Scene` method sugar and the first-class `Ray` record
+   (`Hit` remains the frozen result record).
 2. Full `Hit` frozen in v1.
 3. `Triangles` (a triangle build input), not `Mesh`.
 4. No `build()`/`update()`; launch-time reconciliation in three constant-time tiers.

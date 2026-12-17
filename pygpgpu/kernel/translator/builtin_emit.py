@@ -17,6 +17,7 @@ from ..device_builtins import (
     emit_atomic,
     emit_barrier,
     emit_index,
+    emit_optix_index,
 )
 from .notation import (
     BLOCK_ARRAY,
@@ -139,11 +140,14 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
                 self._error(f"gpu.{name}(dim) requires a constant integer dimension (0, 1 or 2)", node)
             if name in ("get_global_id", "get_global_size", "global_id"):
                 self.uses_global_id = True
+            if self._optix_syntax:
+                return emit_optix_index(name, int(node.args[0].value)), "int"
             return emit_index(name, node.args[0].value, self.backend), "int"
 
         if name == "barrier":
             if args:
                 self._error("gpu.barrier() takes no arguments", node)
+            self.uses_barrier = True
             if self._metal_syntax:
                 # The Metal barrier spins on a device counter (see
                 # `metal_codegen.barrier` for why the plain fence is not emitted);

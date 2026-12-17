@@ -95,6 +95,29 @@ class _CompileTranslateMixin:
         if self._domain:
             self._apply_declared_domain(plan.translator)
         plan.translator.translate()
+        if backend == "hip":
+            translators = [plan.translator] + list(
+                getattr(plan.translator, "phase_translators", ()) or ())
+            if any(getattr(candidate, "uses_trace", False) for candidate in translators):
+                from ...rt import hiprt
+
+                usable, reason = hiprt.available(
+                    str(getattr(device_obj, "arch", "") or ""))
+                if not usable:
+                    raise SyntaxError(
+                        f"gpu.trace() has no hip implementation here: HIP RT is "
+                        f"unavailable ({reason})")
+        if backend == "metal":
+            translators = [plan.translator] + list(
+                getattr(plan.translator, "phase_translators", ()) or ())
+            if any(getattr(candidate, "uses_trace", False) for candidate in translators):
+                from ...rt import metal_scene
+
+                usable, reason = metal_scene.available()
+                if not usable:
+                    raise SyntaxError(
+                        f"gpu.trace() has no metal implementation here: Metal Ray "
+                        f"Tracing is unavailable ({reason})")
         # The name has to cover what the translator actually declares. `sig` is built from
         # the *argument types* the caller passed, which do not include the extent parameters
         # derived from the body, the outer-scope values or the shared buffers -- so a body
@@ -113,4 +136,123 @@ class _CompileTranslateMixin:
         # One kernel per magic loop: a body with several renders several, launched in order
         # so the arrays stay on the device between them.
         plan.rendered:List[Tuple[str, str]] = plan.translator.render_kernels(plan.c_name)
+        plan.optix_enabled = False
+        plan.optix_raygen_body = None
+        plan.optix_declarations = None
+        plan.optix_reason = ""
+        self._lower_optix_trace(plan, args, arg_types, self_types, owner, backend,
+                                argument_names, self_struct_members, self_struct_type)
+
+    def _lower_optix_trace(self, plan:object, args:List[object], arg_types:List[object],
+                           self_types:List[object], owner:Optional[type], backend:str,
+                           argument_names:Optional[List[str]],
+                           self_struct_members:Optional[Dict[str, str]],
+                           self_struct_type:object)->None:
+        """Translate the body a second time as an OptiX raygen when it traces a scene.
+
+        The linear CUDA traversal is already rendered as the fallback; an OptiX program is
+        only possible for CUDA, a single magic-loop phase and a body that calls trace. When
+        OptiX is not usable here the linear kernel simply runs as before.
+        """
+        translator = plan.translator
+        traces:bool = bool(translator.uses_trace or any(
+            phase.uses_trace for phase in translator.phase_translators))
+        if backend != "cuda" or not traces:
+            return
+        body_translators:List[object] = list(translator.phase_translators) or [translator]
+        for candidate in body_translators:
+            if candidate.local_buffers or candidate.uses_barrier \
+                    or candidate.nests_a_launch or candidate.uses_native_recursion:
+                plan.optix_reason = (
+                    "native recursion is rejected in an OptiX module (convert it to a loop)"
+                    if candidate.uses_native_recursion
+                    else ("work-group shared memory/barriers have no raygen lowering"
+                          if candidate.local_buffers or candidate.uses_barrier
+                          else "nested device launches have no OptiX dynamic parallelism"))
+                return
+        try:
+            from ...rt.optix_tracer import available as _optix_available
+            usable, reason = _optix_available()
+        except Exception as error:  # noqa: BLE001 - one unavailable backend must not fail a launch
+            usable, reason = False, str(error)
+        if not usable:
+            plan.optix_reason = reason
+            return
+        from ..translator import FunctionTranslator
+        scene_names:List[str] = [
+            parameter[len("_rt_vertices_"):]
+            for parameter, _parameter_type in translator.params
+            if parameter.startswith("_rt_vertices_")]
+        plan.optix_scene_count:int = max(len(scene_names), 1)
+        optix_translator = FunctionTranslator(
+            self.raw_func, list(arg_types) + list(self_types), plan.codegen_backend,
+            self._resolve_global, {}, is_kernel=True,
+            self_param=self._self_param, self_attr_types=plan.self_attr_types,
+            self_owner=owner, launch_backend=backend,
+            self_struct_members=self_struct_members, self_struct_type=self_struct_type,
+            struct_arg_classes=plan.struct_arg_classes,
+            host_creation_values=plan.creation_values,
+            host_region_values=plan.region_values,
+            host_executed_lines=plan.executed_lines,
+            type_map=self._type_map, argument_values=list(args),
+            object_array_members=(getattr(self, "_object_array_members", None) or {}),
+            argument_names=(list(argument_names) if argument_names else None),
+            optix=True, optix_scene_names=scene_names)
+        if self._domain:
+            self._apply_declared_domain(optix_translator)
+        optix_translator.translate()
+        optix_phases:List[object] = list(optix_translator.phase_translators) \
+            or [optix_translator]
+        for candidate in [optix_translator] + optix_phases:
+            if candidate.local_buffers or candidate.uses_barrier \
+                    or candidate.uses_native_recursion or candidate.nests_a_launch:
+                plan.optix_reason = (
+                    "native recursion is rejected in an OptiX module (convert it to a loop)"
+                    if candidate.uses_native_recursion
+                    else "the OptiX lowering declared work-group storage or nested launches")
+                return
+        expected_phases:List[object] = list(translator.phase_translators) or [translator]
+        if len(optix_phases) != len(expected_phases):
+            plan.optix_reason = "the OptiX lowering changed the number of kernel phases"
+            return
+        from ...rt import optix_codegen, optix_kernel
+        phase_declarations:List[List[str]] = []
+        phase_bodies:List[str] = []
+        for index, optix_phase in enumerate(optix_phases):
+            declarations = list(expected_phases[index].parameter_declarations())
+            if list(optix_phase.parameter_declarations()) != declarations:
+                plan.optix_reason = "the OptiX lowering changed the kernel signature"
+                return
+            supported, reason = optix_kernel.can_lower(declarations, plan.optix_scene_count)
+            if not supported:
+                plan.optix_reason = reason
+                return
+            try:
+                binding_lines = [
+                    (f"OptixTraversableHandle {optix_codegen.scene_handle_local(scene)} = "
+                     f"params.{optix_codegen.scene_handle_field(scene)};")
+                    for scene in range(plan.optix_scene_count)]
+                for declaration in declarations:
+                    name = optix_codegen.parameter_name(declaration)
+                    binding_lines.append(f"{declaration} = params.{name};")
+            except ValueError as error:
+                plan.optix_reason = str(error)
+                return
+            phase_declarations.append(declarations)
+            phase_bodies.append(optix_phase.render_optix_raygen_body(binding_lines))
+        plan.optix_declarations = phase_declarations[0]
+        plan.optix_raygen_body = phase_bodies[0]
+        if len(phase_declarations) > 1:
+            plan.optix_phase_declarations = phase_declarations
+            plan.optix_phase_raygen_bodies = phase_bodies
+        from ..translator.device_call import _dependency_order
+        plan.optix_callables = list(optix_translator._optix_callable_entries)
+        plan.optix_helper_pieces = [
+            str(entry["code"]) for entry in _dependency_order(
+                optix_translator.device_cache)
+            if isinstance(entry.get("code"), str) and entry.get("code")]
+        for helper_source in optix_translator.device_helpers:
+            if helper_source not in translator.device_helpers:
+                translator.device_helpers.append(helper_source)
+        plan.optix_enabled = True
 

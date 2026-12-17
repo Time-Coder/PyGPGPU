@@ -129,8 +129,20 @@ class HipCompiler:
         # function, the Bessel functions); the rest -- `fminf`, `fmaxf`, `fmaf`,
         # `copysignf`, `remainderf`, `nextafterf`, `ldexpf`, `powf` -- are the C++
         # standard library's, and a device source that calls one needs this header.
-        clean_code:str = ('#include <hip/hip_runtime.h>\n#include <cmath>\n'
-                          'extern "C" {\n#line 1\n' + parser.clean_code + "\n}")
+        uses_hiprt:bool = "hiprt" in parser.clean_code
+        prefix:str = "#include <hip/hip_runtime.h>\n#include <cmath>\n"
+        if uses_hiprt:
+            # HIP RT's traversal templates come from this header; the linker needs
+            # the two callback names its bitcode references even when triangle
+            # traversal uses the built-in intersection.
+            prefix += ("#include <hiprt/hiprt_device.h>\n"
+                       "__device__ bool filterFunc(unsigned int, unsigned int, "
+                       "const hiprtFuncTableHeader&, const hiprtRay&, void*, "
+                       "const hiprtHit&) { return true; }\n"
+                       "__device__ bool intersectFunc(unsigned int, unsigned int, "
+                       "const hiprtFuncTableHeader&, const hiprtRay&, void*, "
+                       "hiprtHit&) { return false; }\n")
+        clean_code:str = (prefix + 'extern "C" {\n#line 1\n' + parser.clean_code + "\n}")
         existing:Optional[str] = None
         if os.path.isfile(clean_path):
             with open(clean_path, "r", encoding="utf-8") as file:
@@ -170,6 +182,14 @@ class HipCompiler:
                 f"--offload-arch={arch}",
                 "-O2", "-w",
             ]
+            if uses_hiprt:
+                from ...rt import hiprt  # noqa: PLC0415 (hip backend -> rt lazily)
+
+                bitcode, reason = hiprt.link_bitcode(arch)
+                if bitcode is None:
+                    raise RuntimeError(
+                        f"HIP RT bitcode is unavailable for {arch}: {reason}")
+                cmd.extend(["-Xclang", "-mlink-bitcode-file", "-Xclang", bitcode])
             rocm_include = os.path.join(os.path.dirname(os.path.dirname(self.clang_path())), "include")
             if os.path.isdir(rocm_include):
                 cmd.extend(["-isystem", rocm_include])

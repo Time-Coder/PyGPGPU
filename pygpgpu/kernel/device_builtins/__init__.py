@@ -21,11 +21,14 @@ from .index import (
     INDEX_BUILTINS,
     INDEX_VECTOR_AXES_CUDA,
     INDEX_VECTOR_AXES_OPENCL,
+    INDEX_VECTOR_AXES_OPTIX,
     INDEX_VECTOR_BUILTINS,
+    INDEX_VECTOR_BUILTINS_OPTIX,
     INDEX_VECTOR_OPENCL,
     dim_component,
     emit_barrier,
     emit_index,
+    emit_optix_index,
 )
 from .atomics import (
     ATOMIC_BUILTINS,

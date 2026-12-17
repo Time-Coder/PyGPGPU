@@ -90,6 +90,9 @@ func_signatures = {
     # hipError_t hipGetDeviceProperties(hipDeviceProp_t* prop, int device)
     "hipGetDeviceProperties": {"args": {"prop": c_void_p, "device": c_int}, "restype": c_int},
 
+    # hipError_t hipCtxGetCurrent(hipCtx_t* ctx)
+    "hipCtxGetCurrent": {"args": {"ctx": POINTER(c_void_p)}, "restype": c_int},
+
     "hipDeviceSynchronize": {"args": {}, "restype": c_int},
 
     # hipError_t hipMalloc(void* dev, size_t size)

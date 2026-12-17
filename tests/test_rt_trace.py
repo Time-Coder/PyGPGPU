@@ -1,13 +1,9 @@
 """``trace`` / ``trace_any`` on the device, against the oracle.
 
-The device path is one loop over the scene's flattened triangles; the oracle walks the same
-triangles with the same Moller-Trumbore test. These tests therefore assert the two agree
-field by field, which is the contract ``docs/rt-plan.md`` section 4 states.
-
-Only CUDA has a device implementation today; the other device backends refuse the call by
-name, and that refusal is pinned too. The ray is built from a literal ``float3(...)`` in the
-body: a float3 **argument array** goes through the vector binding, which is a separate
-mechanism from this layer.
+CUDA traces on OptiX when usable (and the linear loop otherwise), HIP traces through
+HIP RT, and Metal traces through Metal Ray Tracing on a ray-tracing Mac; the interpreter
+backend is the serial oracle and OpenCL refuses traversal by name. These tests pin the
+shared contract field by field, including the OpenCL refusal.
 """
 from __future__ import annotations
 
@@ -20,7 +16,7 @@ from pygpgpu.rt import oracle
 F3 = float3
 
 #: The device backends with a traversal implementation.
-TRACING_BACKENDS = ("cuda",)
+TRACING_BACKENDS = ("cuda", "hip", "metal")
 
 
 @kernel
@@ -109,15 +105,14 @@ def test_a_transformed_instance_moves_the_hit():
     assert out[0] == pytest.approx(4.0)
 
 
-@pytest.mark.parametrize("backend", ["hip", "opencl"])
-def test_a_backend_without_a_traversal_refuses_by_name(backend):
+def test_a_backend_without_a_traversal_refuses_by_name():
     from pygpgpu.kernel.decorator import _probe_backend
 
-    if not _probe_backend(backend):
-        pytest.skip(f"no {backend} device to ask")
+    if not _probe_backend("opencl"):
+        pytest.skip("no opencl device to ask")
     out = np.zeros(7, np.float32)
-    with pytest.raises(SyntaxError, match=f"no {backend} implementation"):
-        shoot[backend](out, _scene())
+    with pytest.raises(SyntaxError, match="no opencl implementation"):
+        shoot["opencl"](out, _scene())
 
 
 @kernel

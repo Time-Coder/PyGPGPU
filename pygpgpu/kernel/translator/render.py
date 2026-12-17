@@ -55,17 +55,24 @@ class _RenderMixin:
 
 
     def render_device(self, c_name:str,
-                      shape_params:Optional[List[Tuple[str, int]]]=None)->str:
+                      shape_params:Optional[List[Tuple[str, int]]]=None,
+                      callable_entry:bool=False)->str:
         """Render a device function.
 
         ``shape_params`` are the (array, dimension) extents this helper indexes. They travel
         as extra int parameters, because a pointer carries no extents and the helper's
         multi-dimensional subscripting needs them.
+
+        ``callable_entry`` emits an ``extern "C" __device__`` OptiX continuation callable
+        entry (the program-group entry name is the caller's ``c_name``).
         """
         params:List[str] = []
         outer_names:Set[str] = set(self.outer_vars) | set(self.host_values) | set(self.host_scalars)
         for name, t in self.params:
             if name in outer_names:
+                continue
+            if self._metal_syntax and name.startswith("_rt_handle_"):
+                params.append(f"primitive_acceleration_structure {device_name(name)}")
                 continue
             if is_ptr(t):
                 # Every structure parameter is a pointer, and one whose members the body
@@ -163,7 +170,9 @@ class _RenderMixin:
         # it last (see _emit_device_call), after the exception pointers.
         params.extend(self.random_state_parameter())
         ret:str = (self.return_type or "void")
-        header:str = f"{self._device_qualifier()}{self._device_type(ret)} {c_name}({', '.join(params)})"
+        qualifier:str = ("extern \"C\" __device__ " if callable_entry
+                         else self._device_qualifier())
+        header:str = f"{qualifier}{self._device_type(ret)} {c_name}({', '.join(params)})"
         body:str = self._render_body()
         # No typedef block here: the caller emits every structure type once, ahead of all
         # the device functions (see PyKernel._compile). Repeating it per helper would define
@@ -281,6 +290,9 @@ class _RenderMixin:
         params:List[str] = []
         for name, t in self.params:
             if name in outer_names:
+                continue
+            if self._metal_syntax and name.startswith("_rt_handle_"):
+                params.append(f"primitive_acceleration_structure {device_name(name)}")
                 continue
             if is_ptr(t):
                 # A structure parameter is a pointer, and one the body never writes is
@@ -403,6 +415,23 @@ class _RenderMixin:
         """
         return hashlib.md5(";".join(self.parameter_declarations()).encode("utf-8")).hexdigest()[:8]
 
+
+    def render_optix_raygen_body(self, binding_lines:List[str])->str:
+        """The work item's body as the inside of ``__raygen__main()``.
+
+        The kernel's own parameter list can not be a function signature here -- a raygen
+        takes no arguments and reads ``__constant__ Params params`` instead -- so the
+        binding lines spell each parameter as a local read from its ``Params`` field.
+        Binding lines precede the body (and its hoisted declarations), so a user variable
+        that happens to be called ``params`` never shadows the global in the binding.
+        """
+        body_lines:List[str] = []
+        body_lines.extend(self.random_entry_lines())
+        body_lines.extend(self.lines)
+        body_lines.append("")
+        body:str = self._render_body(body_lines)
+        prefix:str = "\n".join(f"    {line}" for line in binding_lines)
+        return f"{prefix}\n{body}" if body else prefix
 
     def render_kernel(self, c_name:str)->str:
         params:List[str] = self.parameter_declarations()

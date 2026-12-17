@@ -12,8 +12,11 @@ miss test, in a kernel body as well as on the host.
 from __future__ import annotations
 
 import ctypes
+from typing import Tuple
 
 import numpy as np
+
+from ..vec_types import float3
 
 # The id a hit answers when the ray missed. A real instance or primitive id is a uint32,
 # so every id a caller can construct is excluded by this one spelling.
@@ -90,29 +93,81 @@ def _hit(hit: bool, t: float, position: object, normal: object,
     return record
 
 
-class Ray:
+def _components3(value: object, what: str) -> Tuple[float, float, float]:
+    """Three real components from a vector, sequence, or numpy row."""
+    axes = (getattr(value, "x", None), getattr(value, "y", None),
+            getattr(value, "z", None))
+    x, y, z = axes
+    if (isinstance(x, (int, float, np.number))
+            and isinstance(y, (int, float, np.number))
+            and isinstance(z, (int, float, np.number))):
+        return float(x), float(y), float(z)
+    array = np.asarray(value, dtype=np.float64)
+    if array.shape != (3,):
+        raise ValueError(
+            f"a Ray's {what} must have three components, got shape {array.shape}")
+    return float(array[0]), float(array[1]), float(array[2])
+
+
+class _RayLayout(ctypes.Structure):
+    """The fixed device layout of a ray: four fields, no padding surprises."""
+
+    _fields_ = [
+        ("origin", float3),
+        ("direction", float3),
+        ("tmin", ctypes.c_float),
+        ("tmax", ctypes.c_float),
+    ]
+
+
+class Ray(_RayLayout):
     """A ray: an origin, a direction, and the window it is allowed to hit in.
 
-    Host-side only in v1 -- a kernel body spells the two vectors out as ``trace`` arguments
-    rather than building this object -- but it is the value the oracle and the AD layer
-    think in, and the type v2's intersection callbacks receive.
+    The same fixed record travels on the host and in a kernel body, exactly like
+    ``Hit``. The four fields are ``origin``/``direction`` (``float3``),
+    ``tmin`` (default ``1e-3``) and ``tmax`` (default ``+inf``). On the host the two
+    vectors read as numpy float64 arrays (the pre-record API); on the device they
+    are ``float3`` values.
     """
-
-    __slots__ = ("origin", "direction", "tmin", "tmax")
 
     def __init__(self, origin: object, direction: object,
                  tmin: float = 1e-3, tmax: float = float("inf")) -> None:
-        self.origin = np.asarray(origin, dtype=np.float64)
-        self.direction = np.asarray(direction, dtype=np.float64)
+        ctypes.Structure.__init__(self)
+        self.origin = origin
+        self.direction = direction
         self.tmin = float(tmin)
         self.tmax = float(tmax)
 
+    @property
+    def origin(self) -> np.ndarray:
+        record = _RayLayout.origin.__get__(self)
+        return np.array([record.x, record.y, record.z], dtype=np.float64)
+
+    @origin.setter
+    def origin(self, value: object) -> None:
+        ox, oy, oz = _components3(value, "origin")
+        _RayLayout.origin.__set__(self, float3(ox, oy, oz))
+
+    @property
+    def direction(self) -> np.ndarray:
+        record = _RayLayout.direction.__get__(self)
+        return np.array([record.x, record.y, record.z], dtype=np.float64)
+
+    @direction.setter
+    def direction(self, value: object) -> None:
+        dx, dy, dz = _components3(value, "direction")
+        _RayLayout.direction.__set__(self, float3(dx, dy, dz))
+
     def at(self, t: float) -> np.ndarray:
         """The point at distance ``t`` along the ray."""
-        return self.origin + self.direction * t
+        return self.origin + self.direction * float(t)
 
     def __repr__(self) -> str:
-        return f"Ray(origin={self.origin}, direction={self.direction})"
+        origin = self.origin
+        direction = self.direction
+        return (f"Ray(origin=({origin[0]:g}, {origin[1]:g}, {origin[2]:g}), "
+                f"direction=({direction[0]:g}, {direction[1]:g}, {direction[2]:g}), "
+                f"tmin={self.tmin:g}, tmax={self.tmax:g})")
 
 
 # The numpy dtype of the record. `np.dtype(cls)` on a ctypes structure answers a structured
@@ -122,4 +177,8 @@ def hit_dtype() -> np.dtype:
     return np.dtype(Hit)
 
 
-__all__ = ["Hit", "MISS", "Ray", "hit_dtype", "miss"]
+def ray_dtype() -> np.dtype:
+    return np.dtype(Ray)
+
+
+__all__ = ["Hit", "MISS", "Ray", "hit_dtype", "miss", "ray_dtype"]

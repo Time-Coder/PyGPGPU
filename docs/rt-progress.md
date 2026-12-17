@@ -1,10 +1,16 @@
 """Progress log for the ray-tracing layer.
 
 Plan:    ``docs/rt-plan.md`` (the contract this file reports against).
-Status:  M0-M5 landed. The ``python`` backend runs the brute-force oracle; CUDA traces through
-         the ``trace``/``trace_any`` kernel builtins in a linear device loop; OptiX runs the
-         same queries as a ray-generation program on the RT cores, reached from the host
-         through ``rt.trace_optix``. hip, opencl and metal refuse traversal by name.
+Status:  M0-M5 landed, plus the cross-backend contract and the first-class Ray:
+         the ``python`` backend runs the brute-force oracle; CUDA traces through
+         ``trace``/``trace_any`` either in the linear device loop or, when OptiX is usable,
+         as a generated OptiX raygen program (including promoted continuation callables) on
+         the RT cores; HIP traces through a host-built HIP RT scene on every HIP device where
+         HIP RT is available (verified on the development machine); Metal emits Metal Ray
+         Tracing code and builds the host acceleration structure on macOS 11+ ray-tracing
+         GPUs (implementation hardware-unverified on the Windows development machine --
+         capability probe/named refusal and skip-aware tests); OpenCL refuses traversal by
+         name. ``rt.Ray`` is the first-class ctypes record overload shared by all paths.
 
 What landed
 -----------
@@ -24,6 +30,10 @@ Kernel surface
     ``pygpgpu.kernel.builtins.rt_trace`` defines ``trace`` / ``trace_any``; they are
     exported from the top level. Object-argument scanning and argument typing recognize
     a ``Scene`` as an opaque handle, so the interpreter accepts one today.
+    ``Scene.trace(...)`` / ``Scene.trace_any(...)`` are the OOP shorthand for the same
+    builtins: host calls delegate to the oracle, and inside a kernel body the translator
+    lowers the method spelling through the same builtin path (positional or keyword
+    ``tmin``/``tmax``).
 
 Tests
     ``tests/test_rt_scene.py``       ownership, validation, the reconciliation tiers.
@@ -31,9 +41,10 @@ Tests
     ``tests/test_rt_python_backend.py``  ``trace``/``trace_any`` from a real ``@kernel`` body.
     ``tests/test_rt_optix_probe.py`` SDK discovery, the ABI table, the exact table size.
     ``tests/test_rt_optix_pipeline.py``  the pipeline and a traced triangle against the oracle.
-    ``tests/test_rt_optix_trace_api.py``  ``rt.trace_optix`` against ``rt.trace_linear``: the
-                                     hit set, every record field (including the normal and the
-                                     barycentrics), the instance mapping and the ray window.
+    ``tests/test_rt_kernel_optix.py``  a ``@kernel`` body lowered to an OptiX raygen
+                                     program: hit/miss fields, windows, fallback, async.
+    ``tests/test_rt_scene_methods.py`` ``Scene.trace`` / ``Scene.trace_any`` host and kernel
+                                     shorthand through the same builtin lowering.
 
 Examples
     ``examples/22_rt_reference.py``  a CPU Whitted render over ``rt.Scene``; run it to
@@ -49,11 +60,9 @@ Examples
     ``examples/24_rt_optix.py``      the whole OptiX chain, with the acceleration structure's
                                      own behaviour printed.
     ``examples/25_rt_optix_benchmark.py``  the linear loop against the RT cores, same scene.
-    ``examples/26_rt_optix_and_kernel.py`` ``trace`` inside a ``@kernel`` against
-                                     ``rt.trace_optix`` side by side, and their agreement.
-    ``examples/27_rt_shadow_rays.py`` the host render loop: two RT-core batches per frame
-                                     (camera, then shadow), shaded and printed beside the
-                                     ``trace_linear`` reference.
+    ``examples/26_rt_optix_and_kernel.py`` a ``@kernel`` tracing many rays on the RT cores.
+    ``examples/27_rt_shadow_rays.py`` a per-pixel ``@kernel`` rendering a shadowed frame,
+                                     compared against the interpreter frame.
 
 Known limits found while landing M0/M1
 --------------------------------------
@@ -99,9 +108,10 @@ end to end before editing.
 
 ### Verified
 
-``tests/test_rt_trace.py`` (6 tests): the python backend traces through a kernel body; CUDA
-answers every field the oracle does (t, prim_id, inst_id, uv, normal); ``trace_any`` agrees;
-a transformed instance moves the hit; and hip/opencl refuse the call **by name**.
+``tests/test_rt_trace.py`` pins the python oracle, CUDA, HIP RT and the OpenCL refusal;
+``tests/test_rt_cross_backend.py`` runs one set of tracing kernels on every available
+device backend plus the oracle (record fields, misses, transforms/mirrors, windows,
+``trace_any``, the ``Ray`` overload, tracing helpers and multiple scenes).
 
 Measured on the RTX 4070, the canonical ray against the unit triangle:
 
@@ -120,10 +130,12 @@ Measured on the RTX 4070, the canonical ray against the unit triangle:
   like a vector-packing problem ("cannot pack ndarray as 3-component vector") was really the
   name list one entry short, so ``o`` received the scene's index buffer. Pinned by
   ``test_cuda_reads_a_ray_from_a_float3_array``.
-* hip / opencl / metal emit no traversal (a deliberate named refusal).
-* **No acceleration structure.** The device loop is linear over every triangle. Measured on
-  the RTX 4070 by ``examples/23_rt_performance.py``: 768 triangles per ray, 200 000 rays in
-  8.1 ms -- **24.6 Mray/s**. That is the baseline a BVH has to beat.
+* **OpenCL refuses traversal by name** (it has no standard ray-tracing API for these
+  kernels). CUDA, HIP and Metal have implementations; see below.
+* **No acceleration structure on CUDA's linear fallback.** The CUDA fallback loop is linear
+  over every triangle. Measured on the RTX 4070 by ``examples/23_rt_performance.py``: 768
+  triangles per ray, 200 000 rays in 8.1 ms -- **24.6 Mray/s**. That is the baseline the
+  OptiX BVH beat (and HIP RT applies its own BVH on the HIP backend).
 
 ### OptiX: the backend is built and measures 61x faster than the loop
 
@@ -176,62 +188,144 @@ The specific traps the C++ half avoids, each one measured:
 behaviour; ``tests/test_rt_optix_pipeline.py`` traces the sample triangle and compares with
 the oracle.
 
-### Still open
+### A ``@kernel`` body is compiled as an OptiX raygen program
 
-* **`trace` inside a `@kernel` still emits the linear loop**, and that is now a deliberate
-  boundary rather than a gap. An OptiX raygen program cannot be an ordinary kernel (see
-  below), so the two spellings have different launches; the RT-core path is
-  ``rt.trace_optix``, called from the host. ``examples/26_rt_optix_and_kernel.py`` shows both
-  side by side and checks that they agree.
-* hip / opencl / metal emit no traversal (a deliberate named refusal).
+The ``trace``/``trace_any`` kernel builtins no longer stop at the linear loop when CUDA has
+OptiX. ``pygpgpu/kernel/decorator/_compile_translate.py`` translates a trace-using body a
+second time with ``optix=True``: work-item dispatch reads ``optixGetLaunchIndex().x``, and
+``kernel/translator/rt_trace.py`` lowers each trace call to ``optixTrace``. The generated
+CUDA kernel is still compiled alongside it as the fallback.
 
-### The scale curve, measured
+``pygpgpu/rt/optix_kernel.py`` owns the host side of that launch:
 
-``rt.trace_optix`` against the ``@kernel`` linear loop, 50 000 rays, growing scene
-(RTX 4070):
+* ``optix_kernel.py`` compiles the program to IR once per source, caches the pipeline/BVH
+  per ``(program, scene revision, device context)``, uploads the per-triangle instance
+  table once per scene revision, packs the kernel's launch arguments into the ``Params``
+  block (``optix_kernel_params.py`` mirrors its ctypes layout), runs ``optixLaunch`` over
+  the launch's flat work-item count and copies written arrays/slots back.
+* The closest-hit and miss programs are the package's own (``optix_codegen.py``); the
+  closest-hit payload is the same eight-slot record the batch Program uses, and the
+  raygen's traversal helper fills ``Hit`` fields directly. The kernel body keeps writing
+  its usual arrays, atomics and return slots.
+* A body that calls ``trace`` still has its linear CUDA kernel available as the fallback:
+  ``supports_launch`` rejects shape-only gaps (a ``gnp`` array, multiple scenes, an empty
+  scene) and ``OptixTracer.available`` rejects a machine without the SDK/runtime, so the
+  ordinary CUDA traversal runs there without changing the API. A multi-phase body,
+  gid-style body or shared-memory body keeps the linear path for the same reason.
+* Recursive Python helpers keep the shared recursion passes: tail-recursive and
+  suspended-recursive helpers are converted to loops before codegen and therefore run
+  inside the OptiX raygen program (pinned in `tests/test_rt_kernel_optix.py`). A
+  non-convertible recursive helper that needs CUDA's native recursion is rejected by
+  OptiX's module compiler (call graph recursion is disallowed there), so the lowering
+  disables the OptiX path for that kernel and the linear CUDA kernel runs instead.
+* ``launch()`` runs the OptiX launch on a worker thread and resolves the returned future
+  after the read-backs and host tail; ``call()`` launches synchronously and runs the tail
+  inline.
 
-| triangles | linear | OptiX | speedup |
-| ---: | ---: | ---: | ---: |
-| 768 | 3.8 ms | 7.3 ms | 0.5x |
-| 3 072 | 8.6 ms | 6.5 ms | 1.3x |
-| 12 288 | 28.1 ms | 6.7 ms | 4.2x |
-| 49 152 | 117.6 ms | 9.2 ms | **12.7x** |
+``tests/test_rt_kernel_optix.py`` pins the raygen path's hit/miss fields against the
+oracle, the mirror-normal case, shadow-ray ``tmin``/``tmax``
+windows, the miss ``t=inf`` spelling, scalar ``float3`` ray arguments, returned values,
+asynchronous launches and the forced linear fallback. HIP and Metal trace through their
+own backends (HIP RT / Metal Ray Tracing), and OpenCL emits no traversal (a deliberate
+named refusal).
 
-The OptiX column is nearly flat because a BVH makes traversal logarithmic in the triangle
-count; the linear column grows with every triangle. A small scene therefore pays more for the
-OptiX launch and per-call buffers than it saves -- which is why both spellings stay.
+**Landed next (was planned here):** OptiX callable programs auto-promoted from tracing
+Python helpers (CC continuation callables and callable SBT records); OptiX kernel
+parameter/body coverage below; the cross-backend implementations
+(HIP RT is verified on the development AMD GPU; Metal Ray Tracing is implemented and
+hardware-unverified on a Mac; CUDA keeps OptiX with its linear fallback; Python is the
+oracle; OpenCL refuses by name); and the first-class ``rt.Ray`` record (and
+``trace(scene, ray)`` / ``scene.trace(ray)`` overloads preserving the origin/direction
+shorthand). Details follow in the sections below; the design records live in
+``docs/rt-callables-plan.md``, ``docs/rt-optix-binding-gaps.md``,
+``docs/rt-backends-plan.md`` and ``docs/rt-ray-plan.md``.
 
-### The batch API: `rt.trace_optix`, and where it is called from
+### First-class ``rt.Ray`` (landed)
 
-`trace_optix` is a **host** call, not a second emission of the `trace` builtin, and the reason
-is a hard OptiX rule: `optixTrace` is only legal inside a ray-generation, closest-hit, miss or
-callable program. A `__global__` kernel is none of those, so a `@kernel` body cannot contain
-`optixTrace` at all. What the backend does instead is generate a raygen program of its own and
-launch it over a batch of rays.
+``pygpgpu/rt/hit.py`` defines ``Ray`` as a 32-byte ctypes record (origin/direction
+``float3``, ``tmin``/``tmax``) with host properties returning numpy arrays and ``at(t)``.
+The oracle, ``Scene.trace``/``trace_any`` and the kernel translator recognize a Ray
+argument and unpack its four fields; the origin/direction shorthand is unchanged. Explicit
+extra window arguments with a Ray are refused. Kernels can construct ``Ray`` values and
+reuse them; helper forwarding and host/device field layout are covered by
+``tests/test_rt_ray.py`` and the cross-backend suite.
 
-The two spellings therefore answer different questions, and both are needed:
+### OptiX parameter coverage and multiple scenes (landed)
 
-| spelling | runs in | a batch is |
-| --- | --- | --- |
-| `trace(scene, o, d)` | a `@kernel` body | the work items the launch already has |
-| `rt.trace_optix(scene, o, d)` | ordinary Python | every row of `o`/`d` |
+``optix_kernel_params.py`` mirrors CUDA's vector alignment (2/3/4-byte component widths,
+including explicit padding) for by-value vectors, complex ``c64``/``c128`` records, image
+texture/surface handles, ``ctypes.Union``/``Array`` records, ``gnp`` arrays staged through
+their host bytes, and the named ``np.void`` pointer fallback. ``optix_codegen.py`` /
+``optix_kernel.py`` support multiple ``Scene`` arguments as one GAS/Params handle pair per
+scene with per-scene closest-hit entries and SBT offsets, multi-phase bodies (one OptiX
+program source per pass, shared helper/cache), and gid-style bodies via the flat launch
+index. Shared/work-group memory with ``barrier()``, nested launches and native recursion
+remain explicit linear-CUDA fallbacks with recorded ``optix_reason``; pinned by
+``tests/test_rt_kernel_optix_params.py``, ``tests/test_rt_kernel_optix_multi_scene.py``
+and ``tests/test_rt_kernel_optix_body_shapes.py``.
 
-Inside a `@kernel`, `trace` still lowers to the linear device loop -- deliberately, and the
-docs' "Still open" note above records it. The RT-core path is the host batch call.
+### OptiX continuation callables (landed)
 
-That shape is what a render loop wants anyway. A frame is a sequence of batches whose sizes are
-all known before each launch:
+A Python helper called from a tracing body that itself reaches ``trace``/``trace_any`` is
+promoted transitively to an OptiX **continuation callable** (CC) program. Pure helpers stay
+ordinary ``__device__`` functions. Each monomorphized helper specialization gets a stable
+SBT slot/entry name; call sites lower to ``optixContinuationCall<ReturnT>(slot, ...)``;
+``optix_native.cpp`` creates ``OPTIX_PROGRAM_GROUP_KIND_CALLABLES`` groups, packs callable
+SBT records and raises continuation depth/stack limits; the simple CST/CUDA source compiler
+also resolves the trace helper before helper definitions and supplies the empty
+``COMPLEX_UNUSED`` macro. Pinned by ``tests/test_rt_kernel_callables.py`` (pure helper,
+tracing helper, specializations, nested helpers, tail-recursive callable).
 
-```
-camera rays    --trace_optix--> hits
-hit points     --trace_optix, tmax = light distance--> shadow rays
-shading        --numpy, or a @kernel over the flat arrays--> pixels
-```
+### HIP RT backend (landed, verified on the development AMD GPU)
 
-and a path tracer is the same loop with one batch per bounce. `examples/27_rt_shadow_rays.py`
-is that loop: 64x36 camera rays, one shadow batch, a Lambert shade, printed twice -- once from
-`trace_optix` and once from `trace_linear` -- with the largest per-pixel difference printed
-after. On the RTX 4070 it reports `0.000000`.
+``pygpgpu/rt/hiprt.py`` lazily loads ROCm's ``hiprt*.dll``/``libhiprt*.so``, binds the
+host C++ ABI through ctypes (struct layouts match ``hiprt_types.h``: 16/8/128/16/80/64
+bytes for context/options/geometry/instance/scene/frame), extracts the architecture's raw
+device bitcode from the ROCm ``hiprt*.bc`` bundle and links it through ``HipCompiler`` with
+``filterFunc``/``intersectFunc`` stubs. ``pygpgpu/rt/hiprt_scene.py`` owns one HIP RT
+context/geometry/scene plus device buffers per ``(scene, backend, device)``; a transform
+edit refits in place with the same handles, a geometry edit rebuilds and releases the old
+binding; empty scenes carry a null handle and miss on device. The flattened scene carries
+a hidden ``_rt_handle_<scene>`` parameter (and helpers receive it through the shared scene
+argument expansion); ``translator/rt_trace.py`` emits a HIP RT device helper for
+``trace``/``trace_any``. A tracing body refuses by name with the capability reason when
+HIP RT is unavailable, while a non-tracing scene kernel still launches. Pinned by
+``tests/test_rt_kernel_hiprt.py`` (binding layouts, hit fields/windows/mirrors, Ray/helper/
+two-scene/gid/empty, refit/rebuild, unavailable refusal) and the cross-backend suite.
+Measured on the development AMD Radeon 610M (gfx1036, ROCm 7.2): HIP RT traversal hits
+the unit triangle with the oracle's t/uv/normal/ids.
+
+### Metal Ray Tracing backend (landed in source; hardware-unverified on this machine)
+
+``pygpgpu/rt/metal_scene.py`` probes ``MTLPrimitiveAccelerationStructureDescriptor`` and
+``supportsRaytracing`` on macOS, builds one primitive acceleration structure from the
+world-space flattened triangles (with refit on transform-only edits and rebuild on
+geometry changes), and reports the platform requirement off Darwin. The generated MSL
+kernel declares the hidden scene handle as ``primitive_acceleration_structure`` (the
+Metal argument-table binding uses ``setAccelerationStructure:atBufferIndex:``); a
+``metal_trace_source`` helper uses ``intersector<triangle_data>`` to fill the same Hit
+record fields, including the barycentric coordinates and the oracle's cross-product normal.
+``tests/test_rt_cross_backend.py`` includes Metal in its available-backend parameterization
+and skips it with the capability reason when unavailable. Because the development host is
+Windows, the Metal path's runtime behavior has not been executed on hardware; that remains
+to be verified on a macOS ray-tracing GPU.
+
+### OpenCL and host-batch API
+
+OpenCL still refuses traversal by name with a positioned message. The intermediate host
+batch API (``rt.trace_optix`` / ``rt.trace_linear``) stays removed: every trace goes
+through ``@kernel`` + ``trace``/``trace_any`` with ``pygpgpu.rt.oracle`` as the interpreter
+reference.
+
+### The intermediate host batch API was removed
+
+An earlier intermediate step exposed ``rt.trace_optix(scene, origins, directions)`` and
+``rt.trace_linear``: host calls that uploaded a ray batch, launched a raygen program and
+copied the hit records back. That was not a designed part of the API and it forced a
+host/device round trip on every batch, so it has been removed together with its tests.
+All tracing now goes through the ``trace`` / ``trace_any`` builtins in a ``@kernel`` body;
+``pygpgpu.rt.oracle`` remains the interpreter reference. A future batch convenience API
+would have to be a thin wrapper over the kernel path, not a separate pipeline.
 
 ### The record is the same one `trace` answers
 
@@ -242,10 +336,10 @@ program fills all of it, not just "did it hit and where":
 | --- | --- |
 | `t` | `optixGetRayTmax()` |
 | `prim_id` | `optixGetPrimitiveIndex()` |
-| `position` | `origin + direction * t` (host side, one vector op) |
+| `position` | `origin + direction * t` (filled by the raygen traversal helper) |
 | `normal` | the world-space corners' `cross(v2 - v1, v0 - v1)`, normalized, then flipped against the ray |
 | `uv` | `optixGetTriangleBarycentrics()` |
-| `inst_id` | recovered from `prim_id` through `triangle_instances(scene)` |
+| `inst_id` | the flattened per-triangle instance table indexed by `prim_id` |
 
 The normal's formula is the oracle's own -- `cross(v2 - v1, v0 - v1)` rather than
 Moller-Trumbore's `edge1 x edge2`, which points the opposite way -- and the face-forwarding
@@ -264,8 +358,8 @@ The closest-hit program reads the world-space corners from the **build's own** v
 must be the corners the acceleration structure was built on.
 
 A miss is spelled the way the oracle spells it -- `hit` 0, `t` `inf`, both ids `0xFFFFFFFF`,
-`normal` and `uv` zero -- and the host build of the record array never multiplies a direction
-by an infinite `t`, so a miss cannot produce a `nan` position.
+`normal` and `uv` zero -- and the raygen fills `position` only on a hit, so a miss cannot
+produce a `nan` position.
 
 Environment: OptiX is installed and the runtime works
 -----------------------------------------------------Measured on the development machine (RTX 4070 Laptop, compute capability 8.9, driver
@@ -296,17 +390,22 @@ version -- the "is the hardware there" answer, before any kernel is launched on 
 
 What has NOT been verified
 --------------------------
-* **hip, opencl and metal.** No traversal is emitted for them. That is a refusal by name, not
-  a silent fallback: the generated code would have no `optixTrace` equivalent, and Metal's ray
-  tracing (`MTLAccelerationStructure`) has no binding here yet.
+* **Metal Ray Tracing on hardware.** The Metal path (device codegen, host acceleration
+  structure/refit binding, argument-table binding and capability probe) is implemented and
+  the tests are skip-aware with the macOS/ray-tracing requirement, but this Windows
+  development machine has no Metal runtime, so it has not been executed on an Apple GPU.
+  OpenCL is a deliberate named refusal.
 * **The RT-core utilisation counters.** ``examples/22_rt_core_check.py`` samples them, and the
   throughput table above (1537 Mray/s against 25.2 Mray/s for the linear loop) is the
   behavioural evidence that the traversal really runs on the RT cores -- a linear loop cannot
   be 61x slower than a BVH unless the BVH is the hardware's. A counter sweep at the same
   instant has not been recorded.
-* **Everything on a machine other than the development one.** The measured numbers are from an
-  RTX 4070 Laptop (compute capability 8.9, driver 621.47). OptiX needs a current CUDA context
-  on the calling thread, which `trace_optix` sets up itself.
+* **Everything on a machine other than the development one.** The CUDA measurements are from
+  an RTX 4070 Laptop (compute capability 8.9, driver 621.47); HIP RT was exercised on the
+  machine's AMD Radeon 610M (gfx1036, ROCm 7.2). OptiX needs a current CUDA context on the
+  calling thread, which the kernel OptiX launcher sets up itself. Without the SDK or runtime
+  the kernel path falls back to its linear CUDA kernel; HIP RT and Metal report their
+  capability reasons and refuse a tracing body by name when unavailable.
 
 The image in ``rt_reference.png`` is the oracle's CPU render of the scene model, not a device
 result; ``examples/27_rt_shadow_rays.py`` prints the device frame beside the reference one and

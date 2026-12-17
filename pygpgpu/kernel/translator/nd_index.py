@@ -234,6 +234,8 @@ class _NdIndexMixin:
         # Recorded so a device helper can tell whether it needs Metal's prologue
         # parameters passed down to it (see `_needs_prologue_parameters`).
         self._uses_index_builtins = True
+        if self._optix_syntax:
+            return self._work_item_id() if axis == 0 else "0"
         if self._opencl_syntax:
             # Metal shares this spelling: its prelude defines `get_global_id(dim)` as a
             # macro over the attribute-decorated kernel parameters (see metal_codegen).
@@ -303,6 +305,9 @@ class _NdIndexMixin:
         Axis 0 is the fastest one, which is the order `_nd_flat_index` flattens the loop's own
         names in reverse -- so the loop's last name lands on gid 0.
         """
+        if self._optix_syntax:
+            # An OptiX launch is one flat width: its launch index is already the position.
+            return self._work_item_id()
         if self._opencl_syntax:
             sizes:List[str] = [f"get_global_size({d})" for d in range(3)]
             ids:List[str] = [f"get_global_id({d})" for d in range(3)]
@@ -412,11 +417,7 @@ class _NdIndexMixin:
         extent:int = len(values)
         self.work_item_indices = [index_name]
         self._define(index_name, "int", None)
-        if self._opencl_syntax:
-            self._emit(f"const int {index_name} = get_global_id(0);")
-        else:
-            self._emit(f"const int {index_name} = "
-                       f"(int)(blockIdx.x * blockDim.x + threadIdx.x);")
+        self._emit(f"const int {index_name} = {self._work_item_id()};")
         self._emit(f"if ({index_name} >= {extent})")
         self._emit("{")
         self._emit("    return;")
@@ -442,10 +443,7 @@ class _NdIndexMixin:
         self.work_item_indices = [index_name]
         self._define(index_name, "int", None)
         gid_bound:str = self._shape_var(param, 0)
-        if self._opencl_syntax:
-            self._emit(f"const int {index_name} = get_global_id(0);")
-        else:
-            self._emit(f"const int {index_name} = (int)(blockIdx.x * blockDim.x + threadIdx.x);")
+        self._emit(f"const int {index_name} = {self._work_item_id()};")
         self._emit(f"if ({index_name} >= {gid_bound})")
         self._emit("{")
         self._emit("    return;")

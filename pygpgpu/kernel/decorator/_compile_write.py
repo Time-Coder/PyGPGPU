@@ -168,6 +168,10 @@ class _CompileWriteMixin:
         # whatever order a file's includes land in.
 
         plan.structure_entries:List[object] = list(plan.translator.structure_dtypes())
+        for phase in list(getattr(plan.translator, "phase_translators", ()) or ()):
+            for entry in list(phase.structure_dtypes()):
+                if entry not in plan.structure_entries:
+                    plan.structure_entries.append(entry)
         for entry in plan.device_cache.values():
             for plan.dtype in entry.get("structs", ()):
                 if (plan.dtype, None) not in plan.structure_entries:
@@ -236,6 +240,16 @@ class _CompileWriteMixin:
             plan.complex_needs.update(phase.complex_needs)
         for entry in plan.device_cache.values():
             plan.complex_needs.update(entry.get("complex_needs") or ())
+        # A complex scalar in a signature still needs its record declared even when the
+        # body never operates on it (the complex header owns `c64`/`c128`).
+        declaration_texts:List[object] = list(getattr(plan, "optix_declarations", None)
+                                              or plan.translator.parameter_declarations())
+        declaration_texts.extend(entry.get("code", "") for entry in plan.device_cache.values())
+        declaration_text = "\n".join(text for text in declaration_texts if isinstance(text, str))
+        if "c64" in declaration_text:
+            plan.complex_needs.add("COMPLEX_NEED_FLOAT")
+        if "c128" in declaration_text:
+            plan.complex_needs.add("COMPLEX_NEED_DOUBLE")
         if plan.complex_needs:
             from .. import complex as complex_header
 

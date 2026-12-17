@@ -112,6 +112,7 @@ class _PerItemStateMixin:
         bound.update(self.host_values)
         bound.update(self.host_scalars)
         bound.update(self.host_region_values)
+        bound.update(self._scene_parameter_aliases)
         # A gap value of a multi-pass body is declared on the phase's scope (`("carried",
         # name)`, see _translate_phase_kernels) BEFORE this walk, while the parameter list
         # gains it only after `_translate_magic_loop` returns -- and the launch passes the

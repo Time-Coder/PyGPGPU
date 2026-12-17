@@ -180,7 +180,7 @@ class _BuildLaunchMixin:
         for _ in (plan.launch_meta.get("phase_gaps") or []):
             plan.region_globals:Dict[str, object] = dict(self.raw_func.__globals__)
             plan.region_locals:Dict[str, object] = {}
-            for name, value in zip(_positional_argument_names(self.raw_func), plan.args):
+            for name, value in zip(_positional_argument_names(self.raw_func), args):
                 plan.region_locals[name] = value
             plan.receiver:str = _receiver_name(self.raw_func)
             if plan.receiver and instance is not None:

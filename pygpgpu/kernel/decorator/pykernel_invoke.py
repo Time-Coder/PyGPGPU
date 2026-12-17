@@ -9,13 +9,14 @@ from ._phase1 import _PrepareLaunchMixin
 from ._phase2 import _BuildLaunchMixin
 from ._phase3 import _RunLaunchMixin
 from ._phase_async import _PhaseAsyncMixin
+from ._phase_optix import _OptixLaunchMixin
 from ._build_phase_args import _BuildPhaseArgsMixin
 from .. import tape_hook
 
 
 class _PykernelInvokeMixin(
         _PrepareLaunchMixin, _BuildLaunchMixin, _RunLaunchMixin,
-        _PhaseAsyncMixin, _BuildPhaseArgsMixin):
+        _PhaseAsyncMixin, _OptixLaunchMixin, _BuildPhaseArgsMixin):
 
 
     def _invoke_inner(self, instance:object, args:Tuple[object, ...],

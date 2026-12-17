@@ -8,7 +8,7 @@ from typing import (
     Tuple,
 )
 from .launch_plan import ANSWERED
-from .rt_scene import flatten_scene_arguments
+from .rt_scene import flatten_scene_arguments, parameter_names
 import numpy as np
 from ...utils import device_limits
 from ..translator import (
@@ -301,6 +301,15 @@ class _PrepareLaunchMixin:
                                              self_value=instance,
                                              type_map=self._type_map,
                                              backend=plan.backend)
+        # Remember the Scene objects before the flattening replaces them: the OptiX
+        # launcher needs the scene itself to build or find its acceleration structure,
+        # while the device signature only sees the four arrays.
+        from ...rt.scene import Scene  # noqa: PLC0415 (rt imports kernel lazily)
+        original_names = parameter_names(self.raw_func, self._self_param)
+        plan.scene_arguments = [
+            (original_names[position] if position < len(original_names) else f"arg{position}",
+             value)
+            for position, value in enumerate(plan.args) if isinstance(value, Scene)]
         # A scene is flattened HERE, before anything indexes the argument list: `plan.full`,
         # `prefix_names`, `shape_sources` and `work_size_dims` all address arguments by
         # POSITION, and the device signature has four arrays where the scene was one. Doing
