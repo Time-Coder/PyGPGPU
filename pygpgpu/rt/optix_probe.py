@@ -140,7 +140,7 @@ def query_function_table(abi_version: int = TARGET_ABI_VERSION,
     directory, dll_path = located
     if hasattr(os, "add_dll_directory"):
         os.add_dll_directory(directory)
-    library = ctypes.WinDLL(dll_path)
+    library = ctypes.WinDLL(dll_path)  # ty: ignore[unresolved-attribute]
     query = library.optixQueryFunctionTable
     query.restype = ctypes.c_int
     query.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p,
