@@ -27,7 +27,8 @@ indexing, or with ``np.copyto``, so the change is recorded.
 """
 from __future__ import annotations
 
-from typing import Optional, Protocol, Tuple, cast
+from typing import Optional, Tuple, cast
+from typing_extensions import Protocol
 
 import numpy as np
 
