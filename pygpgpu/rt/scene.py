@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence
 
 from .instance import Instance
+from .prim import clear_prim_dirty
 from .reconcile import Action, SceneState
 
 if TYPE_CHECKING:
@@ -40,6 +41,9 @@ class Scene:
         self._states: Dict[object, SceneState] = {}
         # The device-side structure per (backend, device), created by whoever builds it.
         self._bindings: Dict[object, object] = {}
+        # Custom primitive host packing per (backend, device), rebuilt/refitted with the
+        # structure and reused between launches whose scene facts did not change.
+        self._prim_packs: Dict[object, object] = {}
 
     # -- contents --
 
@@ -119,9 +123,24 @@ class Scene:
         return state.classify(SceneState.snapshot(self._instances))
 
     def reconciled(self, backend: str, device: object) -> None:
-        """Record that the device structure now reflects the scene's current facts."""
+        """Record that the device structure now reflects the scene's current facts.
+
+        The snapshot is taken before clearing the primitives' ``dirty`` flags: the
+        epoch the rebuild consumed is recorded per cached state, so another scene or
+        device that still holds an older epoch keeps its pending rebuild.
+        """
         key = self._key(backend, device)
         self._states[key] = SceneState.snapshot(self._instances)
+        for instance in self._instances:
+            for prim in instance.geometry_prims() or ():
+                clear_prim_dirty(prim)
+
+    def prim_pack(self, backend: str, device: object) -> object:
+        """The cached custom-primitive packing for this device, if any."""
+        return self._prim_packs.get(self._key(backend, device))
+
+    def set_prim_pack(self, backend: str, device: object, pack: object) -> None:
+        self._prim_packs[self._key(backend, device)] = pack
 
     def binding(self, backend: str, device: object) -> object:
         return self._bindings.get(self._key(backend, device))

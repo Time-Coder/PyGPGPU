@@ -150,7 +150,12 @@ def _entry_for(source: str, source_dir: str, schema: _Schema,
         scene_triangles: List[np.ndarray] = []
         instance_tables: List[np.ndarray] = []
         for _name, scene in scenes:
-            vertices, _indices, instances, _count = flattened_arrays(scene)
+            vertices, _indices, instances, count = flattened_arrays(scene)
+            if int(count) == 0:
+                # OptiX needs a non-empty triangle GAS even when the scene's geometry is
+                # entirely custom primitives (traversed by the generated prim helper). A
+                # degenerate triangle has zero area and never intersects a ray.
+                vertices = np.zeros((3, 3), dtype=np.float32)
             scene_triangles.append(vertices)
             instance_tables.append(np.ascontiguousarray(instances, dtype=np.uint32))
         tracer = OptixTracer(

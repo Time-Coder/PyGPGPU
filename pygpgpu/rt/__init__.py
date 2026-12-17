@@ -27,12 +27,15 @@ from __future__ import annotations
 
 from .hit import MISS, Hit, Ray, hit_dtype, miss, ray_dtype
 from .instance import IDENTITY, Instance
+from .prim import Prim, PrimHit, prim_hit_dtype, prim_hit_miss
 from .reconcile import Action, SceneState
 from .scene import Scene
+from .sphere import Sphere
 from .triangles import INDEX_DTYPE, VERTEX_DTYPE, Triangles
 from . import samples
 
 __all__ = [
-    "MISS", "Action", "Hit", "IDENTITY", "INDEX_DTYPE", "Instance", "Ray", "Scene",
-    "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype", "miss", "ray_dtype", "samples",
+    "MISS", "Action", "Hit", "IDENTITY", "INDEX_DTYPE", "Instance", "Prim", "PrimHit",
+    "Ray", "Scene", "SceneState", "Sphere", "Triangles", "VERTEX_DTYPE", "hit_dtype",
+    "miss", "prim_hit_dtype", "prim_hit_miss", "ray_dtype", "samples",
 ]

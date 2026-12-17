@@ -41,6 +41,8 @@ def flattened_arrays(scene: Scene) -> Tuple[np.ndarray, np.ndarray, np.ndarray, 
     worlds: List[np.ndarray] = []
     instance_ids: List[np.ndarray] = []
     for position, instance in enumerate(scene):
+        if instance.geometry_prims() is not None:
+            continue
         vertices = np.asarray(_host_bytes(instance.geometry.vertices), dtype=np.float32)
         indices = instance.geometry.indices
         if indices is not None:
@@ -65,6 +67,18 @@ def flattened_arrays(scene: Scene) -> Tuple[np.ndarray, np.ndarray, np.ndarray, 
             np.concatenate(instance_ids), count)
 
 
+def _prim_pack_for(scene: Scene, backend: str, device: object, action: Action,
+                   type_map=None) -> object:
+    from ...rt import prim_pack
+
+    previous = scene.prim_pack(backend, device)
+    if not isinstance(previous, prim_pack.ScenePrimPack):
+        previous = None
+    pack = prim_pack.build_prim_pack(scene, backend, action, previous, type_map)
+    scene.set_prim_pack(backend, device, pack)
+    return pack
+
+
 def scene_action(scene: Scene, backend: str, device: object) -> Action:
     """What this launch needs for ``scene`` on that device, recording that it is done."""
     action = scene.reconcile(backend, device)
@@ -83,14 +97,22 @@ def parameter_names(func: object, self_param: str = "") -> List[str]:
 
 
 def flatten_scene_arguments(func: object, self_param: str, args: List[object],
-                            backend: str, device: object):
+                            backend: str, device: object,
+                            manifest_sink: object = None,
+                            type_map=None):
     """Replace every scene argument by its four arrays, and answer the names too.
 
     Answers ``(values, names)``. ``names`` has one entry per value, in the same order, and
     the translator MUST use it: it pairs names with ``param_types`` by position, so a
     scene that became four values without four names shifted every later parameter onto the
     wrong type (``o`` answering ``uint`` because the scene's index buffer took its place).
+
+    A scene carrying custom ``rt.Prim`` geometry appends its packed primitive arrays and
+    per-class data parameters after the triangle arrays (and after the HIP/Metal handle);
+    its compile manifest is recorded in ``manifest_sink[name]`` when a sink is supplied.
     """
+    from ...rt import prim_pack
+
     names = parameter_names(func, self_param)
     flattened: List[object] = []
     flattened_names: List[str] = []
@@ -100,6 +122,9 @@ def flatten_scene_arguments(func: object, self_param: str, args: List[object],
             flattened.append(value)
             flattened_names.append(name)
             continue
+        action = value.reconcile(backend, device)
+        has_prims = prim_pack.scene_has_prims(value)
+        pack = _prim_pack_for(value, backend, device, action, type_map) if has_prims else None
         if backend in ("hip", "metal"):
             # HIP RT and Metal Ray Tracing traverse a host-built acceleration
             # structure; its handle travels as a hidden fifth parameter next to
@@ -111,7 +136,6 @@ def flatten_scene_arguments(func: object, self_param: str, args: List[object],
             else:
                 from ...rt import metal_scene as scene_backend
 
-            action = value.reconcile(backend, device)
             handle = scene_backend.scene_handle(value, action, backend, device)
             vertices, indices, instances, count = flattened_arrays(value)
             if count == 0:
@@ -125,10 +149,26 @@ def flatten_scene_arguments(func: object, self_param: str, args: List[object],
             flattened_names.extend(scene_parameter_names(name))
             flattened.append(np.uint64(handle))
             flattened_names.append(scene_handle_parameter_name(name))
-            continue
-        scene_action(value, backend, device)
-        flattened.extend(flattened_arrays(value))
-        flattened_names.extend(scene_parameter_names(name))
+        else:
+            if action is not Action.NONE:
+                value.reconciled(backend, device)
+            vertices, indices, instances, count = flattened_arrays(value)
+            if count == 0:
+                # A primitives-only scene still carries the triangle arrays in the device
+                # signature; the drivers refuse a zero-byte buffer argument, and the
+                # traversal helper's zero triangle count never reads the placeholders.
+                vertices = np.zeros((1, 3), dtype=np.float32)
+                indices = np.zeros((1, 3), dtype=np.uint32)
+                instances = np.zeros(1, dtype=np.uint32)
+            flattened.extend((vertices, indices, instances, count))
+            flattened_names.extend(scene_parameter_names(name))
+        if pack is not None:
+            manifest = prim_pack.with_scene_manifest(pack, name)
+            if isinstance(manifest_sink, dict):
+                manifest_sink[name] = manifest
+            for param_name, param_value in prim_pack.pack_to_values(pack, name):
+                flattened.append(param_value)
+                flattened_names.append(param_name)
     return flattened, flattened_names
 
 

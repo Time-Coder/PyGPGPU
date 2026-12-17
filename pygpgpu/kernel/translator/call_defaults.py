@@ -127,6 +127,13 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
                     handle_code = "((unsigned long long)0)"
             call_codes.append(handle_code)
             expanded_codes += len(names)
+            prim_manifest = caller.rt_prim_manifests.get(scene_name)
+            if prim_manifest is not None:
+                from ...rt import prim_pack  # noqa: PLC0415 (rt imports kernel lazily)
+
+                prim_names = prim_pack.prim_parameter_names(scene_name, prim_manifest)
+                call_codes.extend(prim_names)
+                expanded_codes += len(prim_names)
         else:
             call_codes.append(argument_code)
     # The receiver is a method's first parameter, exactly as in the signature the

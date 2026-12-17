@@ -398,6 +398,12 @@ class _ExpressionsMixin:
         """
         dtype:Optional[np.dtype] = self._complex_dtype_of(t)
         self._refuse_vector_condition(t, node)
+        if isinstance(t, str):
+            from .. import structs  # noqa: PLC0415 (sibling helper)
+            from ...rt.prim import prim_hit_dtype  # noqa: PLC0415 (import cycle)
+
+            if structs.dtype_for(t) == prim_hit_dtype():
+                return f"(({code})._hit != 0u)"
         if dtype is not None:
             self._require_complex(dtype)
             kind:str = self._complex_side(t, dtype)

@@ -413,6 +413,14 @@ class _ReturnsMixin:
             self._visit_kernel_return(node)
             return
 
+        is_none_value:bool = (
+            node.value is None
+            or (isinstance(node.value, ast.Constant) and node.value.value is None))
+        if is_none_value and self._rt_prim_hit_return:
+            hit_type:str = self._rt_prim_hit_type_name()
+            self.return_type = hit_type
+            self._emit(f"return {self._rt_prim_zero_literal(hit_type)};")
+            return
         if node.value is None:
             self.return_type = self.return_type or "void"
             self._emit("return;")
@@ -437,6 +445,8 @@ class _ReturnsMixin:
             self._emit("return;")
             return
 
+        if self._rt_prim_hit_return:
+            self._rt_prim_hit_type_name()
         code, t = self._visit_expression(node.value)
         if is_ptr(t):
             self._error("cannot return an array from a function", node)

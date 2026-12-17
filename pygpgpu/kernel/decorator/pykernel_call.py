@@ -316,6 +316,30 @@ class _PykernelCallMixin:
             runner = PythonKernel(self.raw_func, self._is_method, self._self_param,
                                   domain=self._domain or "")
             self._python_runner = runner
+        # Scene reconciliation still runs for the interpreter backend so a custom
+        # primitive's dirty flag is observed and cleared by the serial run too.
+        try:
+            from ...rt import prim_pack as _prim_pack
+            from ...rt.reconcile import Action as _Action
+            from ...rt.scene import Scene as _Scene
+        except Exception:      # noqa: BLE001 - rt is optional for a plain kernel launch
+            _prim_pack = None
+        if _prim_pack is not None:
+            candidates = list(args)
+            if instance is not None:
+                candidates.append(instance)
+            for value in candidates:
+                if not isinstance(value, _Scene) or not _prim_pack.scene_has_prims(value):
+                    continue
+                action = value.reconcile("python", None)
+                previous = value.prim_pack("python", None)
+                if not isinstance(previous, _prim_pack.ScenePrimPack):
+                    previous = None
+                pack = _prim_pack.build_prim_pack(
+                    value, "python", action, previous, self._type_map)
+                value.set_prim_pack("python", None, pack)
+                if action is not _Action.NONE:
+                    value.reconciled("python", None)
         return runner.call(instance, args, global_size, local_size, launch=launch)
 
 

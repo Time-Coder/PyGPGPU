@@ -156,6 +156,9 @@ class _CompileWriteMixin:
         plan.device_prefix:List[str] = (list(plan.translator.nested_helpers)
                                    + list(plan.translator.nested_kernels))
         plan.device_prefix.extend(entry["code"] for entry in plan.own_entries)
+        plan.device_prefix.extend(
+            piece for piece in plan.translator.rt_prim_definitions
+            if piece and piece not in plan.device_prefix)
 
         # One forward-declaration block per file this pass writes, each naming only the
         # callees that file's own definitions call (see compilation_prototypes). A
@@ -168,6 +171,9 @@ class _CompileWriteMixin:
         # whatever order a file's includes land in.
 
         plan.structure_entries:List[object] = list(plan.translator.structure_dtypes())
+        for entry in list(getattr(plan.translator, "rt_prim_structs", ()) or ()):
+            if (entry, None) not in plan.structure_entries:
+                plan.structure_entries.append((entry, None))
         for phase in list(getattr(plan.translator, "phase_translators", ()) or ()):
             for entry in list(phase.structure_dtypes()):
                 if entry not in plan.structure_entries:

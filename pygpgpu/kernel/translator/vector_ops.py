@@ -223,6 +223,8 @@ class _VectorOpsMixin:
 
     def _vec_maker(self, vec:str, inner:str)->str:
         """Assemble the vector per backend: opencl (vec)(...) / cuda make_vec(...)."""
+        if self._metal_syntax:
+            return f"{vec}({inner})"
         if self._opencl_syntax:
             return f"({vec})({inner})"
         return f"make_{vec}({inner})"

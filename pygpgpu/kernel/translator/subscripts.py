@@ -31,6 +31,27 @@ from .walk import (
 
 class _SubscriptsMixin:
 
+    def _vector_operand(self, node: ast.expr) -> Optional[Translated]:
+        """A vector expression for constant/runtime component indexing, or None.
+
+        Shared/block-local work-group buffers and array pointers are left to the ordinary
+        indexing paths; a receiver array attribute is a pointer parameter, not a vector.
+        """
+        if isinstance(node, ast.Name):
+            binding: DeviceType = self._lookup(node.id)
+            if not (isinstance(binding, str) and is_vec(binding)):
+                return None
+            return self._visit_expression(node)
+        if isinstance(node, ast.Attribute):
+            if (self.self_param and isinstance(node.value, ast.Name)
+                    and node.value.id == self.self_param
+                    and node.attr in self.self_attr_types):
+                return None
+            code, t = self._visit_expression(node)
+            if is_vec(t):
+                return code, t
+        return None
+
     def _visit_subscript(self, node:ast.Subscript)->Translated:
         value:ast.expr = node.value
         # `index[0]` on an ndenumerate index held as one name: python's index is a tuple
@@ -67,6 +88,48 @@ class _SubscriptsMixin:
         member:Optional[Translated] = self._struct_member_access(node)
         if member is not None:
             return member
+
+        # A constant component subscript on a vector (`ray.origin[0]`, `self.center[1]`)
+        # reads the matching component, so host numpy callbacks and device float3 values
+        # share the same indexing spelling.
+        if (isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+                and not isinstance(node.slice.value, bool)):
+            operand = self._vector_operand(node.value)
+            if operand is not None:
+                base_code, base_t = operand
+                fields = _vec_field_names(base_t)
+                index = int(node.slice.value)
+                if index < 0:
+                    index += len(fields)
+                if index < 0 or index >= len(fields):
+                    self._error(
+                        f"vector type {base_t} has {len(fields)} components; index "
+                        f"{node.slice.value} is out of range", node)
+                component = fields[index]
+                return f"({base_code}).{component}", _C_FIELD_TYPES[(base_t, component)]
+
+        # A runtime component subscript on a vector (`ray.origin[axis]`) selects the same
+        # components; the host side's numpy row supports the identical spelling.
+        if isinstance(node.value, (ast.Name, ast.Attribute)):
+            operand = self._vector_operand(node.value)
+            if operand is not None:
+                base_code, base_t = operand
+                index_code, index_t = self._visit_expression(node.slice)
+                if not is_int(index_t):
+                    self._error(
+                        f"a vector component index must be an integer, got {index_t}",
+                        node)
+                fields = _vec_field_names(base_t)
+                count = len(fields)
+                normalized = (f"((({index_code}) < 0) ? (({index_code}) + {count}) : "
+                              f"({index_code}))")
+                expression = f"({base_code}).{fields[-1]}"
+                for position in range(count - 2, -1, -1):
+                    expression = (
+                        f"(({normalized} == {position}) ? "
+                        f"(({base_code}).{fields[position]}) : ({expression}))")
+                return expression, _C_FIELD_TYPES[(base_t, fields[0])]
 
         # `box[i]` on a class that defines `__getitem__` is that method, exactly as
         # `box.attr` is `box.__getattribute__`. The member read above already covered the

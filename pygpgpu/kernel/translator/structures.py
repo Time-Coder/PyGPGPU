@@ -10,6 +10,7 @@ from .predicates import (
     is_ptr,
 )
 from .vectors import (
+    _C_FIELD_TYPES,
     _vec_field_names,
     is_vec,
 )
@@ -94,14 +95,36 @@ class _StructuresMixin:
         if dtype is None:
             self._error(f"'{ast.unparse(node.func)}' is not a structure type", node)
         order:List[str] = list(dtype.names or ())
-        args:List[Translated] = [self._visit_expression(a) for a in node.args]
+        members:Dict[str, object] = structs.member_types(dtype, self.backend)
+
+        def visit_value(member: str, expression: ast.expr) -> Translated:
+            member_t = members.get(member)
+            if is_vec(member_t) and isinstance(expression, (ast.Tuple, ast.List)):
+                elements = [self._visit_expression(item) for item in expression.elts]
+                fields = _vec_field_names(member_t)
+                if len(elements) != len(fields):
+                    self._error(
+                        f"{ast.unparse(node.func)} member '{member}' needs "
+                        f"{len(fields)} components, got {len(elements)}", expression)
+                parts = []
+                for index, (code, element_t) in enumerate(elements):
+                    slot_type = _C_FIELD_TYPES[(str(member_t), fields[index])]
+                    parts.append(code if element_t == slot_type
+                                 else f"(({self._device_type(slot_type)})({code}))")
+                return self._vec_maker(str(member_t), ", ".join(parts)), member_t
+            return self._visit_expression(expression)
+
+        args:List[Translated] = []
         supplied:Dict[str, Translated] = {}
-        for position, value in enumerate(args):
+        for position, expression in enumerate(node.args):
             if position >= len(parameters):
                 self._error(
                     f"{ast.unparse(node.func)}() takes at most {len(parameters)} positional "
                     f"arguments ({', '.join(parameters)}), got {position + 1}", node)
-            supplied[parameters[position]] = value
+            member = parameters[position]
+            value = visit_value(member, expression)
+            args.append(value)
+            supplied[member] = value
         for keyword in node.keywords:
             if keyword.arg is None:
                 self._error("`**kwargs` cannot construct a structure", node)
@@ -113,7 +136,7 @@ class _StructuresMixin:
                 self._error(
                     f"member '{keyword.arg}' supplied twice in {ast.unparse(node.func)}()",
                     keyword.value)
-            supplied[keyword.arg] = self._visit_expression(keyword.value)
+            supplied[keyword.arg] = visit_value(keyword.arg, keyword.value)
         # Hand the constructor the values keyed by member, so a member given as a keyword
         # does not shift the positional ones; omitted members are zeroed there.
         return self._emit_structure_constructor(structs.register(dtype), dtype,
@@ -172,8 +195,20 @@ class _StructuresMixin:
                     self._error(
                         f"Ray(origin, direction[, tmin][, tmax]) requires '{required}'",
                         node)
+        try:
+            from ...rt.prim import prim_hit_dtype
+
+            is_prim_hit = dtype == prim_hit_dtype()
+        except Exception:      # noqa: BLE001 - rt import is optional for older callers
+            is_prim_hit = False
         for member in order:
             if member not in supplied:
+                if is_prim_hit and member == "_hit":
+                    # A constructed PrimHit is a present (valid) hit; `return None`
+                    # lowers to the zero record with `_hit == 0`.
+                    parts.append("._hit = 1")
+                    positional_parts.append("((unsigned int)(1))")
+                    continue
                 default:Optional[Tuple[str, object]] = _ray_member_default(dtype, member)
                 if default is not None:
                     code, _unused = default

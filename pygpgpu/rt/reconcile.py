@@ -23,6 +23,8 @@ from enum import Enum
 from typing import List, Sequence, Tuple
 
 from .instance import Instance
+from .triangles import Triangles
+from .prim import prim_dirty_epoch
 
 
 class Action(Enum):
@@ -48,16 +50,27 @@ class SceneState:
     def snapshot(instances: Sequence[Instance]) -> "SceneState":
         """The facts a build depends on, read without touching a device."""
         state = SceneState()
-        state.structure = tuple(id(instance.geometry) for instance in instances)
+        state.structure = tuple(instance.geometry_key() for instance in instances)
         seen: dict = {}
         geometries: List[Tuple[object, ...]] = []
         for instance in instances:
-            geometry = instance.geometry
-            key = id(geometry)
-            if key in seen:
+            prims = instance.geometry_prims()
+            if prims is None:
+                geometry = instance.geometry
+                if not isinstance(geometry, Triangles):
+                    continue
+                key = ("triangles", id(geometry))
+                if key in seen:
+                    continue
+                seen[key] = len(geometries)
+                geometries.append(geometry._revision())
                 continue
-            seen[key] = len(geometries)
-            geometries.append(geometry._revision())
+            for prim in prims:
+                key = ("prim", id(prim))
+                if key in seen:
+                    continue
+                seen[key] = len(geometries)
+                geometries.append(("prim", id(prim), prim_dirty_epoch(prim)))
         state.geometries = tuple(geometries)
         state.transforms = tuple(instance.transform_version for instance in instances)
         state.built = True

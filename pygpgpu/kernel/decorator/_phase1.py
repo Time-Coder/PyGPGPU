@@ -314,8 +314,10 @@ class _PrepareLaunchMixin:
         # `prefix_names`, `shape_sources` and `work_size_dims` all address arguments by
         # POSITION, and the device signature has four arrays where the scene was one. Doing
         # it later left those lists one entry short (see docs/rt-progress.md).
+        plan.rt_prim_manifests:Dict[str, object] = {}
         plan.args, plan.argument_names = flatten_scene_arguments(
-            self.raw_func, self._self_param, list(plan.args), plan.backend, plan.device_obj)
+            self.raw_func, self._self_param, list(plan.args), plan.backend, plan.device_obj,
+            manifest_sink=plan.rt_prim_manifests, type_map=self._type_map)
         plan.arg_types:List[DeviceType] = [infer_ctype(a, self._type_map) for a in plan.args]
         # An object ARGUMENT's ndarray members travel as their own kernel parameters,
         # appended after the converted arguments (`_<param>_<member>`, the same shape
@@ -354,6 +356,14 @@ class _PrepareLaunchMixin:
                     raise
 
         plan.sig:str = type_sig(plan.arg_types + plan.self_types)
+        # Custom primitive callbacks compile into this kernel's translation unit, so the
+        # callback source and primitive-class layout manifest is part of the kernel's
+        # identity: a callback or class-code change must not reuse a stale binary.
+        if plan.rt_prim_manifests:
+            prim_marks = ",".join(
+                f"{scene_name}={getattr(manifest, 'digest', '')}"
+                for scene_name, manifest in sorted(plan.rt_prim_manifests.items()))
+            plan.sig = f"{plan.sig}|rtprims={prim_marks}"
         # A `local_array_per_group` shape read from a kernel parameter bakes the *value* into the
         # generated source, so the value specializes the kernel the way a type does: it has
         # to be part of the identity both the `_cache` entry and the C name hash, or a second
@@ -410,7 +420,8 @@ class _PrepareLaunchMixin:
                                   plan.backend, plan.device_obj, instance,
                       self_struct_members=plan.self_struct_members,
                       self_struct_type=plan.self_struct_type,
-                      argument_names=list(plan.argument_names))
+                      argument_names=list(plan.argument_names),
+                      rt_prim_manifests=dict(plan.rt_prim_manifests))
             self._cache[plan.cache_key] = plan.entry
         (_kernel_obj, _shape_sources, _work_size_dims, _local_sizes, _uses_global_id,
          _image_samplers, _returns, _outer_vars, _launch_meta) = plan.entry

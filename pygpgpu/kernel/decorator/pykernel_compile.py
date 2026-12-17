@@ -23,7 +23,8 @@ class _PykernelCompileMixin(
                  backend:str, device_obj:object, instance:object=None,
                  self_struct_members:Optional[Dict[str, str]]=None,
                  self_struct_type:object=None,
-                 argument_names:Optional[List[str]]=None)->Tuple[object, List[str]]:
+                 argument_names:Optional[List[str]]=None,
+                 rt_prim_manifests:Optional[Dict[str, object]]=None)->Tuple[object, List[str]]:
         """One compilation, in three parts.
 
         The parts share their state through `plan`, a plain namespace: the first
@@ -38,7 +39,8 @@ class _PykernelCompileMixin(
         plan.backend = backend
         self._translate_body(plan, args, arg_types, self_types, self_attrs,
                              owner, sig, backend, device_obj, instance,
-                             self_struct_members, self_struct_type, argument_names)
+                             self_struct_members, self_struct_type, argument_names,
+                             rt_prim_manifests)
         self._write_source(plan, args, arg_types, self_types, self_attrs,
                            owner, sig, backend, device_obj, instance,
                            self_struct_members, self_struct_type)

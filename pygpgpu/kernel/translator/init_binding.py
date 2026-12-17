@@ -76,6 +76,16 @@ def bind_parameter_scope(self: "_InitMixin", args: List[ast.arg],
                 (count_name, "int"),
                 (handle_name, "ulong"),
             ])
+            source_scene = (t[1] if isinstance(t, tuple) and len(t) > 1
+                            and isinstance(t[1], str) else base_name)
+            manifest = self.rt_prim_manifests.get(source_scene)
+            if manifest is not None:
+                from ...rt import prim_pack  # noqa: PLC0415 (rt imports kernel lazily)
+
+                alias = prim_pack.manifest_with_scene(manifest, base_name)
+                self.rt_prim_manifests[base_name] = alias
+                for prim_name, prim_type in prim_pack.prim_parameter_types(alias, base_name):
+                    self.params.append((prim_name, prim_type))
             scope[base_name] = ("scene", base_name)
             self._scene_parameter_aliases.add(base_name)
             self._optix_scene_handle_params[base_name] = handle_name

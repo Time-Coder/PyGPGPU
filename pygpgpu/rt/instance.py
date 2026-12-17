@@ -12,13 +12,35 @@ of this; an adapter must transpose before handing it over.)
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 
+from .prim import PrimLike, validate_prim
 from .triangles import Triangles
 
 IDENTITY = np.eye(4, dtype=np.float32)
+
+
+def _normalize_geometry(geometry: object) -> object:
+    """Validate the geometry slot: Triangles, one custom Prim, or a sequence of Prims."""
+    if isinstance(geometry, Triangles):
+        return geometry
+    if isinstance(geometry, (str, bytes, bytearray)):
+        raise TypeError(
+            f"Instance()'s geometry must be an rt.Triangles, an rt.Prim, or a sequence "
+            f"of rt.Prim objects, got {type(geometry).__name__}")
+    if isinstance(geometry, (list, tuple)):
+        if not geometry:
+            raise ValueError(
+                "Instance() geometry sequence is empty: give at least one custom Prim")
+        prims = []
+        for index, item in enumerate(geometry):
+            prims.append(validate_prim(
+                item, f"Instance geometry primitive at position {index}"))
+        return prims
+    # A single custom primitive (duck-typed or inheriting rt.Prim).
+    return validate_prim(geometry, "Instance geometry")
 
 
 def _snapshot_transform(transform: Optional[object]) -> np.ndarray:
@@ -44,23 +66,45 @@ def _check_id(instance_id: Optional[int]) -> None:
 
 
 class Instance:
-    """One placement of a :class:`Triangles` in the scene."""
+    """One placement of a :class:`Triangles`, a custom Prim, or a Prim sequence."""
 
-    def __init__(self, geometry: Triangles, transform: Optional[object] = None,
+    def __init__(self, geometry: object, transform: Optional[object] = None,
                  id: Optional[int] = None, mask: int = 0xFF) -> None:
-        if not isinstance(geometry, Triangles):
-            raise TypeError(
-                f"Instance() takes an rt.Triangles as its geometry, got "
-                f"{type(geometry).__name__}")
+        self._geometry: object = _normalize_geometry(geometry)
         _check_id(id)
         mask_value = int(mask)
         if mask_value < 0 or mask_value > 0xFF:
             raise ValueError(f"mask must fit 8 bits (0..255), got {mask}")
-        self.geometry = geometry
         self._transform = _snapshot_transform(transform)
         self._transform_version = 0
         self.id = id
         self.mask = mask_value
+
+    @property
+    def geometry(self) -> object:
+        """The geometry slot: a Triangles, a Prim, or a list of Prims."""
+        return self._geometry
+
+    @geometry.setter
+    def geometry(self, geometry: object) -> None:
+        self._geometry = _normalize_geometry(geometry)
+
+    def geometry_prims(self) -> Optional[List[PrimLike]]:
+        """The primitive list for custom geometry, or None for a Triangles instance."""
+        from typing import cast
+
+        if isinstance(self._geometry, Triangles):
+            return None
+        if isinstance(self._geometry, list):
+            return cast(List[PrimLike], self._geometry)
+        return [cast(PrimLike, self._geometry)]
+
+    def geometry_key(self) -> Tuple[object, ...]:
+        """A structure-comparison key for the geometry slot."""
+        if isinstance(self._geometry, Triangles):
+            return ("triangles", id(self._geometry))
+        prims = self._geometry if isinstance(self._geometry, list) else [self._geometry]
+        return ("prims", tuple(id(prim) for prim in prims))
 
     @property
     def transform(self) -> np.ndarray:

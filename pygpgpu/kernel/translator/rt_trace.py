@@ -186,20 +186,31 @@ class _RtTraceMixin:
                 f"trace(scene, origin, direction)", node)
         record_type = _hit_struct()
         self._declare_hit_record()
+        local = f"_rt_hit_{self._next_temp()}"
+        self._hoist_declaration(local, record_type, zero=None)
         if self._optix_syntax:
-            return self._emit_optix_trace(name, scene, origin, direction, tmin_code,
-                                          tmax_code, record_type, node)
-        if self.launch_backend == "hip":
-            return self._emit_hiprt_trace(name, scene, origin, direction, tmin_code,
-                                          tmax_code, record_type, node)
-        if self.launch_backend == "metal":
-            return self._emit_metal_trace(name, scene, origin, direction, tmin_code,
-                                          tmax_code, record_type, node)
-        return self._emit_linear_trace(name, scene, origin, direction, tmin_code, tmax_code,
-                                       record_type, node)
+            call = self._emit_optix_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, local, node)
+        elif self.launch_backend == "hip":
+            call = self._emit_hiprt_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, local, node)
+        elif self.launch_backend == "metal":
+            call = self._emit_metal_trace(name, scene, origin, direction, tmin_code,
+                                          tmax_code, local, node)
+        else:
+            call = self._emit_linear_trace(name, scene, origin, direction, tmin_code,
+                                           tmax_code, local, node)
+        prim_call = self._emit_rt_prim_call(
+            scene, local, origin, direction, tmin_code, tmax_code,
+            name == "trace_any", node)
+        if prim_call is not None:
+            call = f"({call}, {prim_call}, {local})"
+        if name == "trace_any":
+            return f"(({call}).hit != 0.0f)", "bool"
+        return call, record_type
 
     def _emit_optix_trace(self, name: str, scene: str, origin, direction, tmin_code: str,
-                          tmax_code: str, record_type: str, node: ast.Call) -> Translated:
+                          tmax_code: str, record: str, node: ast.Call) -> str:
         """The same call lowered to ``optixTrace`` inside the generated raygen program."""
         from ...rt import optix_codegen  # noqa: PLC0415 (rt imports kernel lazily)
 
@@ -209,23 +220,18 @@ class _RtTraceMixin:
                 self._error(
                     f"gpu.{name}() traces '{scene}', but this launch did not bind the "
                     f"scene's arrays to the kernel", node)
-        local = f"_rt_hit_optix_{self._next_temp()}"
-        self._hoist_declaration(local, record_type, zero=None)
         scene_index = (self._optix_scene_names.index(scene)
                        if scene in self._optix_scene_names else 0)
         handle_code:str = self._optix_scene_handle_params.get(scene) or \
             optix_codegen.scene_handle_local(scene_index)
-        call = optix_codegen.trace_call(
+        return optix_codegen.trace_call(
             handle_code, instances,
-            origin, direction, f"({tmin_code})", f"({tmax_code})", record=local,
+            origin, direction, f"({tmin_code})", f"({tmax_code})", record=record,
             sbt_offset=str(scene_index))
-        if name == "trace_any":
-            return f"(({call}).hit != 0.0f)", "bool"
-        return call, record_type
 
     def _emit_hiprt_trace(self, name: str, scene: str,
                           origin, direction, tmin_code: str, tmax_code: str,
-                          record_type: str, node: ast.Call) -> Translated:
+                          record: str, node: ast.Call) -> str:
         """The same call lowered to HIP RT inside an ordinary HIP kernel."""
         vertices, indices, instances, count = scene_parameter_names(scene)
         handle_name: str = (self._optix_scene_handle_params.get(scene)
@@ -237,14 +243,9 @@ class _RtTraceMixin:
                     f"gpu.{name}() traces '{scene}', but this launch did not bind the "
                     f"scene's arrays and handle to the kernel", node)
         self._emit_hiprt_trace_helper()
-        local = f"_rt_hit_hiprt_{self._next_temp()}"
-        self._hoist_declaration(local, record_type, zero=None)
-        call = rt_codegen.hiprt_trace_call(
+        return rt_codegen.hiprt_trace_call(
             handle_name, instances, origin, direction, f"({tmin_code})", f"({tmax_code})",
-            any_hit=(name == "trace_any"), record=local)
-        if name == "trace_any":
-            return f"(({call}).hit != 0.0f)", "bool"
-        return call, record_type
+            any_hit=(name == "trace_any"), record=record)
 
     def _emit_hiprt_trace_helper(self) -> None:
         """Declare the HIP RT traversal helper once per translation unit."""
@@ -254,7 +255,7 @@ class _RtTraceMixin:
 
     def _emit_metal_trace(self, name: str, scene: str,
                           origin, direction, tmin_code: str, tmax_code: str,
-                          record_type: str, node: ast.Call) -> Translated:
+                          record: str, node: ast.Call) -> str:
         """The same call lowered to Metal Ray Tracing inside an MSL compute kernel."""
         vertices, indices, instances, count = scene_parameter_names(scene)
         handle_name: str = (self._optix_scene_handle_params.get(scene)
@@ -266,15 +267,10 @@ class _RtTraceMixin:
                     f"gpu.{name}() traces '{scene}', but this launch did not bind the "
                     f"scene's arrays and handle to the kernel", node)
         self._emit_metal_trace_helper()
-        local = f"_rt_hit_metal_{self._next_temp()}"
-        self._hoist_declaration(local, record_type, zero=None)
-        call = rt_codegen.metal_trace_call(
+        return rt_codegen.metal_trace_call(
             handle_name, vertices, instances, count, origin, direction,
             f"({tmin_code})", f"({tmax_code})", any_hit=(name == "trace_any"),
-            record=local)
-        if name == "trace_any":
-            return f"(({call}).hit != 0.0f)", "bool"
-        return call, record_type
+            record=record)
 
     def _emit_metal_trace_helper(self) -> None:
         """Declare the Metal Ray Tracing helper once per translation unit."""
@@ -283,7 +279,7 @@ class _RtTraceMixin:
             self.device_helpers.append(source)
 
     def _emit_linear_trace(self, name: str, scene: str, origin, direction, tmin_code: str,
-                           tmax_code: str, record_type: str, node: ast.Call) -> Translated:
+                           tmax_code: str, record: str, node: ast.Call) -> str:
         """The traversal as a loop over the scene's triangles."""
         vertices, indices, instances, count = scene_parameter_names(scene)
         for parameter in (vertices, indices, instances, count):
@@ -293,14 +289,9 @@ class _RtTraceMixin:
                     f"scene's arrays to the kernel", node)
 
         self._emit_trace_helper()
-        local = f"_rt_hit_{len(self.device_helpers)}"
-        self._hoist_declaration(local, record_type, zero=None)
-        call = rt_codegen.trace_call(vertices, indices, instances, f"({count})",
+        return rt_codegen.trace_call(vertices, indices, instances, f"({count})",
                                      origin, direction, f"({tmin_code})", f"({tmax_code})",
-                                     any_hit=(name == "trace_any"), record=local)
-        if name == "trace_any":
-            return f"(({call}).hit != 0.0f)", "bool"
-        return call, record_type
+                                     any_hit=(name == "trace_any"), record=record)
 
     def _declare_hit_record(self) -> None:
         """Make the record's typedef part of the kernel's structure block.

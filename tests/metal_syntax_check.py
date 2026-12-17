@@ -54,6 +54,11 @@ namespace metal {
             T v[N];
             struct { T x, y, z, w; };
         };
+        vec() : v{} {}
+        explicit vec(T a) { for (int i = 0; i < N; ++i) { v[i] = a; } }
+        vec(T a, T b) { v[0] = a; if (N > 1) v[1] = b; }
+        vec(T a, T b, T c) { v[0] = a; if (N > 1) v[1] = b; if (N > 2) v[2] = c; }
+        vec(T a, T b, T c, T d) { v[0] = a; if (N > 1) v[1] = b; if (N > 2) v[2] = c; if (N > 3) v[3] = d; }
         T &operator[](int i) { return v[i]; }
         // MSL allows a vector and a scalar in the same expression (`v * 2.0f`),
         // and the translator emits exactly that for Metal.
@@ -91,6 +96,28 @@ namespace metal {
     // it fails on the device.
     enum memory_order { memory_order_relaxed };
 
+    // Metal Ray Tracing types the generated triangle traversal helper names.
+    struct primitive_acceleration_structure {};
+    struct ray {
+        float3 origin;
+        float3 direction;
+        float min_distance;
+        float max_distance;
+    };
+    struct triangle_data { float x; float y; };
+    struct intersection_type { enum type_t { triangle }; };
+    template<typename Data> struct intersection_result {
+        intersection_type::type_t type;
+        float distance;
+        unsigned int primitive_id;
+        Data triangle_barycentric_coord;
+    };
+    template<typename Data> struct intersector {
+        void accept_any_intersection(bool) {}
+        intersection_result<Data> intersect(const ray&, primitive_acceleration_structure)
+            const { return intersection_result<Data>{}; }
+    };
+
     // `as_type<U>(v)` reinterprets a value's bits as the type U of the same
     // size -- the record writer splits a double into two words with it. The
     // stub value-initializes, which is all the generated text needs to parse.
@@ -115,6 +142,7 @@ namespace metal {
     inline float log(float v) { return v; }
     inline float cos(float v) { return v; }
     inline float sqrt(float v) { return v; }
+    inline float sqrtf(float v) { return v; }
     inline double log(double v) { return v; }
     inline double cos(double v) { return v; }
     inline double sqrt(double v) { return v; }
@@ -225,6 +253,7 @@ using namespace metal;
 #define device
 #define constant
 #define threadgroup
+#define thread
 #define kernel
 #define precision
 

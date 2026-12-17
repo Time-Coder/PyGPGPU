@@ -1,6 +1,7 @@
 # Ray tracing: design and v1 plan
 
-**Status:** v1 design landed; the CUDA backend compiles a ``@kernel`` trace body into an
+**Status:** v1 design landed; v2 custom primitives (`rt.Prim` / `rt.PrimHit` / `dirty`
+rebuild epochs, heterogeneous lists, built-in `rt.Sphere`) are also landed; the CUDA backend compiles a ``@kernel`` trace body into an
 OptiX raygen program on the RT cores when OptiX is usable, keeping the linear device loop
 as the fallback. This document is the executable contract for v1 -- every item below is
 either a rule the code must follow or a test that must exist before the bullet is

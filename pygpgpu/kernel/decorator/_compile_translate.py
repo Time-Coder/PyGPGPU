@@ -23,7 +23,8 @@ class _CompileTranslateMixin:
                     instance:object=None,
                     self_struct_members:Optional[Dict[str, str]]=None,
                     self_struct_type:object=None,
-                    argument_names:Optional[List[str]]=None)->object:
+                    argument_names:Optional[List[str]]=None,
+                    rt_prim_manifests:Optional[Dict[str, object]]=None)->object:
         """The translator and the device code it renders.
 
         The translator is built over the caller's argument types and the body's own
@@ -74,6 +75,10 @@ class _CompileTranslateMixin:
             if structs.structure_dtype_of(plan.value) is None:
                 continue
             plan.struct_arg_classes[plan.parameter_name] = type(plan.value)
+        shared_prim_definitions:List[str] = []
+        shared_prim_cache:Dict[object, object] = {}
+        shared_prim_structs:List[object] = []
+        prim_manifests:Dict[str, object] = dict(rt_prim_manifests or {})
         plan.translator:FunctionTranslator = FunctionTranslator(
             self.raw_func, list(arg_types) + list(self_types), plan.codegen_backend,
             self._resolve_global, plan.device_cache, is_kernel=True,
@@ -88,7 +93,11 @@ class _CompileTranslateMixin:
             type_map=self._type_map,
             argument_values=list(args),
             object_array_members=(getattr(self, "_object_array_members", None) or {}),
-            argument_names=(list(argument_names) if argument_names else None))
+            argument_names=(list(argument_names) if argument_names else None),
+            rt_prim_manifests=prim_manifests,
+            rt_prim_definitions=shared_prim_definitions,
+            rt_prim_cache=shared_prim_cache,
+            rt_prim_structs=shared_prim_structs)
         # `@kernel(domain="x")` names the parameter whose shape declares the iteration
         # domain. It is applied before `translate()` so the declaration is in place while the
         # magic loop is scanned -- a body cannot carry one of its own any more.
@@ -141,13 +150,15 @@ class _CompileTranslateMixin:
         plan.optix_declarations = None
         plan.optix_reason = ""
         self._lower_optix_trace(plan, args, arg_types, self_types, owner, backend,
-                                argument_names, self_struct_members, self_struct_type)
+                                argument_names, self_struct_members, self_struct_type,
+                                prim_manifests)
 
     def _lower_optix_trace(self, plan:object, args:List[object], arg_types:List[object],
                            self_types:List[object], owner:Optional[type], backend:str,
                            argument_names:Optional[List[str]],
                            self_struct_members:Optional[Dict[str, str]],
-                           self_struct_type:object)->None:
+                           self_struct_type:object,
+                           rt_prim_manifests:Optional[Dict[str, object]]=None)->None:
         """Translate the body a second time as an OptiX raygen when it traces a scene.
 
         The linear CUDA traversal is already rendered as the fallback; an OptiX program is
@@ -184,6 +195,9 @@ class _CompileTranslateMixin:
             for parameter, _parameter_type in translator.params
             if parameter.startswith("_rt_vertices_")]
         plan.optix_scene_count:int = max(len(scene_names), 1)
+        optix_shared_defs:List[str] = []
+        optix_shared_cache:Dict[object, object] = {}
+        optix_shared_structs:List[object] = []
         optix_translator = FunctionTranslator(
             self.raw_func, list(arg_types) + list(self_types), plan.codegen_backend,
             self._resolve_global, {}, is_kernel=True,
@@ -197,7 +211,10 @@ class _CompileTranslateMixin:
             type_map=self._type_map, argument_values=list(args),
             object_array_members=(getattr(self, "_object_array_members", None) or {}),
             argument_names=(list(argument_names) if argument_names else None),
-            optix=True, optix_scene_names=scene_names)
+            optix=True, optix_scene_names=scene_names,
+            rt_prim_manifests=dict(rt_prim_manifests or {}),
+            rt_prim_definitions=optix_shared_defs, rt_prim_cache=optix_shared_cache,
+            rt_prim_structs=optix_shared_structs)
         if self._domain:
             self._apply_declared_domain(optix_translator)
         optix_translator.translate()
@@ -247,10 +264,19 @@ class _CompileTranslateMixin:
             plan.optix_phase_raygen_bodies = phase_bodies
         from ..translator.device_call import _dependency_order
         plan.optix_callables = list(optix_translator._optix_callable_entries)
+        kernel_source_file = getattr(self.raw_func.__code__, "co_filename", "") or ""
         plan.optix_helper_pieces = [
             str(entry["code"]) for entry in _dependency_order(
                 optix_translator.device_cache)
-            if isinstance(entry.get("code"), str) and entry.get("code")]
+            if isinstance(entry.get("code"), str) and entry.get("code")
+            and (not entry.get("source_file")
+                 or entry.get("source_file") == kernel_source_file
+                 or entry.get("optix_callable"))]
+        plan.optix_helper_pieces.extend(
+            piece for piece in optix_shared_defs if piece not in plan.optix_helper_pieces)
+        for dtype in optix_shared_structs:
+            if dtype not in translator.rt_prim_structs:
+                translator.rt_prim_structs.append(dtype)
         for helper_source in optix_translator.device_helpers:
             if helper_source not in translator.device_helpers:
                 translator.device_helpers.append(helper_source)

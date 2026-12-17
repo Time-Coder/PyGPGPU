@@ -57,6 +57,16 @@ class _DeviceCallMixin:
                                      self_param, receiver_as_argument,
                                      class_constants, leading_skips)
 
+        if (self._rt_prim_intersect_callback is not None
+                and self._rt_prim_intersect_func is not None
+                and raw_func is self._rt_prim_intersect_func
+                and not self._rt_prim_hit_return):
+            # ``any_hit`` calls its class's ``intersect`` directly: reuse the already
+            # compiled callback function instead of emitting a second copy.
+            callback_name, callback_type, shape_args = self._rt_prim_intersect_callback
+            parts = list(call_codes) + list(shape_args)
+            return f"{callback_name}({', '.join(parts)})", callback_type
+
         # The helper's generated code embeds where its raise sites land in the *caller's*
         # table (`EXCEPTION_BASE`), so two call sites with different bases are two different
         # functions. Only a raising helper has a base at all, and a non-raising one keys
@@ -163,6 +173,11 @@ class _DeviceCallMixin:
             # Through the facade, lazily: this mixin is imported by the module that
             # defines the class, and a top-level import would be a cycle.
             from . import FunctionTranslator
+            callee_prim_hit = (
+                (self._rt_prim_intersect_func is not None
+                 and raw_func is self._rt_prim_intersect_func)
+                or (self._rt_prim_hit_return
+                    and getattr(raw_func, "__name__", "") == "intersect"))
             callee:FunctionTranslator = FunctionTranslator(
                 raw_func, param_types, self.backend, _helper_globals(raw_func, self.resolve_global),
                 self.device_cache,
@@ -192,7 +207,14 @@ class _DeviceCallMixin:
                 optix=self._optix_syntax,
                 optix_scene_names=self._optix_scene_names,
                 optix_callable_entries=self._optix_callable_entries,
-                optix_callable_slots=self._optix_callable_slots)
+                optix_callable_slots=self._optix_callable_slots,
+                rt_prim_manifests=self.rt_prim_manifests,
+                rt_prim_definitions=self.rt_prim_definitions,
+                rt_prim_cache=self._rt_prim_cache,
+                rt_prim_structs=self.rt_prim_structs,
+                prim_hit_return=callee_prim_hit,
+                prim_intersect_func=self._rt_prim_intersect_func,
+                rt_prim_intersect_callback=self._rt_prim_intersect_callback)
             # A helper that raises writes `base + local id` into the slot, so it has to know
             # where its sites land in *this* caller's table **before** it translates -- the
             # number is baked into the emitted code, which is also why the base is part of

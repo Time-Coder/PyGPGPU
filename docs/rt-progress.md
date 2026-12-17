@@ -1,8 +1,10 @@
 """Progress log for the ray-tracing layer.
 
 Plan:    ``docs/rt-plan.md`` (the contract this file reports against).
-Status:  M0-M5 landed, plus the cross-backend contract and the first-class Ray:
-         the ``python`` backend runs the brute-force oracle; CUDA traces through
+Status:  M0-M5 landed, plus the cross-backend contract, the first-class Ray, and v2
+         custom primitives (``rt.Prim`` / ``rt.PrimHit`` / ``dirty`` rebuild epochs,
+         heterogeneous primitive lists, host oracle, CUDA linear + OptiX, HIP RT, Metal
+         source and OpenCL named refusal, built-in ``rt.Sphere``): the ``python`` backend runs the brute-force oracle; CUDA traces through
          ``trace``/``trace_any`` either in the linear device loop or, when OptiX is usable,
          as a generated OptiX raygen program (including promoted continuation callables) on
          the RT cores; HIP traces through a host-built HIP RT scene on every HIP device where
@@ -24,6 +26,11 @@ What landed
                        (structure -> rebuild, geometry epoch -> rebuild, transform -> refit).
     ``oracle.py``      the brute-force traversal the ``python`` backend runs.
     ``hit.py``         ``Hit``, ``Ray``, ``MISS`` (the device value types).
+    ``prim.py``        ``Prim`` / ``PrimHit`` / duck-typing validation and dirty epochs.
+    ``prim_manifest.py`` primitive class/manifest/pack records and parameter names.
+    ``prim_pack.py``   host per-primitive packing, bounds/inverse transforms, dirty refit.
+    ``sphere.py``      built-in ``rt.Sphere`` on the same primitive contract.
+    ``oracle_prims.py`` host-oracle custom primitive traversal and local/world transform.
     ``samples.py``     ``cube`` / ``quad`` / ``unit_triangle`` fixtures.
 
 Kernel surface
@@ -45,6 +52,12 @@ Tests
                                      program: hit/miss fields, windows, fallback, async.
     ``tests/test_rt_scene_methods.py`` ``Scene.trace`` / ``Scene.trace_any`` host and kernel
                                      shorthand through the same builtin lowering.
+    ``tests/test_rt_custom_primitives.py`` host ``Prim``/``PrimHit`` contract and oracle.
+    ``tests/test_rt_custom_primitives_cache.py`` Python backend, dirty epochs, refusals,
+                                     cache identity for callback source edits.
+    ``tests/test_rt_custom_primitives_backends.py`` cross-backend custom primitive parity,
+                                     heterogeneous lists, OptiX/linear fallback, OpenCL refusal.
+    ``tests/test_rt_custom_primitives_metal_source.py`` MSL source/parse coverage and probe reason.
 
 Examples
     ``examples/22_rt_reference.py``  a CPU Whitted render over ``rt.Scene``; run it to
@@ -63,6 +76,8 @@ Examples
     ``examples/26_rt_optix_and_kernel.py`` a ``@kernel`` tracing many rays on the RT cores.
     ``examples/27_rt_shadow_rays.py`` a per-pixel ``@kernel`` rendering a shadowed frame,
                                      compared against the interpreter frame.
+    ``examples/28_rt_custom_primitives.py`` ``rt.Sphere`` + custom ``Box`` primitive, mixed
+                                     scene, ``update()`` rebuild and dirty clearing.
 
 Known limits found while landing M0/M1
 --------------------------------------
@@ -238,7 +253,41 @@ oracle; OpenCL refuses by name); and the first-class ``rt.Ray`` record (and
 ``trace(scene, ray)`` / ``scene.trace(ray)`` overloads preserving the origin/direction
 shorthand). Details follow in the sections below; the design records live in
 ``docs/rt-callables-plan.md``, ``docs/rt-optix-binding-gaps.md``,
-``docs/rt-backends-plan.md`` and ``docs/rt-ray-plan.md``.
+``docs/rt-backends-plan.md`` and ``docs/rt-ray-plan.md``. The v2 custom primitives
+(`Prim` base class / duck-typed objects, `PrimHit` local intersection result, host
+`bounds`, device `intersect` / `any_hit`, and the `dirty` rebuild flag) are landed --
+see the section below and ``docs/rt-custom-primitives-plan.md``.
+
+### Custom primitives (landed)
+
+`pygpgpu/rt/prim.py` defines `Prim` (default `bounds`/`intersect`/`any_hit` raises plus
+`update()` / `dirty`) and `PrimHit` (`t`, `normal`, optional `uv`, private `_hit`
+presence word). Inheritance is optional: `Instance` accepts an `rt.Triangles`, one
+duck-typed `Prim`, or a non-empty sequence of primitives; missing methods, unsupported
+attribute types, malformed bounds, singular transforms, lambda/callable-object methods
+and outer-scope callback state are refused with named errors.
+
+`pygpgpu/rt/prim_manifest.py` and `prim_pack.py` pack each `(scene, backend, device)`
+into class/instance/primitive-id arrays, per-primitive inverse transforms and world
+bounds, per-class scalar structure rows (vector fields as `float3`-style members) and
+per-primitive ndarray rows. `bounds()` runs only on a rebuild; transform-only edits
+refit. Dirty epochs are tracked per primitive and consumed per cached state, so a dirty
+flag cleared by one device/scene rebuild still rebuilds the other cached states.
+`rt.Sphere` is a built-in primitive on the same contract.
+
+The manifest's callback code digests and schema are folded into the kernel cache key and
+C name; callback source edits recompile new callbacks/helpers instead of reusing stale
+cached code. `kernel/translator/rt_prims.py` + `rt_prim_code.py` compile each concrete
+class's `intersect`/`any_hit` methods into device callbacks, lower `PrimHit(...)`,
+`return None`, `is None`/`is not None` and truthiness, dispatch heterogeneous primitive
+lists by class id, and fill world-space `Hit` from local `PrimHit` using the inverse
+transform's transpose for the normal and the ray's world direction for face forwarding.
+`python` runs the oracle (`oracle.py` + `oracle_prims.py`); CUDA runs the generated
+helper in both the OptiX raygen program (with a degenerate triangle GAS when a scene is
+primitives-only) and the linear fallback; HIP runs it in the ordinary HIP RT kernel
+path; Metal emits the MSL callback/helper source (C++14 syntax-checked off macOS,
+hardware-unverified there, skip-aware); OpenCL refuses by name. Pinned by
+`tests/test_rt_custom_primitives*.py` and `examples/28_rt_custom_primitives.py`.
 
 ### First-class ``rt.Ray`` (landed)
 

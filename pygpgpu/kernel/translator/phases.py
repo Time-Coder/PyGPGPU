@@ -190,7 +190,11 @@ class _PhasesMixin:
                 optix=self._optix_syntax,
                 optix_scene_names=self._optix_scene_names,
                 optix_callable_entries=self._optix_callable_entries,
-                optix_callable_slots=self._optix_callable_slots)
+                optix_callable_slots=self._optix_callable_slots,
+                rt_prim_manifests=self.rt_prim_manifests,
+                rt_prim_definitions=self.rt_prim_definitions,
+                rt_prim_cache=self._rt_prim_cache,
+                rt_prim_structs=self.rt_prim_structs)
             # The tree is the same function, so the phase is visited by transplanting its
             # statements onto the phase translator's own tree.
             phase.tree.body = body

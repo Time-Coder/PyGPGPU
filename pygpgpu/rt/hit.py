@@ -109,6 +109,26 @@ def _components3(value: object, what: str) -> Tuple[float, float, float]:
     return float(array[0]), float(array[1]), float(array[2])
 
 
+class _RayVector(np.ndarray):
+    """A host ray's vector field: a numpy row with friendly ``x``/``y``/``z`` names."""
+
+    @property
+    def x(self) -> float:  # type: ignore[override]
+        return float(self[0])
+
+    @property
+    def y(self) -> float:  # type: ignore[override]
+        return float(self[1])
+
+    @property
+    def z(self) -> float:  # type: ignore[override]
+        return float(self[2])
+
+
+def _ray_vector(array: np.ndarray) -> _RayVector:
+    return array.view(_RayVector)
+
+
 class _RayLayout(ctypes.Structure):
     """The fixed device layout of a ray: four fields, no padding surprises."""
 
@@ -141,7 +161,7 @@ class Ray(_RayLayout):
     @property
     def origin(self) -> np.ndarray:
         record = _RayLayout.origin.__get__(self)
-        return np.array([record.x, record.y, record.z], dtype=np.float64)
+        return _ray_vector(np.array([record.x, record.y, record.z], dtype=np.float64))
 
     @origin.setter
     def origin(self, value: object) -> None:
@@ -151,7 +171,7 @@ class Ray(_RayLayout):
     @property
     def direction(self) -> np.ndarray:
         record = _RayLayout.direction.__get__(self)
-        return np.array([record.x, record.y, record.z], dtype=np.float64)
+        return _ray_vector(np.array([record.x, record.y, record.z], dtype=np.float64))
 
     @direction.setter
     def direction(self, value: object) -> None:

@@ -62,7 +62,12 @@ def _world_triangles(scene: Scene) -> "Tuple[np.ndarray, np.ndarray, np.ndarray]
     instance_ids: List[np.ndarray] = []
     primitive_ids: List[np.ndarray] = []
     for position, instance in enumerate(scene):
-        local = _triangles_of(instance.geometry)
+        if instance.geometry_prims() is not None:
+            continue
+        geometry = instance.geometry
+        if not isinstance(geometry, Triangles):
+            continue
+        local = _triangles_of(geometry)
         if local.shape[0] == 0:
             continue
         matrix = np.asarray(instance.transform, dtype=np.float64)
@@ -162,39 +167,50 @@ def trace(scene: Scene, origin: object, direction: Optional[object] = None,
           tmin: Optional[float] = None, tmax: Optional[float] = None) -> Hit:
     """The nearest hit of a ray against the scene, or a miss."""
     origin, direction, tmin, tmax = _ray_window(origin, direction, tmin, tmax)
-    triangles, instance_ids, primitive_ids = _world_triangles(scene)
-    if triangles.shape[0] == 0:
-        return miss()
     o = _ray_vector(origin, "origin")
     d = _ray_vector(direction, "direction")
-    index, t, uv = _nearest(o, d, triangles, float(tmin), float(tmax))
-    if index < 0:
-        return miss()
-    surface = o + d * t
-    # The geometric normal is edge(1,2) x edge(1,3) -- the winding's own normal, which is
-    # the opposite of Moller-Trumbore's (edge1 x edge2) ordering.
-    normal = np.cross(triangles[index, 2] - triangles[index, 1],
-                      triangles[index, 0] - triangles[index, 1])
-    length = np.linalg.norm(normal)
-    normal = normal / length if length > 0 else normal
-    # Face-forward: a normal pointing along the ray is flipped.
-    if np.dot(normal, d) > 0:
-        normal = -normal
-    return _hit(True, float(t), surface, normal, int(primitive_ids[index]),
-                int(instance_ids[index]), uv)
+    triangles, instance_ids, primitive_ids = _world_triangles(scene)
+    hit = miss()
+    best_t = float("inf")
+    if triangles.shape[0] != 0:
+        index, t, uv = _nearest(o, d, triangles, float(tmin), float(tmax))
+        if index >= 0:
+            best_t = float(t)
+            surface = o + d * t
+            # The geometric normal is edge(1,2) x edge(1,3) -- the winding's own normal,
+            # which is the opposite of Moller-Trumbore's (edge1 x edge2) ordering.
+            normal = np.cross(triangles[index, 2] - triangles[index, 1],
+                              triangles[index, 0] - triangles[index, 1])
+            length = np.linalg.norm(normal)
+            normal = normal / length if length > 0 else normal
+            # Face-forward: a normal pointing along the ray is flipped.
+            if np.dot(normal, d) > 0:
+                normal = -normal
+            hit = _hit(True, float(t), surface, normal, int(primitive_ids[index]),
+                       int(instance_ids[index]), uv)
+    from .oracle_prims import nearest_prim
+
+    prim = nearest_prim(scene, o, d, float(tmin), float(tmax), best_t)
+    if prim is not None:
+        t, surface, normal, uv, prim_id, inst_id = prim
+        hit = _hit(True, float(t), surface, normal, int(prim_id), int(inst_id), uv)
+    return hit
 
 
 def trace_any(scene: Scene, origin: object, direction: Optional[object] = None,
               tmin: Optional[float] = None, tmax: Optional[float] = None) -> bool:
-    """Whether any triangle in the scene blocks the ray inside the window."""
+    """Whether any triangle or custom primitive blocks the ray inside the window."""
     origin, direction, tmin, tmax = _ray_window(origin, direction, tmin, tmax)
     triangles, _instance_ids, _primitive_ids = _world_triangles(scene)
-    if triangles.shape[0] == 0:
-        return False
-    index, t, _uv = _nearest(_ray_vector(origin, "origin"),
-                             _ray_vector(direction, "direction"), triangles,
-                             float(tmin), float(tmax))
-    return bool(index >= 0)
+    if triangles.shape[0] != 0:
+        index, _t, _uv = _nearest(_ray_vector(origin, "origin"),
+                                  _ray_vector(direction, "direction"), triangles,
+                                  float(tmin), float(tmax))
+        if index >= 0:
+            return True
+    from .oracle_prims import any_hit_prim
+
+    return any_hit_prim(scene, origin, direction, float(tmin), float(tmax))
 
 
 __all__ = ["trace", "trace_any"]

@@ -41,7 +41,14 @@ class _InitMixin:
                      optix:bool=False,
                      optix_scene_names:Optional[List[str]]=None,
                      optix_callable_entries:Optional[List[str]]=None,
-                     optix_callable_slots:Optional[Dict[object, int]]=None):
+                     optix_callable_slots:Optional[Dict[object, int]]=None,
+                     rt_prim_manifests:Optional[Dict[str, object]]=None,
+                     rt_prim_definitions:Optional[List[str]]=None,
+                     rt_prim_cache:Optional[Dict[object, object]]=None,
+                     rt_prim_structs:Optional[List[object]]=None,
+                     prim_hit_return:bool=False,
+                     prim_intersect_func:Optional[Callable]=None,
+                     rt_prim_intersect_callback:Optional[tuple]=None):
             # `@kernel(domain="x")` names the parameter whose shape declares the iteration
             # domain. The flattened scene names (when a Scene argument became four arrays)
             # have to travel to a phase translator too, or its positional parameters pair
@@ -85,6 +92,21 @@ class _InitMixin:
                 optix_callable_slots if optix_callable_slots is not None
                 else {})
             self._optix_calls_callable:bool = False
+            # Ray-tracing custom primitive compile state: the per-scene manifests the launch
+            # flattened, and shared callback definition/cache/struct lists passed through
+            # helpers, phases and the second OptiX translation.
+            self.rt_prim_manifests:Dict[str, object] = dict(rt_prim_manifests or {})
+            self.rt_prim_definitions:List[str] = (
+                rt_prim_definitions if rt_prim_definitions is not None else [])
+            self._rt_prim_cache:Dict[object, object] = (
+                rt_prim_cache if rt_prim_cache is not None else {})
+            self.rt_prim_structs:List[object] = (
+                rt_prim_structs if rt_prim_structs is not None else [])
+            # True while translating a custom primitive's ``intersect`` callback: `return
+            # None` lowers to the zero PrimHit record and the callback returns PrimHit.
+            self._rt_prim_hit_return:bool = bool(prim_hit_return)
+            self._rt_prim_intersect_func:Optional[Callable] = prim_intersect_func
+            self._rt_prim_intersect_callback:Optional[tuple] = rt_prim_intersect_callback
             self.uses_trace:bool = False
             self.uses_barrier:bool = False
             self.resolve_global:Callable[[str], Any] = resolve_global

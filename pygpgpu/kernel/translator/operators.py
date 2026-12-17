@@ -264,6 +264,28 @@ class _OperatorsMixin:
     def _visit_compare(self, node:ast.Compare)->Translated:
         symbols:Dict[str, str] = {"Lt": "<", "LtE": "<=", "Gt": ">", "GtE": ">=",
                                   "Eq": "==", "NotEq": "!=", "In": "in", "NotIn": "not in"}
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+            left_is_none = isinstance(node.left, ast.Constant) and node.left.value is None
+            right_node = node.comparators[0]
+            right_is_none = (isinstance(right_node, ast.Constant)
+                             and right_node.value is None)
+            if left_is_none or right_is_none:
+                if left_is_none and right_is_none:
+                    answer = "true" if isinstance(node.ops[0], ast.Is) else "false"
+                    return answer, "bool"
+                other = right_node if left_is_none else node.left
+                code, t = self._visit_expression(other)
+                from ...rt.prim import prim_hit_dtype  # noqa: PLC0415 (import cycle)
+                from .. import structs  # noqa: PLC0415 (sibling helper)
+                dtype = structs.dtype_for(t) if isinstance(t, str) else None
+                if dtype != prim_hit_dtype():
+                    self._error(
+                        "`is None` / `is not None` is only defined for a PrimHit value "
+                        f"here, got {t}", node)
+                valid = f"(({code})._hit != 0u)"
+                if isinstance(node.ops[0], ast.Is):
+                    return f"!{valid}", "bool"
+                return valid, "bool"
 
         left, lt = self._visit_expression(node.left)
         if is_vec(lt):

@@ -77,7 +77,7 @@ class LaunchPlan:
         "receiver_as_value", "receiver_name", "receiver_values", "receiver_write_back",
         "record", "recursive", "region_globals", "region_locals",
         "region_values", "region_writable", "regions", "rendered",
-        "result", "return_state", "returns", "rewrite_plan",
+        "result", "return_state", "returns", "rewrite_plan", "rt_prim_manifests",
         "scene_arguments",
         "runtime_values", "self_attr_names", "self_attr_types", "self_attrs",
         "self_param", "self_struct", "self_struct_members", "self_struct_type",

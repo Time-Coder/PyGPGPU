@@ -111,10 +111,18 @@ def _property_carrier(classes:Optional[Sequence[type]],
     the property has to be looked for in every class the layout carries, not just the one
     registered first. Without this, the second class's `box.total` compiled the first
     class's getter and answered its value.
+
+    A host convenience property that shadows a ``ctypes`` field of the same name (``Ray``'s
+    ``origin`` / ``PrimHit``'s ``normal``) is skipped on the device: the device value is the
+    field itself, and translating the numpy-returning host getter would be both wrong and
+    undefined for the target compiler.
     """
     for cls in classes or []:
         descriptor:Optional[object] = _property_of(cls, name)
         if descriptor is not None:
+            fields = getattr(cls, "_fields_", None)
+            if fields is not None and any(field[0] == name for field in fields):
+                return None
             return descriptor
     return None
 
