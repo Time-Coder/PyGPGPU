@@ -27,7 +27,7 @@ import ctypes
 import numpy as np
 from .... import numpy as gnp
 import tree_sitter_opencl as tscl
-from ....cparser.ts_parser import make_parser
+from ....cparser.ts_parser import grammar_language, make_parser
 from .struct_builder import _StructBuilderMixin
 
 
@@ -59,7 +59,7 @@ class ProgramParser(_StructBuilderMixin, TSParserMixin):
     }
 
 
-    _parser = make_parser(tscl.language())
+    _parser = make_parser(grammar_language(tscl, "opencl"))
 
 
     def __init__(self):

@@ -48,16 +48,18 @@ def _grammar_reader():
     directives of a file whose backend is not even installed. Metal is tried first
     only because `.metal` sources are the ones whose headers this package ships.
     """
-    for module_name in ("tree_sitter_metal", "tree_sitter_opencl", "tree_sitter_cuda37",
-                        "tree_sitter_cuda"):
+    for module_name, grammar_name in (("tree_sitter_metal", "metal"),
+                                      ("tree_sitter_opencl", "opencl"),
+                                      ("tree_sitter_cuda37", "cuda"),
+                                      ("tree_sitter_cuda", "cuda")):
         try:
             module = __import__(module_name)
-            language = module.language()
+            from .ts_parser import grammar_language, make_parser
+
+            language = grammar_language(module, grammar_name)
         except Exception:
             continue
         try:
-            from .ts_parser import make_parser
-
             parser = make_parser(language)
         except Exception:
             continue

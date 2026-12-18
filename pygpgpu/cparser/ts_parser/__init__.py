@@ -1,6 +1,7 @@
 from __future__ import annotations
 import copy
 import re
+from types import ModuleType
 from typing import Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 from tree_sitter import Language, Node, Parser
 from ...constants import KernelFlags
@@ -85,6 +86,79 @@ if TYPE_CHECKING:
         member_reads: Dict[str, Set[str]]
         member_writes: Dict[str, Set[str]]
         struct_args: Set[str]
+
+
+def _capsule_address(capsule: object) -> Optional[int]:
+    """The TSLanguage pointer held by a tree-sitter ``PyCapsule``, or None."""
+    import ctypes
+
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.restype = ctypes.c_void_p
+    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    try:
+        address: Optional[int] = get_pointer(capsule, b"tree_sitter.Language")
+    except (TypeError, ValueError, ctypes.ArgumentError):
+        return None
+    return address
+
+
+def _language_from_capsule(capsule: object, name: str) -> Language:
+    """Build a ``tree_sitter.Language`` from a grammar capsule across releases.
+
+    The constructor shape changed across releases: 0.21.x takes ``(ptr, name)``,
+    0.23+ takes the capsule itself, and 0.22.x takes ``(ptr,)``. Trying those
+    shapes against the pointer from ``PyCapsule_GetPointer`` covers every
+    release that accepts a capsule-backed grammar.
+    """
+    address: Optional[int] = _capsule_address(capsule)
+    attempts: List[Tuple[object, ...]] = [(capsule,)]
+    if address is not None:
+        attempts.insert(0, (address, name))
+        attempts.append((address,))
+    last_error: Optional[BaseException] = None
+    for args in attempts:
+        try:
+            language = Language(*args)
+        except (TypeError, ValueError) as error:
+            last_error = error
+            continue
+        if isinstance(language, Language):
+            return language
+    raise TypeError("could not build a tree-sitter Language for %r: %s" % (name, last_error))
+
+
+def grammar_language(module: ModuleType, name: str) -> Language:
+    """Return the ``tree_sitter.Language`` a grammar distribution publishes.
+
+    Grammar packages ship their own ``language()`` helper, but a wheel built
+    across several tree-sitter releases can miss one constructor shape: the
+    0.0.6 tree-sitter-opencl wheel handles 0.20.x, 0.22.x and 0.23+ while
+    tree-sitter 0.21.x expects ``Language(ptr, name)`` -- its capsule call is
+    rejected and its path fallback cannot see the hidden grammar symbol. Ask
+    the package's ``_binding`` for the capsule and try the constructors
+    directly when ``language()`` raises or answers a raw capsule.
+    """
+    import warnings
+
+    loader: object = getattr(module, "language", None)
+    if callable(loader):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                language: object = loader()
+        except Exception:
+            language = None
+        if isinstance(language, Language):
+            return language
+        if language is not None and _capsule_address(language) is not None:
+            return _language_from_capsule(language, name)
+
+    binding: object = getattr(module, "_binding", None)
+    capsule_loader: object = (getattr(binding, "language", None)
+                              if binding is not None else None)
+    if callable(capsule_loader):
+        return _language_from_capsule(capsule_loader(), name)
+    raise RuntimeError("grammar module %r exposes no language()" % (module,))
 
 
 def make_parser(language: Language) -> Parser:

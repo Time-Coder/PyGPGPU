@@ -22,7 +22,7 @@ from ..program_info import KernelInfo, ArgInfo, StructInfo, VarInfo
 import ctypes
 import numpy as np
 from .... import numpy as gnp
-from ....cparser.ts_parser import make_parser
+from ....cparser.ts_parser import grammar_language, make_parser
 from .struct_builder import _StructBuilderMixin
 
 
@@ -43,7 +43,7 @@ class ProgramParser(_StructBuilderMixin, TSParserMixin):
     def n_options(self)->int:
         return self._n_options
 
-    _parser = make_parser(tscuda.language())
+    _parser = make_parser(grammar_language(tscuda, "cuda"))
 
 
     def __init__(self):

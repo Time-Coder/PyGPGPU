@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
 
 from tree_sitter import Node
 
-from ....cparser.ts_parser import make_parser
+from ....cparser.ts_parser import grammar_language, make_parser
 from .analysis import _MetalAnalysisMixin
 from .declarations import _MetalDeclarationsMixin
 from .node_kinds import DISPATCH_ATTRIBUTES
@@ -55,7 +55,7 @@ class ProgramParser(_MetalStructBuilderMixin, _MetalDeclarationsMixin,
                     _MetalAnalysisMixin):
     """The kernel layout of one MSL source file."""
 
-    _parser = make_parser(tsmetal.language())
+    _parser = make_parser(grammar_language(tsmetal, "metal"))
 
     def __init__(self) -> None:
         self._file_name: str = ""

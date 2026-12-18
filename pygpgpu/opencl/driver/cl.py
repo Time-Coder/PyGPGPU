@@ -46,24 +46,37 @@ class MetaCL(DriverMetaBase):
             return "/System/Library/Frameworks/OpenCL.framework/OpenCL"
         
         elif system == "Linux":
-            possible_paths = [
-                "libOpenCL.so",
-                "/usr/lib/x86_64-linux-gnu/libOpenCL.so",
-                "/usr/lib64/libOpenCL.so",
-                "/usr/lib/libOpenCL.so",
-                "/opt/ocl/lib/libOpenCL.so",
+            # Debian/Ubuntu install the loader under a machine-specific multiarch
+            # directory (aarch64-linux-gnu on ARM boards), so check the machine's own
+            # directories before falling back to the dynamic loader's search cache.
+            triplets = {
+                "x86_64": ("x86_64-linux-gnu",),
+                "aarch64": ("aarch64-linux-gnu",),
+                "arm64": ("aarch64-linux-gnu",),
+                "armv7l": ("arm-linux-gnueabihf", "arm-linux-gnueabi"),
+                "i686": ("i386-linux-gnu",),
+                "riscv64": ("riscv64-linux-gnu",),
+                "ppc64le": ("powerpc64le-linux-gnu",),
+            }.get(platform.machine(), ())
+            dirs = ["/usr/lib64", "/usr/lib", "/opt/ocl/lib"]
+            dirs += ["/usr/lib/" + triplet for triplet in triplets]
+            dirs += ["/lib/" + triplet for triplet in triplets]
+            possible_paths = []
+            for directory in dirs:
                 # The unversioned name comes from the ocl-icd-dev package; the
                 # versioned one is what the runtime package always installs.
-                "libOpenCL.so.1",
-                "/usr/lib/x86_64-linux-gnu/libOpenCL.so.1",
-                "/usr/lib64/libOpenCL.so.1",
-                "/usr/lib/libOpenCL.so.1",
-            ]
+                possible_paths.append(directory + "/libOpenCL.so")
+                possible_paths.append(directory + "/libOpenCL.so.1")
             for path in possible_paths:
                 if os.path.exists(path):
                     return path
-                
-            return "libOpenCL.so"
+
+            # Let the loader cache name the soname when no checked file exists.
+            from ctypes.util import find_library
+            found = find_library("OpenCL")
+            if found:
+                return found
+            return "libOpenCL.so.1"
     
     @staticmethod
     def dll():
