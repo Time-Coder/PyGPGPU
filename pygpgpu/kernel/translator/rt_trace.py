@@ -188,6 +188,10 @@ class _RtTraceMixin:
         self._declare_hit_record()
         local = f"_rt_hit_{self._next_temp()}"
         self._hoist_declaration(local, record_type, zero=None)
+        manifest = self.rt_prim_manifests.get(scene)
+        native_hip = (self.launch_backend == "hip" and not self._optix_syntax
+                      and manifest is not None
+                      and bool(getattr(manifest, "classes", None)))
         if self._optix_syntax:
             call = self._emit_optix_trace(name, scene, origin, direction, tmin_code,
                                           tmax_code, local, node)
@@ -200,9 +204,12 @@ class _RtTraceMixin:
         else:
             call = self._emit_linear_trace(name, scene, origin, direction, tmin_code,
                                            tmax_code, local, node)
-        prim_call = self._emit_rt_prim_call(
-            scene, local, origin, direction, tmin_code, tmax_code,
-            name == "trace_any", node)
+        if self._optix_syntax or native_hip:
+            prim_call = None
+        else:
+            prim_call = self._emit_rt_prim_call(
+                scene, local, origin, direction, tmin_code, tmax_code,
+                name == "trace_any", node)
         if prim_call is not None:
             call = f"({call}, {prim_call}, {local})"
         if name == "trace_any":
@@ -224,10 +231,32 @@ class _RtTraceMixin:
                        if scene in self._optix_scene_names else 0)
         handle_code:str = self._optix_scene_handle_params.get(scene) or \
             optix_codegen.scene_handle_local(scene_index)
-        return optix_codegen.trace_call(
-            handle_code, instances,
+        any_hit = name == "trace_any"
+        manifest = self.rt_prim_manifests.get(scene)
+        if manifest is None:
+            return optix_codegen.trace_call(
+                handle_code, instances,
+                origin, direction, f"({tmin_code})", f"({tmax_code})", record=record,
+                sbt_offset=str(scene_index), any_hit=any_hit)
+        self._rt_prim_ensure_optix_programs(scene, manifest)
+        custom_handle = (self._optix_scene_custom_handles.get(scene)
+                         or optix_codegen.scene_custom_handle_local(scene_index))
+        prim_sbt_offset = self._optix_prim_sbt_offset(scene)
+        return optix_codegen.scene_trace_call(
+            handle_code, count, custom_handle, str(prim_sbt_offset), instances,
             origin, direction, f"({tmin_code})", f"({tmax_code})", record=record,
-            sbt_offset=str(scene_index))
+            any_hit=any_hit)
+
+    def _optix_prim_sbt_offset(self, scene: str) -> int:
+        """The absolute SBT hitgroup index base of ``scene``'s custom primitives."""
+        base = len(self._optix_scene_names) or 1
+        for name in self._optix_scene_names:
+            if name == scene:
+                return base
+            manifest = self.rt_prim_manifests.get(name)
+            if manifest is not None:
+                base += len(manifest.classes)
+        return base
 
     def _emit_hiprt_trace(self, name: str, scene: str,
                           origin, direction, tmin_code: str, tmax_code: str,
@@ -237,6 +266,22 @@ class _RtTraceMixin:
         handle_name: str = (self._optix_scene_handle_params.get(scene)
                             or scene_handle_parameter_name(scene))
         declared = {parameter for parameter, _t in self.params}
+        manifest = self.rt_prim_manifests.get(scene)
+        if manifest is not None and getattr(manifest, "classes", None):
+            functable = rt_codegen.scene_functable_parameter_name(scene)
+            descriptor = rt_codegen.scene_prim_desc_parameter_name(scene)
+            for parameter in (vertices, indices, instances, count, handle_name,
+                              functable, descriptor):
+                if parameter not in declared:
+                    self._error(
+                        f"gpu.{name}() traces '{scene}', but this launch did not bind "
+                        f"the scene's arrays, handle and custom primitive traversal "
+                        f"state to the kernel", node)
+            helper = self._rt_prim_ensure_hiprt_helper(scene, manifest)
+            return rt_codegen.hiprt_prim_trace_call(
+                helper, handle_name, instances, f"({count})", functable, descriptor,
+                origin, direction, f"({tmin_code})", f"({tmax_code})",
+                any_hit=(name == "trace_any"), record=record)
         for parameter in (vertices, indices, instances, count, handle_name):
             if parameter not in declared:
                 self._error(

@@ -43,6 +43,7 @@ _ERROR_NAMES: Dict[int, str] = {
 #: Bit masks / constants used when describing a triangle mesh.
 INVALID_VALUE = 0xFFFFFFFF
 TRIANGLE_MESH = 0
+AABB_LIST = 1
 INSTANCE_GEOMETRY = 0
 BUILD = 1
 UPDATE = 2
@@ -117,6 +118,10 @@ class _FrameSRT(Structure):
     ]
 
 
+class _FuncDataSet(Structure):
+    _fields_ = [("intersectFuncData", c_void_p), ("filterFuncData", c_void_p)]
+
+
 _LAYOUT_SIZES = {
     "context": (ctypes.sizeof(_ContextCreationInput), 16),
     "options": (ctypes.sizeof(_BuildOptions), 8),
@@ -124,6 +129,7 @@ _LAYOUT_SIZES = {
     "instance": (ctypes.sizeof(_HiprtInstance), 16),
     "scene": (ctypes.sizeof(_SceneBuildInput), 80),
     "frame": (ctypes.sizeof(_FrameSRT), 64),
+    "func_data_set": (ctypes.sizeof(_FuncDataSet), 16),
 }
 
 
@@ -250,6 +256,14 @@ def _bind_library(library: ctypes.CDLL) -> ctypes.CDLL:
         c_void_p, POINTER(_SceneBuildInput), _BuildOptions, POINTER(c_size_t)]
     library.hiprtDestroyScene.restype = ctypes.c_int
     library.hiprtDestroyScene.argtypes = [c_void_p, c_void_p]
+    library.hiprtCreateFuncTable.restype = ctypes.c_int
+    library.hiprtCreateFuncTable.argtypes = [
+        c_void_p, c_uint32, c_uint32, POINTER(c_void_p)]
+    library.hiprtSetFuncTable.restype = ctypes.c_int
+    library.hiprtSetFuncTable.argtypes = [
+        c_void_p, c_void_p, c_uint32, c_uint32, _FuncDataSet]
+    library.hiprtDestroyFuncTable.restype = ctypes.c_int
+    library.hiprtDestroyFuncTable.argtypes = [c_void_p, c_void_p]
     return library
 
 
@@ -474,7 +488,8 @@ def destroy_context(context: int) -> None:
 
 
 __all__ = [
-    "API_VERSION", "BUILD", "INVALID_VALUE", "INSTANCE_GEOMETRY", "TRIANGLE_MESH",
-    "UPDATE", "available", "check", "create_context", "destroy_context",
-    "error_text", "include_dir", "library", "link_bitcode", "reset_cache",
+    "AABB_LIST", "API_VERSION", "BUILD", "INVALID_VALUE", "INSTANCE_GEOMETRY",
+    "TRIANGLE_MESH", "UPDATE", "available", "check", "create_context",
+    "destroy_context", "error_text", "include_dir", "library", "link_bitcode",
+    "reset_cache",
 ]

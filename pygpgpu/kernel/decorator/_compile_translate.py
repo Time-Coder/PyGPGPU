@@ -233,6 +233,13 @@ class _CompileTranslateMixin:
             plan.optix_reason = "the OptiX lowering changed the number of kernel phases"
             return
         from ...rt import optix_codegen, optix_kernel
+        prim_manifests:Dict[str, object] = dict(rt_prim_manifests or {})
+        prim_scene_classes:List[int] = []
+        for scene_name in scene_names:
+            manifest = prim_manifests.get(scene_name)
+            classes = list(getattr(manifest, "classes", ()) or ()) if manifest else []
+            prim_scene_classes.append(len(classes))
+        any_prims:bool = any(value > 0 for value in prim_scene_classes)
         phase_declarations:List[List[str]] = []
         phase_bodies:List[str] = []
         for index, optix_phase in enumerate(optix_phases):
@@ -240,7 +247,9 @@ class _CompileTranslateMixin:
             if list(optix_phase.parameter_declarations()) != declarations:
                 plan.optix_reason = "the OptiX lowering changed the kernel signature"
                 return
-            supported, reason = optix_kernel.can_lower(declarations, plan.optix_scene_count)
+            supported, reason = optix_kernel.can_lower(
+                declarations, plan.optix_scene_count,
+                sum(prim_scene_classes) if any_prims else 0)
             if not supported:
                 plan.optix_reason = reason
                 return
@@ -249,6 +258,12 @@ class _CompileTranslateMixin:
                     (f"OptixTraversableHandle {optix_codegen.scene_handle_local(scene)} = "
                      f"params.{optix_codegen.scene_handle_field(scene)};")
                     for scene in range(plan.optix_scene_count)]
+                if any_prims:
+                    binding_lines.extend(
+                        (f"OptixTraversableHandle "
+                         f"{optix_codegen.scene_custom_handle_local(scene)} = "
+                         f"params.{optix_codegen.scene_custom_handle_field(scene)};")
+                        for scene in range(plan.optix_scene_count))
                 for declaration in declarations:
                     name = optix_codegen.parameter_name(declaration)
                     binding_lines.append(f"{declaration} = params.{name};")
@@ -257,6 +272,27 @@ class _CompileTranslateMixin:
                 return
             phase_declarations.append(declarations)
             phase_bodies.append(optix_phase.render_optix_raygen_body(binding_lines))
+        if any_prims:
+            optix_translator._optix_scene_custom_handles.update({
+                scene_name: optix_codegen.scene_custom_handle_local(scene_index)
+                for scene_index, scene_name in enumerate(scene_names)
+                if prim_manifests.get(scene_name) is not None})
+        optix_prim_programs:List[str] = []
+        for cache_key, source in optix_shared_cache.items():
+            if (isinstance(cache_key, tuple) and cache_key
+                    and cache_key[0] == "optix_programs"
+                    and isinstance(source, str) and source
+                    and source not in optix_prim_programs):
+                optix_prim_programs.append(source)
+        for source in list(optix_translator.optix_prim_programs):
+            if source not in optix_prim_programs:
+                optix_prim_programs.append(source)
+        for optix_phase in optix_phases:
+            for source in list(getattr(optix_phase, "optix_prim_programs", ()) or ()):
+                if source not in optix_prim_programs:
+                    optix_prim_programs.append(source)
+        plan.optix_prim_programs = optix_prim_programs
+        plan.optix_prim_scene_classes = (prim_scene_classes if any_prims else [])
         plan.optix_declarations = phase_declarations[0]
         plan.optix_raygen_body = phase_bodies[0]
         if len(phase_declarations) > 1:

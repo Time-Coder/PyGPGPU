@@ -25,7 +25,12 @@ import numpy as np
 
 from ...rt.reconcile import Action
 from ...rt.scene import Scene
-from ..device_builtins.rt import scene_handle_parameter_name, scene_parameter_names
+from ..device_builtins.rt import (
+    scene_functable_parameter_name,
+    scene_handle_parameter_name,
+    scene_parameter_names,
+    scene_prim_desc_parameter_name,
+)
 
 
 def _host_bytes(array: object) -> np.ndarray:
@@ -169,6 +174,15 @@ def flatten_scene_arguments(func: object, self_param: str, args: List[object],
             for param_name, param_value in prim_pack.pack_to_values(pack, name):
                 flattened.append(param_value)
                 flattened_names.append(param_name)
+            if backend == "hip" and getattr(manifest, "classes", None):
+                from ...rt import hiprt_scene as scene_backend
+                binding = scene_backend.scene_binding(value, backend, device)
+                table = int(binding.func_table) if binding is not None else 0
+                desc = int(binding.prim_desc) if binding is not None else 0
+                flattened.append(np.uint64(table))
+                flattened_names.append(scene_functable_parameter_name(name))
+                flattened.append(np.uint64(desc))
+                flattened_names.append(scene_prim_desc_parameter_name(name))
     return flattened, flattened_names
 
 

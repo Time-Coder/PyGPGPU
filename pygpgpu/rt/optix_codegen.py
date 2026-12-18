@@ -21,9 +21,11 @@ What the generated program carries
 The record, the traversal and the payload
 -----------------------------------------
 The payload is ``unsigned int`` only (OptiX refuses any other type), so the record's fields
-travel as eight payload slots, written by the closest-hit program from
+travel as nine payload slots, written by the closest-hit program from
 ``optixGetRayTmax`` / ``optixGetPrimitiveIndex`` / ``optixGetTriangleBarycentrics`` and
-unpacked by the raygen into the local record the kernel body uses.
+unpacked by the raygen into the local record the kernel body uses.  The ninth slot carries
+a custom-primitive hit's instance id (0xFFFFFFFF for triangle and miss programs, which
+leave the raygen's initial value untouched).
 """
 from __future__ import annotations
 
@@ -31,7 +33,17 @@ import os
 import re
 import subprocess
 import tempfile
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence
+
+from .optix_trace import (
+    MISS_DISTANCE,
+    SCENE_TRACE_HELPER,
+    TRACE_HELPER,
+    scene_trace_call,
+    scene_trace_helper_source,
+    trace_call,
+    trace_helper_source,
+)
 
 
 #: The entry point names the pipeline refers to.
@@ -48,9 +60,16 @@ LAUNCH_PARAMS_NAME = "params"
 HANDLE_FIELD = "_pygpgpu_handle"
 TRIANGLES_FIELD = "_pygpgpu_triangles"
 
+#: The per-scene custom-primitive GAS handles (only present when some scene carries
+#: ``rt.Prim`` geometry; emitted after every scene's handle/triangles pair).
+CUSTOM_HANDLE_FIELD = "_pygpgpu_custom_handle"
+
 #: The local the raygen binds the handle to before the body, so a user variable named
 #: ``params`` cannot shadow the launch-parameter block inside a trace call.
 HANDLE_LOCAL = "_pygpgpu_optix_handle"
+
+#: The local the raygen binds the custom-primitive GAS handle to.
+CUSTOM_HANDLE_LOCAL = "_pygpgpu_optix_custom_handle"
 
 
 def scene_handle_field(index: int) -> str:
@@ -68,16 +87,27 @@ def scene_handle_local(index: int) -> str:
     return HANDLE_LOCAL if index == 0 else f"{HANDLE_LOCAL}_{index}"
 
 
+def scene_custom_handle_field(index: int) -> str:
+    """The Params member holding scene ``index``'s custom-primitive GAS handle."""
+    return (CUSTOM_HANDLE_FIELD if index == 0
+            else f"{CUSTOM_HANDLE_FIELD}_{index}")
+
+
+def scene_custom_handle_local(index: int) -> str:
+    """The raygen local carrying scene ``index``'s custom-primitive GAS handle."""
+    return (CUSTOM_HANDLE_LOCAL if index == 0
+            else f"{CUSTOM_HANDLE_LOCAL}_{index}")
+
+
+def scene_custom_handle_parameter_name(scene: str) -> str:
+    """The hidden device-parameter name for a helper's custom GAS handle."""
+    return f"_rt_custom_handle_{scene}"
+
+
 def closesthit_entry(index: int) -> str:
     """The closest-hit program entry name for scene ``index``."""
     return CLOSESTHIT_ENTRY if index == 0 else f"__closesthit__scene{index}"
 
-
-#: The traversal helper emitted into the generated OptiX program.
-TRACE_HELPER = "__pygpgpu_optix_trace"
-
-#: The stand-in for an infinite miss distance, matching the translator's literal spelling.
-MISS_DISTANCE = "(1.0f / 0.0f)"
 
 
 def launch_params_struct(member_lines: List[str]) -> str:
@@ -92,48 +122,6 @@ def parameter_name(declaration: str) -> str:
     if match is None:
         raise ValueError(f"a parameter declaration has no name: {declaration!r}")
     return match.group(1)
-
-
-_TRACE_HELPER_TEMPLATE = """\
-__device__ __forceinline__ int @HELPER@(
-    OptixTraversableHandle handle, const unsigned int* instances,
-    float ox, float oy, float oz, float dx, float dy, float dz,
-    float tmin, float tmax, unsigned int sbt_offset, float* out_t,
-    float* out_position, float* out_normal,
-    float* out_uv, unsigned int* out_prim, unsigned int* out_inst)
-{
-    unsigned int distance = __float_as_uint(1e30f);
-    unsigned int primitive = 0xFFFFFFFFu;
-    unsigned int normal_x = 0u;
-    unsigned int normal_y = 0u;
-    unsigned int normal_z = 0u;
-    unsigned int hit_flag = 0u;
-    unsigned int bary_u = 0u;
-    unsigned int bary_v = 0u;
-    const float3 origin = make_float3(ox, oy, oz);
-    const float3 direction = make_float3(dx, dy, dz);
-    optixTrace(handle, origin, direction, tmin, tmax, 0.0f,
-               OptixVisibilityMask(0xFF), OPTIX_RAY_FLAG_NONE, sbt_offset, 1, 0,
-               distance, primitive, normal_x, normal_y, normal_z,
-               hit_flag, bary_u, bary_v);
-    if (!hit_flag)
-    {
-        return 0;
-    }
-    const float t = __uint_as_float(distance);
-    *out_t = t;
-    out_position[0] = ox + dx * t;
-    out_position[1] = oy + dy * t;
-    out_position[2] = oz + dz * t;
-    out_normal[0] = __uint_as_float(normal_x);
-    out_normal[1] = __uint_as_float(normal_y);
-    out_normal[2] = __uint_as_float(normal_z);
-    out_uv[0] = __uint_as_float(bary_u);
-    out_uv[1] = __uint_as_float(bary_v);
-    *out_prim = primitive;
-    *out_inst = (instances != nullptr) ? instances[primitive] : 0xFFFFFFFFu;
-    return 1;
-}"""
 
 
 _CLOSESTHIT_TEMPLATE = """\
@@ -201,14 +189,8 @@ def _closesthit_body_source(entry: str, triangles_field: str) -> str:
             .replace("@TRIANGLES@", triangles_field))
 
 
-def trace_helper_source(sbt_offset: str = "0") -> str:
-    """The traversal helper the generated raygen calls for ``trace``/``trace_any``."""
-    return (_TRACE_HELPER_TEMPLATE.replace("@HELPER@", TRACE_HELPER)
-            .replace("@SBT_OFFSET@", sbt_offset))
-
-
 def closest_hit_source(index: int = 0) -> str:
-    """The closest-hit program that writes the eight payload slots."""
+    """The closest-hit program that writes the payload's hit fields."""
     return _closesthit_body_source(closesthit_entry(index),
                                    scene_triangles_field(index))
 
@@ -216,32 +198,6 @@ def closest_hit_source(index: int = 0) -> str:
 def miss_source() -> str:
     """The miss program that clears the payload's hit flag."""
     return _MISS_SOURCE
-
-
-def trace_call(handle: str, instances: str,
-               origin: Tuple[str, str, str], direction: Tuple[str, str, str],
-               tmin: str, tmax: str, record: str, sbt_offset: str = "0") -> str:
-    """The comma expression that fills ``record`` from one ``optixTrace`` call.
-
-    The same shape the linear CUDA traversal emits: start as a miss, let the helper fill the
-    record on a hit and set ``hit`` through a ternary whose branches are both ``void``, then
-    answer the record.
-    """
-    ox, oy, oz = origin
-    dx, dy, dz = direction
-    parts = [
-        f"{record}.hit = 0.0f",
-        f"{record}.t = {MISS_DISTANCE}",
-        f"{record}.prim_id = 0xFFFFFFFFu",
-        f"{record}.inst_id = 0xFFFFFFFFu",
-        (f"{TRACE_HELPER}({handle}, {instances}, "
-         f"{ox}, {oy}, {oz}, {dx}, {dy}, {dz}, {tmin}, {tmax}, {sbt_offset}, "
-         f"&{record}.t, {record}.position, {record}.normal, {record}.uv, "
-         f"&{record}.prim_id, &{record}.inst_id) "
-         f"? (void)({record}.hit = 1.0f) : (void)0"),
-        record,
-    ]
-    return "(" + ", ".join(parts) + ")"
 
 
 def program_source(params_struct: str, kernel_body: str) -> str:
@@ -275,7 +231,9 @@ extern "C" __global__ void {CLOSESTHIT_ENTRY}()
 
 def traced_program_source(header_lines: Sequence[str], helper_pieces: Sequence[str],
                           declarations: Sequence[str], kernel_body: str,
-                          scene_count: int = 1) -> str:
+                          scene_count: int = 1,
+                          prim_scenes: Sequence[int] = (),
+                          prim_programs: Sequence[str] = ()) -> str:
     """The complete OptiX program for one ``@kernel`` body that calls ``trace``.
 
     ``header_lines`` carries the generated module's includes, typedefs and prototypes;
@@ -283,18 +241,30 @@ def traced_program_source(header_lines: Sequence[str], helper_pieces: Sequence[s
     prepended fields of ``Params`` are the traversable handle and the world-space vertex
     pointer the closest-hit program reads. Extra scenes get one handle/vertex pair each,
     and their SBT hitgroup entries select their own closest-hit program.
+
+    ``prim_scenes`` carries the per-scene count of concrete custom-primitive classes (0 for
+    a triangles-only scene); when any scene has classes the Params block gains a
+    custom-GAS handle field per scene and the triangle+primitive scene trace helper is
+    emitted.  ``prim_programs`` are the generated ``__intersection__`` /
+    ``__closesthit__`` programs appended after the triangle hit and miss programs.
     """
     count = max(int(scene_count), 1)
+    classes = [int(value) for value in prim_scenes] if prim_scenes else []
+    any_prims = any(value > 0 for value in classes)
     fields: List[str] = []
     for index in range(count):
         fields.append(f"OptixTraversableHandle {scene_handle_field(index)};")
         fields.append(f"const float* {scene_triangles_field(index)};")
+    if any_prims:
+        for index in range(count):
+            fields.append(
+                f"OptixTraversableHandle {scene_custom_handle_field(index)};")
     for declaration in declarations:
         fields.append(declaration.rstrip().rstrip(";") + ";")
     parts: List[str] = [
         "#include <optix.h>",
         "#ifndef COMPLEX_UNUSED\n#define COMPLEX_UNUSED\n#endif",
-        trace_helper_source(),
+        scene_trace_helper_source() if any_prims else trace_helper_source(),
     ]
     parts.extend(part for part in header_lines if part)
     parts.extend(part for part in helper_pieces if part)
@@ -304,6 +274,7 @@ def traced_program_source(header_lines: Sequence[str], helper_pieces: Sequence[s
     for index in range(count):
         parts.append(closest_hit_source(index))
     parts.append(miss_source())
+    parts.extend(part for part in prim_programs if part)
     return "\n\n".join(parts) + "\n"
 
 
@@ -356,12 +327,15 @@ def _sdk_include_dir() -> Optional[str]:
 
 __all__ = [
     "CLOSESTHIT_ENTRY",
+    "CUSTOM_HANDLE_FIELD",
+    "CUSTOM_HANDLE_LOCAL",
     "HANDLE_FIELD",
     "HANDLE_LOCAL",
     "LAUNCH_PARAMS_NAME",
     "MISS_DISTANCE",
     "MISS_ENTRY",
     "RAYGEN_ENTRY",
+    "SCENE_TRACE_HELPER",
     "TRACE_HELPER",
     "TRIANGLES_FIELD",
     "closest_hit_source",
@@ -371,8 +345,13 @@ __all__ = [
     "miss_source",
     "parameter_name",
     "program_source",
+    "scene_custom_handle_field",
+    "scene_custom_handle_local",
+    "scene_custom_handle_parameter_name",
     "scene_handle_field",
     "scene_handle_local",
+    "scene_trace_call",
+    "scene_trace_helper_source",
     "scene_triangles_field",
     "trace_call",
     "trace_helper_source",

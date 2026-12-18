@@ -128,12 +128,30 @@ def _assemble_call_arguments(caller, name:str, raw_func:Callable,
             call_codes.append(handle_code)
             expanded_codes += len(names)
             prim_manifest = caller.rt_prim_manifests.get(scene_name)
+            if (caller._optix_syntax and prim_manifest is not None
+                    and getattr(prim_manifest, "classes", None)):
+                from ...rt import optix_codegen  # noqa: PLC0415
+                custom_code = caller._optix_scene_custom_handles.get(scene_name)
+                if custom_code is None:
+                    scene_index = (caller._optix_scene_names.index(scene_name)
+                                   if scene_name in caller._optix_scene_names else 0)
+                    custom_code = optix_codegen.scene_custom_handle_local(scene_index)
+                call_codes.append(custom_code)
+                expanded_codes += 1
             if prim_manifest is not None:
                 from ...rt import prim_pack  # noqa: PLC0415 (rt imports kernel lazily)
 
                 prim_names = prim_pack.prim_parameter_names(scene_name, prim_manifest)
                 call_codes.extend(prim_names)
                 expanded_codes += len(prim_names)
+                if (caller.launch_backend == "hip"
+                        and getattr(prim_manifest, "classes", None)):
+                    from ..device_builtins.rt import (  # noqa: PLC0415
+                        scene_functable_parameter_name, scene_prim_desc_parameter_name)
+
+                    call_codes.append(scene_functable_parameter_name(scene_name))
+                    call_codes.append(scene_prim_desc_parameter_name(scene_name))
+                    expanded_codes += 2
         else:
             call_codes.append(argument_code)
     # The receiver is a method's first parameter, exactly as in the signature the

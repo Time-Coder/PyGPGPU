@@ -132,16 +132,30 @@ class HipCompiler:
         uses_hiprt:bool = "hiprt" in parser.clean_code
         prefix:str = "#include <hip/hip_runtime.h>\n#include <cmath>\n"
         if uses_hiprt:
-            # HIP RT's traversal templates come from this header; the linker needs
-            # the two callback names its bitcode references even when triangle
-            # traversal uses the built-in intersection.
+            # HIP RT's traversal templates come from this header; the linker needs the two
+            # callback names its bitcode references even when triangle traversal uses the
+            # built-in intersection. `intersectFunc` is the module-wide hook custom
+            # geometry routes through: the function table's data set addresses a scene
+            # descriptor whose first word is the kernel's compiled dispatch function.
             prefix += ("#include <hiprt/hiprt_device.h>\n"
                        "__device__ bool filterFunc(unsigned int, unsigned int, "
                        "const hiprtFuncTableHeader&, const hiprtRay&, void*, "
-                       "const hiprtHit&) { return true; }\n"
-                       "__device__ bool intersectFunc(unsigned int, unsigned int, "
-                       "const hiprtFuncTableHeader&, const hiprtRay&, void*, "
-                       "hiprtHit&) { return false; }\n")
+                       "const hiprtHit&) { return false; }\n"
+                       "__device__ bool intersectFunc(unsigned int geomType, "
+                       "unsigned int rayType, const hiprtFuncTableHeader& tableHeader, "
+                       "const hiprtRay& ray, void* payload, hiprtHit& hit) {\n"
+                       "    if (!tableHeader.funcDataSets) return false;\n"
+                       "    const unsigned int index = "
+                       "tableHeader.numGeomTypes * rayType + geomType;\n"
+                       "    const void* data = "
+                       "tableHeader.funcDataSets[index].intersectFuncData;\n"
+                       "    if (!data) return false;\n"
+                       "    typedef bool (*Fn)(const void*, const hiprtRay&, void*, "
+                       "hiprtHit&);\n"
+                       "    const Fn fn = *reinterpret_cast<const Fn*>(data);\n"
+                       "    if (!fn) return false;\n"
+                       "    return fn(data, ray, payload, hit);\n"
+                       "}\n")
         clean_code:str = (prefix + 'extern "C" {\n#line 1\n' + parser.clean_code + "\n}")
         existing:Optional[str] = None
         if os.path.isfile(clean_path):

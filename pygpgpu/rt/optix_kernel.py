@@ -32,6 +32,7 @@ from .optix_bind import (
 from .optix_kernel_params import _Schema, _Unsupported, can_lower
 from .optix_memory import _Allocations, _alloc, _free, _upload
 from .optix_tracer import OptixTracer
+from .prim_manifest import ScenePrimPack
 from .reconcile import SceneState
 from .scene import Scene
 
@@ -56,10 +57,14 @@ class _OptixPlan(Protocol):
 
 def program_source(header_lines: Sequence[str], helper_pieces: Sequence[str],
                    declarations: Sequence[str], kernel_body: str,
-                   scene_count: int = 1) -> str:
+                   scene_count: int = 1,
+                   prim_scenes: Sequence[int] = (),
+                   prim_programs: Sequence[str] = ()) -> str:
     """The complete OptiX program source for one compiled kernel entry."""
     return optix_codegen.traced_program_source(
-        header_lines, helper_pieces, declarations, kernel_body, scene_count=scene_count)
+        header_lines, helper_pieces, declarations, kernel_body,
+        scene_count=scene_count, prim_scenes=prim_scenes,
+        prim_programs=prim_programs)
 
 
 class _Entry:
@@ -76,7 +81,7 @@ class _Entry:
         self.instances = []
 
 
-_ENTRIES: Dict[Tuple[str, tuple, int, tuple], _Entry] = {}
+_ENTRIES: Dict[Tuple[str, tuple, int, Tuple[str, ...], Tuple[Optional[int], ...]], _Entry] = {}
 _ENTRY_LOCK = threading.RLock()
 _IR_CACHE: Dict[str, bytes] = {}
 _IR_LOCK = threading.Lock()
@@ -132,13 +137,48 @@ def _scenes_of(scene_arguments: object) -> List[Tuple[str, Scene]]:
     return scenes
 
 
+def _prim_class_counts(meta: Dict[str, object], scene_count: int) -> List[int]:
+    raw = meta.get("optix_prim_scene_classes")
+    if not isinstance(raw, list):
+        return [0] * scene_count
+    counts: List[int] = []
+    for index in range(scene_count):
+        value = raw[index] if index < len(raw) else 0
+        counts.append(int(value) if isinstance(value, int) else 0)
+    return counts
+
+
+def _custom_scenes(scenes: List[Tuple[str, Scene]], class_counts: List[int],
+                   device_obj: _DeviceLike
+                   ) -> List[Optional[Tuple[np.ndarray, np.ndarray, int]]]:
+    """Per-scene ``(bounds, class_ids, class_count)`` tuples from the launch packs."""
+    result: List[Optional[Tuple[np.ndarray, np.ndarray, int]]] = []
+    for index, (_name, scene) in enumerate(scenes):
+        classes = class_counts[index] if index < len(class_counts) else 0
+        if classes <= 0:
+            result.append(None)
+            continue
+        pack = scene.prim_pack("cuda", device_obj)
+        if not isinstance(pack, ScenePrimPack) or pack.manifest is None:
+            result.append(None)
+            continue
+        result.append((pack.bounds, pack.class_ids, classes))
+    return result
+
+
 def _entry_for(source: str, source_dir: str, schema: _Schema,
                scenes: List[Tuple[str, Scene]], device_obj: _DeviceLike,
-               callables: List[str]) -> _Entry:
+               callables: List[str],
+               prim_classes: Optional[List[int]] = None) -> _Entry:
     context_handle = _context_handle(device_obj)
     versions = tuple(_scene_version(scene) for _name, scene in scenes)
     digest = hashlib.md5(source.encode("utf-8")).hexdigest()
-    key = (digest, versions, context_handle, tuple(callables))
+    class_counts = prim_classes or [0] * len(scenes)
+    custom_scenes = _custom_scenes(scenes, class_counts, device_obj)
+    custom_sig = tuple(
+        None if entry is None else int(entry[2])
+        for entry in custom_scenes)
+    key = (digest, versions, context_handle, tuple(callables), custom_sig)
     with _ENTRY_LOCK:
         entry = _ENTRIES.get(key)
         if entry is not None:
@@ -162,7 +202,8 @@ def _entry_for(source: str, source_dir: str, schema: _Schema,
             source, None, launch_params_size=schema.size,
             device_context=context_handle, ir=ir,
             include_dirs=[source_dir] if source_dir else None,
-            scene_triangles=scene_triangles, callable_entries=callables)
+            scene_triangles=scene_triangles, callable_entries=callables,
+            custom_scenes=custom_scenes)
         instance_addresses: List[int] = []
         try:
             for table in instance_tables:
@@ -241,13 +282,19 @@ def launch(plan: _OptixPlan, phase_index: int = 0,
     raw_callables = meta.get("optix_callables")
     callables: List[str] = ([item for item in raw_callables if isinstance(item, str)]
                             if isinstance(raw_callables, list) else [])
-    entry = _entry_for(source, source_dir, schema, scenes, plan.device_obj, callables)
+    prim_classes = _prim_class_counts(meta, len(scenes))
+    entry = _entry_for(source, source_dir, schema, scenes, plan.device_obj, callables,
+                       prim_classes)
     params = schema.structure()
     for index in range(len(scenes)):
         setattr(params, optix_codegen.scene_handle_field(index),
                 entry.tracer.traversable_at(index))
         setattr(params, optix_codegen.scene_triangles_field(index),
                 entry.tracer.vertices_at(index))
+    if any(value > 0 for value in prim_classes):
+        for index in range(len(scenes)):
+            setattr(params, optix_codegen.scene_custom_handle_field(index),
+                    entry.tracer.custom_traversable_at(index))
     zero_fields, instance_fields = _field_map(scene_names)
     allocations = _Allocations()
     try:

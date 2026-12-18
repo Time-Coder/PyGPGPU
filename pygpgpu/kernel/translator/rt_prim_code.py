@@ -50,12 +50,13 @@ def _vec3(backend: str, x: str, y: str, z: str) -> str:
 
 
 def _hit_update_code(record: str, ox: str, oy: str, oz: str, dx: str, dy: str,
-                     dz: str, pid_name: str, inst_name: str) -> str:
+                     dz: str, pid_name: str, inst_name: str,
+                     t_expr: str = "h.t") -> str:
     return (
-        f"rec->hit = 1.0f; rec->t = h.t; "
-        f"rec->position[0] = ({ox}) + ({dx}) * h.t; "
-        f"rec->position[1] = ({oy}) + ({dy}) * h.t; "
-        f"rec->position[2] = ({oz}) + ({dz}) * h.t; "
+        f"rec->hit = 1.0f; rec->t = ({t_expr}); "
+        f"rec->position[0] = ({ox}) + ({dx}) * ({t_expr}); "
+        f"rec->position[1] = ({oy}) + ({dy}) * ({t_expr}); "
+        f"rec->position[2] = ({oz}) + ({dz}) * ({t_expr}); "
         f"float lnx = h.normal.x; float lny = h.normal.y; float lnz = h.normal.z; "
         f"float wnx = inv[0] * lnx + inv[4] * lny + inv[8] * lnz; "
         f"float wny = inv[1] * lnx + inv[5] * lny + inv[9] * lnz; "
@@ -143,11 +144,14 @@ def build_helper_source(manifest: ScenePrimManifest, helper: str,
         f"        {float_type} ldx = inv[0] * dx + inv[1] * dy + inv[2] * dz;",
         f"        {float_type} ldy = inv[4] * dx + inv[5] * dy + inv[6] * dz;",
         f"        {float_type} ldz = inv[8] * dx + inv[9] * dy + inv[10] * dz;",
+        f"        {float_type} lscale = sqrtf(ldx * ldx + ldy * ldy + ldz * ldz);",
+        "        if (lscale > 0.0f) { ldx /= lscale; ldy /= lscale; ldz /= lscale; }",
+        "        else { lscale = 1.0f; }",
         f"        {ray_type} _rt_local_ray;",
         f"        _rt_local_ray.origin = {_vec3(backend, 'lox', 'loy', 'loz')};",
         f"        _rt_local_ray.direction = {_vec3(backend, 'ldx', 'ldy', 'ldz')};",
-        "        _rt_local_ray.tmin = tmin;",
-        "        _rt_local_ray.tmax = tmax;",
+        "        _rt_local_ray.tmin = tmin * lscale;",
+        "        _rt_local_ray.tmax = tmax * lscale;",
     ]
     # any_hit dispatch
     lines.extend(["        if (any_hit)", "        {"])
@@ -187,14 +191,15 @@ def build_helper_source(manifest: ScenePrimManifest, helper: str,
                               backend)
         keyword = "if" if spec.index == 0 else "else if"
         update = _hit_update_code("rec", "ox", "oy", "oz", "dx", "dy", "dz",
-                                  pid_name, inst_name)
+                                  pid_name, inst_name, t_expr="ht")
         lines.extend([
             f"            {keyword} ({class_name}[p] == {spec.index}u)",
             "            {",
             f"                {prim_hit_type} h = {info.name}({args});",
-            "                if (h._hit != 0u && h.t >= tmin && h.t <= tmax && h.t < best_t)",
+            f"                {float_type} ht = h.t / lscale;",
+            "                if (h._hit != 0u && ht >= tmin && ht <= tmax && ht < best_t)",
             "                {",
-            f"                    best_t = h.t; {update}",
+            f"                    best_t = ht; {update}",
             "                }",
             "            }",
         ])

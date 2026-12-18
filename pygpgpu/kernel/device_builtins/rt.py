@@ -47,6 +47,16 @@ def scene_handle_parameter_name(scene: str) -> str:
     return f"_rt_handle_{scene}"
 
 
+def scene_functable_parameter_name(scene: str) -> str:
+    """The hidden HIP RT function-table device pointer a prim scene carries."""
+    return f"_rt_functable_{scene}"
+
+
+def scene_prim_desc_parameter_name(scene: str) -> str:
+    """The hidden HIP RT primitive-descriptor device pointer a prim scene carries."""
+    return f"_rt_prim_desc_{scene}"
+
+
 # The traversal. It writes the hit through pointers and answers 1 or 0; the caller owns the
 # record, so no user type appears here. The out parameters, in call order:
 # t, position(3), normal(3), uv(2), prim_id, inst_id.
@@ -224,6 +234,30 @@ def hiprt_trace_call(handle: str, instances: str,
     return "(" + ", ".join(parts) + ")"
 
 
+def hiprt_prim_trace_call(helper: str, handle: str, instances: str, count: str,
+                          functable: str, descriptor: str,
+                          origin: Tuple[str, str, str], direction: Tuple[str, str, str],
+                          tmin: str, tmax: str, any_hit: bool, record: str) -> str:
+    """The comma expression that fills ``record`` from a custom-primitive HIP RT scene."""
+    ox, oy, oz = origin
+    dx, dy, dz = direction
+    flag = "1" if any_hit else "0"
+    parts = [
+        f"{record}.hit = 0.0f",
+        f"{record}.t = (1.0f / 0.0f)",
+        f"{record}.prim_id = 0xFFFFFFFFu",
+        f"{record}.inst_id = 0xFFFFFFFFu",
+        (f"{helper}((hiprtScene)({handle}), {instances}, {count}, "
+         f"{functable}, {descriptor}, "
+         f"{ox}, {oy}, {oz}, {dx}, {dy}, {dz}, {tmin}, {tmax}, {flag}, "
+         f"&{record}.t, {record}.position, {record}.normal, {record}.uv, "
+         f"&{record}.prim_id, &{record}.inst_id) "
+         f"? (void)({record}.hit = 1.0f) : (void)0"),
+        record,
+    ]
+    return "(" + ", ".join(parts) + ")"
+
+
 _METAL_TRACE_BODY = """\
 static inline int %(name)s(primitive_acceleration_structure scene, const device float* vertices, const device uint* instances, int triangle_count, float ox, float oy, float oz, float dx, float dy, float dz, float tmin, float tmax, int any_hit, thread float* out_hit, thread float* out_t, thread float* out_position, thread float* out_normal, thread float* out_uv, thread uint* out_prim, thread uint* out_inst)
 {
@@ -345,6 +379,8 @@ def trace_call(vertices: str, indices: str, instances: str, count: str,
 
 
 __all__ = ["HIPRT_HELPER", "METAL_HELPER", "TRACE_BUILTINS", "TRACE_HELPER",
-           "hiprt_trace_call", "hiprt_trace_source", "metal_trace_call",
-           "metal_trace_source", "scene_handle_parameter_name",
-           "scene_parameter_names", "trace_call", "trace_source"]
+           "hiprt_prim_trace_call", "hiprt_trace_call", "hiprt_trace_source",
+           "metal_trace_call", "metal_trace_source",
+           "scene_functable_parameter_name", "scene_handle_parameter_name",
+           "scene_parameter_names", "scene_prim_desc_parameter_name",
+           "trace_call", "trace_source"]

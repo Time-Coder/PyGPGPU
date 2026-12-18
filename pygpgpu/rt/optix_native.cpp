@@ -37,13 +37,19 @@ namespace
         bool                    has_miss = false;
         OptixPipeline           pipeline = nullptr;
         std::vector<OptixProgramGroup> closesthits;
+        std::vector<OptixProgramGroup> custom_hitgroups;
         std::vector<OptixProgramGroup> callables;
         std::uint32_t           callable_count = 0;
         std::vector<CUdeviceptr> vertex_buffers;
         std::vector<CUdeviceptr> index_buffers;
         std::vector<CUdeviceptr> traversables;
+        std::vector<CUdeviceptr> custom_buffers;
+        std::vector<CUdeviceptr> custom_traversables;
         std::vector<std::uint64_t> triangle_counts;
+        std::vector<std::uint32_t> custom_class_counts;
         std::uint32_t           scene_count = 0;
+        std::uint32_t           custom_class_total = 0;
+        std::uint32_t           hit_record_count = 0;
         CUdeviceptr             miss_record = 0;
         CUdeviceptr             raygen_record = 0;
         CUdeviceptr             hit_records = 0;
@@ -100,6 +106,8 @@ namespace
         for (CUdeviceptr vertex : pipeline->vertex_buffers) if (vertex) cuMemFree(vertex);
         for (CUdeviceptr index : pipeline->index_buffers) if (index) cuMemFree(index);
         for (CUdeviceptr traversable : pipeline->traversables) if (traversable) cuMemFree(traversable);
+        for (CUdeviceptr buffer : pipeline->custom_buffers) if (buffer) cuMemFree(buffer);
+        for (CUdeviceptr traversable : pipeline->custom_traversables) if (traversable) cuMemFree(traversable);
         if (pipeline->raygen_record) cuMemFree(pipeline->raygen_record);
         if (pipeline->hit_records) cuMemFree(pipeline->hit_records);
         if (pipeline->callable_records) cuMemFree(pipeline->callable_records);
@@ -107,6 +115,9 @@ namespace
         if (pipeline->pipeline) optixPipelineDestroy(pipeline->pipeline);
         if (pipeline->raygen) optixProgramGroupDestroy(pipeline->raygen);
         for (OptixProgramGroup group : pipeline->closesthits) {
+            if (group) optixProgramGroupDestroy(group);
+        }
+        for (OptixProgramGroup group : pipeline->custom_hitgroups) {
             if (group) optixProgramGroupDestroy(group);
         }
         for (OptixProgramGroup group : pipeline->callables) {
@@ -123,50 +134,8 @@ namespace
         return "__closesthit__scene" + std::to_string(index);
     }
 
-    bool build_accel(Pipeline* pipeline, const float* vertices, std::uint64_t triangle_count,
-                     CUdeviceptr* out_traversable)
+    bool build_traversable(const OptixBuildInput& build_input, CUdeviceptr* out_traversable)
     {
-        const std::uint64_t vertex_count = triangle_count * 3;
-        const std::size_t vertex_bytes =
-            static_cast<std::size_t>(vertex_count) * 3 * sizeof(float);
-        CUdeviceptr vertex_buffer = 0;
-        if (cuMemAlloc(&vertex_buffer, vertex_bytes) != CUDA_SUCCESS ||
-            cuMemcpyHtoD(vertex_buffer, vertices, vertex_bytes) != CUDA_SUCCESS)
-        {
-            g_error = "could not upload the vertices";
-            return false;
-        }
-        pipeline->vertex_buffers.push_back(vertex_buffer);
-
-        std::vector<std::uint32_t> indices(static_cast<std::size_t>(vertex_count));
-        for (std::uint32_t index = 0; index < vertex_count; ++index) {
-            indices[index] = index;
-        }
-        const std::size_t index_bytes = indices.size() * sizeof(std::uint32_t);
-        CUdeviceptr index_buffer = 0;
-        if (cuMemAlloc(&index_buffer, index_bytes) != CUDA_SUCCESS ||
-            cuMemcpyHtoD(index_buffer, indices.data(), index_bytes) != CUDA_SUCCESS)
-        {
-            g_error = "could not upload the indices";
-            return false;
-        }
-        pipeline->index_buffers.push_back(index_buffer);
-
-        OptixBuildInput build_input{};
-        build_input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-        std::uint32_t triangle_flags = OPTIX_GEOMETRY_FLAG_NONE;
-        build_input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-        build_input.triangleArray.vertexStrideInBytes = 3 * sizeof(float);
-        build_input.triangleArray.numVertices = static_cast<unsigned int>(vertex_count);
-        build_input.triangleArray.vertexBuffers = &vertex_buffer;
-        build_input.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
-        build_input.triangleArray.indexStrideInBytes = 3 * sizeof(std::uint32_t);
-        build_input.triangleArray.numIndexTriplets =
-            static_cast<unsigned int>(triangle_count);
-        build_input.triangleArray.indexBuffer = index_buffer;
-        build_input.triangleArray.flags = &triangle_flags;
-        build_input.triangleArray.numSbtRecords = 1;
-
         OptixAccelBuildOptions accel_options{};
         accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
         accel_options.operation = OPTIX_BUILD_OPERATION_BUILD;
@@ -234,6 +203,98 @@ namespace
         *out_traversable = compacted_buffer;
         return true;
     }
+
+    bool build_accel(Pipeline* pipeline, const float* vertices, std::uint64_t triangle_count,
+                     CUdeviceptr* out_traversable)
+    {
+        const std::uint64_t vertex_count = triangle_count * 3;
+        const std::size_t vertex_bytes =
+            static_cast<std::size_t>(vertex_count) * 3 * sizeof(float);
+        CUdeviceptr vertex_buffer = 0;
+        if (cuMemAlloc(&vertex_buffer, vertex_bytes) != CUDA_SUCCESS ||
+            cuMemcpyHtoD(vertex_buffer, vertices, vertex_bytes) != CUDA_SUCCESS)
+        {
+            g_error = "could not upload the vertices";
+            return false;
+        }
+        pipeline->vertex_buffers.push_back(vertex_buffer);
+
+        std::vector<std::uint32_t> indices(static_cast<std::size_t>(vertex_count));
+        for (std::uint32_t index = 0; index < vertex_count; ++index) {
+            indices[index] = index;
+        }
+        const std::size_t index_bytes = indices.size() * sizeof(std::uint32_t);
+        CUdeviceptr index_buffer = 0;
+        if (cuMemAlloc(&index_buffer, index_bytes) != CUDA_SUCCESS ||
+            cuMemcpyHtoD(index_buffer, indices.data(), index_bytes) != CUDA_SUCCESS)
+        {
+            g_error = "could not upload the indices";
+            return false;
+        }
+        pipeline->index_buffers.push_back(index_buffer);
+
+        OptixBuildInput build_input{};
+        build_input.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+        std::uint32_t triangle_flags = OPTIX_GEOMETRY_FLAG_NONE;
+        build_input.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+        build_input.triangleArray.vertexStrideInBytes = 3 * sizeof(float);
+        build_input.triangleArray.numVertices = static_cast<unsigned int>(vertex_count);
+        build_input.triangleArray.vertexBuffers = &vertex_buffer;
+        build_input.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+        build_input.triangleArray.indexStrideInBytes = 3 * sizeof(std::uint32_t);
+        build_input.triangleArray.numIndexTriplets =
+            static_cast<unsigned int>(triangle_count);
+        build_input.triangleArray.indexBuffer = index_buffer;
+        build_input.triangleArray.flags = &triangle_flags;
+        build_input.triangleArray.numSbtRecords = 1;
+
+        return build_traversable(build_input, out_traversable);
+    }
+
+    // A custom-primitive GAS: six floats per OptixAabb (min xyz, max xyz) in world space, one
+    // SBT hitgroup index offset per primitive selecting its concrete Prim class.
+    bool build_custom_accel(Pipeline* pipeline, const float* bounds, const std::uint32_t* class_ids,
+                            std::uint32_t count, std::uint32_t class_count,
+                            CUdeviceptr* out_traversable)
+    {
+        const std::size_t bounds_bytes =
+            static_cast<std::size_t>(count) * 6 * sizeof(float);
+        const std::size_t ids_bytes =
+            static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+        CUdeviceptr aabb_buffer = 0;
+        CUdeviceptr offset_buffer = 0;
+        if (cuMemAlloc(&aabb_buffer, bounds_bytes) != CUDA_SUCCESS ||
+            cuMemcpyHtoD(aabb_buffer, bounds, bounds_bytes) != CUDA_SUCCESS)
+        {
+            g_error = "could not upload the custom primitive bounds";
+            if (aabb_buffer) cuMemFree(aabb_buffer);
+            return false;
+        }
+        pipeline->custom_buffers.push_back(aabb_buffer);
+        if (cuMemAlloc(&offset_buffer, ids_bytes) != CUDA_SUCCESS ||
+            cuMemcpyHtoD(offset_buffer, class_ids, ids_bytes) != CUDA_SUCCESS)
+        {
+            g_error = "could not upload the custom primitive class ids";
+            if (offset_buffer) cuMemFree(offset_buffer);
+            return false;
+        }
+        pipeline->custom_buffers.push_back(offset_buffer);
+
+        std::vector<std::uint32_t> record_flags(class_count, OPTIX_GEOMETRY_FLAG_NONE);
+        OptixBuildInput build_input{};
+        build_input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+        const CUdeviceptr aabb_ptr = aabb_buffer;
+        build_input.customPrimitiveArray.aabbBuffers = &aabb_ptr;
+        build_input.customPrimitiveArray.numPrimitives = count;
+        build_input.customPrimitiveArray.strideInBytes = 6 * sizeof(float);
+        build_input.customPrimitiveArray.flags = record_flags.data();
+        build_input.customPrimitiveArray.numSbtRecords = class_count;
+        build_input.customPrimitiveArray.sbtIndexOffsetBuffer = offset_buffer;
+        build_input.customPrimitiveArray.sbtIndexOffsetSizeInBytes = 4;
+        build_input.customPrimitiveArray.sbtIndexOffsetStrideInBytes = 4;
+        build_input.customPrimitiveArray.primitiveIndexOffset = 0;
+        return build_traversable(build_input, out_traversable);
+    }
 }
 
 // Build everything an optixLaunch needs for `scene_count` scenes. Returns a handle, or
@@ -249,7 +310,12 @@ static void* create_impl(
     const float*  vertices,
     const std::uint64_t* triangle_counts,
     const char* const* callable_entries,
-    std::uint32_t callable_count)
+    std::uint32_t callable_count,
+    const float*  prim_bounds,
+    const std::uint32_t* prim_counts,
+    const std::uint32_t* prim_class_ids,
+    const std::uint32_t* prim_class_counts,
+    std::uint32_t prim_class_total)
 {
     g_error.clear();
     if (scene_count == 0 || triangle_counts == nullptr || vertices == nullptr)
@@ -262,6 +328,13 @@ static void* create_impl(
         g_error = "OptiX callable entry list is missing";
         return nullptr;
     }
+    if (prim_class_total > 0 &&
+        (prim_bounds == nullptr || prim_counts == nullptr ||
+         prim_class_ids == nullptr || prim_class_counts == nullptr))
+    {
+        g_error = "OptiX custom primitive inputs are missing";
+        return nullptr;
+    }
     if (!ensure_optix() || !ensure_context(reinterpret_cast<CUcontext>(native_context)))
     {
         return nullptr;
@@ -270,6 +343,7 @@ static void* create_impl(
     Pipeline* pipeline = new Pipeline();
     pipeline->scene_count = scene_count;
     pipeline->callable_count = callable_count;
+    pipeline->custom_class_total = prim_class_total;
 
     OptixModuleCompileOptions compile_options{};
     compile_options.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
@@ -277,15 +351,20 @@ static void* create_impl(
 
     OptixPipelineCompileOptions pipeline_options{};
     pipeline_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
-    // The generated record needs all eight: distance, primitive, a three-float normal, the hit
-    // flag and two barycentrics. This is a property of the pipeline rather than of one
-    // program, and the module is refused when its `optixTrace` asks for more than this says.
-    pipeline_options.numPayloadValues = 8;
-    pipeline_options.numAttributeValues = 0;
+    // The generated record: distance, primitive, a three-float normal, the hit flag, two
+    // barycentrics and the custom-primitive instance-id override. The module is refused
+    // when its `optixTrace` asks for more payload values than this says.
+    pipeline_options.numPayloadValues = 9;
+    // The custom intersection programs report the world normal (3) and uv (2) as attributes.
+    pipeline_options.numAttributeValues = 5;
     pipeline_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
     pipeline_options.pipelineLaunchParamsVariableName = "params";
     pipeline_options.pipelineLaunchParamsSizeInBytes = launch_params_size;
     pipeline_options.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    if (prim_class_total > 0)
+    {
+        pipeline_options.usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
+    }
 
     char log[4096];
     std::size_t log_size = sizeof(log);
@@ -333,6 +412,40 @@ static void* create_impl(
             return nullptr;
         }
         pipeline->closesthits.push_back(group);
+    }
+
+    // Native custom-primitive hitgroups: one per (scene, concrete Prim class), pairing
+    // the class's intersection program with its closest-hit payload writer.
+    for (std::uint32_t scene = 0; scene < scene_count; ++scene)
+    {
+        const std::uint32_t scene_classes =
+            prim_class_counts != nullptr ? prim_class_counts[scene] : 0u;
+        pipeline->custom_class_counts.push_back(scene_classes);
+        for (std::uint32_t cls = 0; cls < scene_classes; ++cls)
+        {
+            OptixProgramGroupDesc desc{};
+            desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+            desc.hitgroup.moduleIS = pipeline->module;
+            const std::string is_entry =
+                "__intersection__prim_" + std::to_string(scene) + "_" + std::to_string(cls);
+            desc.hitgroup.entryFunctionNameIS = is_entry.c_str();
+            desc.hitgroup.moduleCH = pipeline->module;
+            const std::string ch_entry =
+                "__closesthit__prim_" + std::to_string(scene) + "_" + std::to_string(cls);
+            desc.hitgroup.entryFunctionNameCH = ch_entry.c_str();
+            log_size = sizeof(log);
+            OptixProgramGroup group = nullptr;
+            result = optixProgramGroupCreate(g_context, &desc, 1, &group_options, log,
+                                             &log_size, &group);
+            if (result != OPTIX_SUCCESS)
+            {
+                g_error = std::string("optixProgramGroupCreate (custom prim): ") +
+                          std::string(log, log_size);
+                destroy_pipeline(pipeline);
+                return nullptr;
+            }
+            pipeline->custom_hitgroups.push_back(group);
+        }
     }
 
     // Continuation-callable program groups for the traced helpers promoted at translation.
@@ -391,6 +504,10 @@ static void* create_impl(
     {
         groups.push_back(group);
     }
+    for (OptixProgramGroup group : pipeline->custom_hitgroups)
+    {
+        groups.push_back(group);
+    }
     for (OptixProgramGroup group : pipeline->callables)
     {
         groups.push_back(group);
@@ -412,7 +529,7 @@ static void* create_impl(
         destroy_pipeline(pipeline);
         return nullptr;
     }
-    if (callable_count > 0)
+    if (callable_count > 0 || prim_class_total > 0)
     {
         result = optixPipelineSetStackSize(pipeline->pipeline, 2048, 2048, 32768, 1);
     }
@@ -429,6 +546,7 @@ static void* create_impl(
 
     // One acceleration structure (GAS) per scene, all sharing the module/pipeline.
     std::size_t float_offset = 0;
+    std::size_t prim_offset = 0;
     for (std::uint32_t scene = 0; scene < scene_count; ++scene)
     {
         const std::uint64_t triangle_count = triangle_counts[scene];
@@ -447,6 +565,22 @@ static void* create_impl(
         pipeline->traversables.push_back(traversable);
         pipeline->triangle_counts.push_back(triangle_count);
         float_offset += static_cast<std::size_t>(triangle_count) * 9;
+
+        const std::uint32_t prim_count = prim_counts != nullptr ? prim_counts[scene] : 0u;
+        const std::uint32_t scene_classes = pipeline->custom_class_counts[scene];
+        CUdeviceptr custom = 0;
+        if (prim_class_total > 0 && prim_count > 0 && scene_classes > 0)
+        {
+            if (!build_custom_accel(pipeline, prim_bounds + prim_offset * 6,
+                                    prim_class_ids + prim_offset, prim_count,
+                                    scene_classes, &custom))
+            {
+                destroy_pipeline(pipeline);
+                return nullptr;
+            }
+        }
+        pipeline->custom_traversables.push_back(custom);
+        prim_offset += prim_count;
     }
 
     // The shader binding table: one raygen record, one hitgroup record per scene and
@@ -463,8 +597,11 @@ static void* create_impl(
         return nullptr;
     }
 
+    const std::size_t hit_record_count =
+        static_cast<std::size_t>(scene_count) + pipeline->custom_hitgroups.size();
+    pipeline->hit_record_count = static_cast<std::uint32_t>(hit_record_count);
     const std::size_t hit_record_size =
-        static_cast<std::size_t>(scene_count) * OPTIX_SBT_RECORD_HEADER_SIZE;
+        hit_record_count * OPTIX_SBT_RECORD_HEADER_SIZE;
     std::vector<char> hit_records(hit_record_size);
     for (std::uint32_t scene = 0; scene < scene_count; ++scene)
     {
@@ -474,6 +611,18 @@ static void* create_impl(
         if (result != OPTIX_SUCCESS)
         {
             g_error = "could not build a hitgroup record";
+            destroy_pipeline(pipeline);
+            return nullptr;
+        }
+    }
+    for (std::size_t index = 0; index < pipeline->custom_hitgroups.size(); ++index)
+    {
+        char* slot = hit_records.data() +
+            (static_cast<std::size_t>(scene_count) + index) * OPTIX_SBT_RECORD_HEADER_SIZE;
+        result = optixSbtRecordPackHeader(pipeline->custom_hitgroups[index], slot);
+        if (result != OPTIX_SUCCESS)
+        {
+            g_error = "could not build a custom hitgroup record";
             destroy_pipeline(pipeline);
             return nullptr;
         }
@@ -544,7 +693,7 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
 {
     const std::uint64_t triangle_count = vertex_count / 3;
     return create_impl(native_context, ir, ir_size, launch_params_size, 1, vertices,
-                       &triangle_count, nullptr, 0);
+                       &triangle_count, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0);
 }
 
 // Multi-scene entry point: `vertices` is the concatenation of each scene's world-space
@@ -558,10 +707,17 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create_scenes(
     const float*  vertices,
     const std::uint64_t* triangle_counts,
     const char* const* callable_entries,
-    std::uint32_t callable_count)
+    std::uint32_t callable_count,
+    const float*  prim_bounds,
+    const std::uint32_t* prim_counts,
+    const std::uint32_t* prim_class_ids,
+    const std::uint32_t* prim_class_counts,
+    std::uint32_t prim_class_total)
 {
     return create_impl(native_context, ir, ir_size, launch_params_size, scene_count,
-                       vertices, triangle_counts, callable_entries, callable_count);
+                       vertices, triangle_counts, callable_entries, callable_count,
+                       prim_bounds, prim_counts, prim_class_ids, prim_class_counts,
+                       prim_class_total);
 }
 
 // Launch the raygen over `width` work items with the given parameter block.
@@ -586,7 +742,8 @@ PYGPGPU_OPTIX_EXPORT int pygpgpu_optix_launch(
     sbt.raygenRecord = pipeline->raygen_record;
     sbt.hitgroupRecordBase = pipeline->hit_records;
     sbt.hitgroupRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
-    sbt.hitgroupRecordCount = pipeline->scene_count;
+    sbt.hitgroupRecordCount = static_cast<unsigned int>(
+        pipeline->hit_record_count);
     sbt.missRecordBase = pipeline->miss_record;
     sbt.missRecordStrideInBytes = OPTIX_SBT_RECORD_HEADER_SIZE;
     sbt.missRecordCount = pipeline->has_miss ? 1u : 0u;
@@ -623,6 +780,20 @@ PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_traversable_at(void* handle,
 PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_traversable(void* handle)
 {
     return pygpgpu_optix_traversable_at(handle, 0);
+}
+
+// The custom-primitive GAS handle of scene `scene`, or 0 when it has none.
+PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_custom_traversable_at(
+    void* handle, std::uint32_t scene)
+{
+    Pipeline* pipeline = reinterpret_cast<Pipeline*>(handle);
+    if (pipeline == nullptr || scene >= pipeline->custom_traversables.size()) return 0;
+    return static_cast<std::uint64_t>(pipeline->custom_traversables[scene]);
+}
+
+PYGPGPU_OPTIX_EXPORT std::uint64_t pygpgpu_optix_custom_traversable(void* handle)
+{
+    return pygpgpu_optix_custom_traversable_at(handle, 0);
 }
 
 PYGPGPU_OPTIX_EXPORT void pygpgpu_optix_destroy(void* handle)

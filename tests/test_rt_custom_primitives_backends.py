@@ -346,7 +346,8 @@ def test_cuda_optix_handles_custom_primitives_and_linear_fallback_agrees(monkeyp
     meta = next(iter(optix_prim._cache.values()))[8]
     assert meta["optix_enabled"] is True
     assert out.tolist() == pytest.approx([2.0, -1.0])
-    assert "Sphere" in meta["optix_source"] or "_rt_prim_trace" in meta["optix_source"]
+    assert "__intersection__prim_" in meta["optix_source"]
+    assert "__closesthit__prim_" in meta["optix_source"]
     monkeypatch.setattr(optix_tracer, "available",
                         lambda: (False, "forced unavailable for custom prim test"))
 

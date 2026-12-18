@@ -79,6 +79,12 @@ def bind_parameter_scope(self: "_InitMixin", args: List[ast.arg],
             source_scene = (t[1] if isinstance(t, tuple) and len(t) > 1
                             and isinstance(t[1], str) else base_name)
             manifest = self.rt_prim_manifests.get(source_scene)
+            if self._optix_syntax and manifest is not None \
+                    and getattr(manifest, "classes", None):
+                from ...rt import optix_codegen  # noqa: PLC0415
+                custom_name = optix_codegen.scene_custom_handle_parameter_name(base_name)
+                self.params.append((custom_name, "ulong"))
+                self._optix_scene_custom_handles[base_name] = custom_name
             if manifest is not None:
                 from ...rt import prim_pack  # noqa: PLC0415 (rt imports kernel lazily)
 
@@ -86,6 +92,14 @@ def bind_parameter_scope(self: "_InitMixin", args: List[ast.arg],
                 self.rt_prim_manifests[base_name] = alias
                 for prim_name, prim_type in prim_pack.prim_parameter_types(alias, base_name):
                     self.params.append((prim_name, prim_type))
+                if self.launch_backend == "hip" and getattr(alias, "classes", None):
+                    from ..device_builtins.rt import (  # noqa: PLC0415
+                        scene_functable_parameter_name, scene_prim_desc_parameter_name)
+
+                    self.params.append(
+                        (scene_functable_parameter_name(base_name), "ulong"))
+                    self.params.append(
+                        (scene_prim_desc_parameter_name(base_name), "ulong"))
             scope[base_name] = ("scene", base_name)
             self._scene_parameter_aliases.add(base_name)
             self._optix_scene_handle_params[base_name] = handle_name

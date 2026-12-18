@@ -125,7 +125,7 @@ _SCALARS_ONLY: Dict[str, Tuple[type, str, int, int]] = {
     name: (ctype, kind, int(ctypes.sizeof(ctype)), max(1, int(ctypes.sizeof(ctype))))
     for name, (ctype, kind) in _SCALAR_CTYPES.items()
 }
-_SCHEMAS: Dict[Tuple[Tuple[str, ...], int], _Schema] = {}
+_SCHEMAS: Dict[Tuple[Tuple[str, ...], int, bool], _Schema] = {}
 _SCHEMA_LOCK = threading.RLock()
 
 
@@ -215,7 +215,8 @@ def _parse_declaration(declaration: str) -> _Field:
     return _Field(name, False, ctype, kind, size=size, align=align)
 
 
-def _params_fields(scene_count: int, fields: Sequence[_Field]) -> List[Tuple[str, type, int, int]]:
+def _params_fields(scene_count: int, fields: Sequence[_Field],
+                   prim_scene_count: int = 0) -> List[Tuple[str, type, int, int]]:
     """``(name, ctype, byte size, alignment)`` for every Params member, in order."""
     entries: List[Tuple[str, type, int, int]] = [
         (optix_codegen.HANDLE_FIELD, ctypes.c_uint64, 8, 8),
@@ -224,6 +225,10 @@ def _params_fields(scene_count: int, fields: Sequence[_Field]) -> List[Tuple[str
     for index in range(1, max(scene_count, 1)):
         entries.append((optix_codegen.scene_handle_field(index), ctypes.c_uint64, 8, 8))
         entries.append((optix_codegen.scene_triangles_field(index), ctypes.c_uint64, 8, 8))
+    if prim_scene_count > 0:
+        for index in range(max(scene_count, 1)):
+            entries.append((optix_codegen.scene_custom_handle_field(index),
+                            ctypes.c_uint64, 8, 8))
     for field in fields:
         entries.append((field.name, field.ctype, field.size, field.align))
     return entries
@@ -250,9 +255,10 @@ def _padded_fields(entries: Sequence[Tuple[str, type, int, int]]) -> List[Tuple[
     return padded
 
 
-def schema_for(declarations: Sequence[str], scene_count: int = 1) -> _Schema:
+def schema_for(declarations: Sequence[str], scene_count: int = 1,
+               prim_scene_count: int = 0) -> _Schema:
     """The cached Params schema for one kernel's rendered parameter declarations."""
-    key = (tuple(declarations), max(int(scene_count), 1))
+    key = (tuple(declarations), max(int(scene_count), 1), int(prim_scene_count) > 0)
     cached = _SCHEMAS.get(key)
     if cached is not None:
         return cached
@@ -264,7 +270,7 @@ def schema_for(declarations: Sequence[str], scene_count: int = 1) -> _Schema:
             raise _Unsupported(f"duplicate kernel parameter name '{field.name}'")
         seen.add(field.name)
         fields.append(field)
-    entries = _params_fields(key[1], fields)
+    entries = _params_fields(key[1], fields, key[2])
     structure_fields = _padded_fields(entries)
     structure: "type[ctypes.Structure]" = type(
         "PyGPGPUOptixParams", (ctypes.Structure,), {"_fields_": structure_fields})
@@ -277,10 +283,11 @@ def schema_for(declarations: Sequence[str], scene_count: int = 1) -> _Schema:
     return schema
 
 
-def can_lower(declarations: Sequence[str], scene_count: int = 1) -> Tuple[bool, str]:
+def can_lower(declarations: Sequence[str], scene_count: int = 1,
+              prim_scene_count: int = 0) -> Tuple[bool, str]:
     """Whether a generated parameter list can be packed into an OptiX ``Params`` block."""
     try:
-        schema_for(declarations, scene_count)
+        schema_for(declarations, scene_count, prim_scene_count)
     except _Unsupported as error:
         return False, str(error)
     except Exception as error:  # noqa: BLE001 - an unlowerable shape falls back to CUDA

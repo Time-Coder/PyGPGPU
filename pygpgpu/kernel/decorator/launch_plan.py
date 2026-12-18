@@ -78,6 +78,7 @@ class LaunchPlan:
         "record", "recursive", "region_globals", "region_locals",
         "region_values", "region_writable", "regions", "rendered",
         "result", "return_state", "returns", "rewrite_plan", "rt_prim_manifests",
+        "optix_prim_programs", "optix_prim_scene_classes",
         "scene_arguments",
         "runtime_values", "self_attr_names", "self_attr_types", "self_attrs",
         "self_param", "self_struct", "self_struct_members", "self_struct_type",

@@ -228,3 +228,48 @@ sphere.dirty = True       # next launch rebuilds; geometry data and AABB are ref
 * **Skip-aware coverage**: backend tests parameterize over Python plus available device
   backends, OptiX and forced linear CUDA are pinned separately, unavailable Metal skips
   with the capability reason, and OpenCL's named refusal is pinned.
+
+## Native traversal (v3)
+
+The first landed version traversed custom primitives with a generated linear loop over the
+packed primitive arrays. OptiX and HIP RT now traverse them on the ray-tracing hardware;
+the linear loop remains the CUDA fallback (when OptiX is unavailable) and the Metal compute
+kernel path (still source-checked off macOS and hardware-unverified).
+
+### CUDA / OptiX
+- `optix_native.cpp` builds one `OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES` GAS per scene
+  from the packed world-space AABBs, with a per-primitive `sbtIndexOffsetBuffer` selecting
+  the primitive's concrete class; the hitgroup SBT holds one record per (scene, class) after
+  the triangle records. `numPayloadValues` is 9 (the ninth slot is a custom hit's instance
+  id override) and `numAttributeValues` is 5 (world normal xyz + uv).
+- The OptiX translator emits one `__intersection__prim_<s>_<c>` and
+  `__closesthit__prim_<s>_<c>` per (scene, class) into the program after the Params block
+  (`pygpgpu/rt/optix_prim_code.py`). The IS program transforms the ray into local space,
+  calls the compiled Python `intersect` (or `any_hit` when the ray carries
+  `OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT`, i.e. `trace_any`) and reports the hit with
+  the world normal and uv; the CH program fills the payload from `optixGetPrimitiveIndex`
+  and the attribute registers. Scenes with custom primitives add a
+  `_pygpgpu_custom_handle` Params field; the raygen's scene trace helper merges the
+  triangle GAS trace and the custom GAS trace (closest hit for `trace`, first hit for
+  `trace_any`).
+- `rt/oracle_prims.py` and both device paths normalize the transformed local direction and
+  rescale `t` by the direction length, so a non-uniformly scaled instance intersects
+  consistently with its world-space AABB (previously a scaled sphere could answer a hit
+  outside its own bounds).
+
+### HIP RT
+- `hiprt_scene.py` adds an AABB-list geometry per scene from the packed bounds, a second
+  scene instance for it, and a `hiprtCreateFuncTable`/`hiprtSetFuncTable` entry
+  (`hiprt_prims.py` owns the uploaded primitive arrays, the descriptor block whose first
+  word is the dispatch pointer, the AABB geometry and the function table).
+- The generated HIP module defines a per-(scene, manifest) dispatch function and traversal
+  helper (`pygpgpu/rt/hiprt_prim_code.py`); the module-wide `intersectFunc` hook in the
+  compiler prefix reads the descriptor's function pointer and calls the dispatch. The
+  helper stores the dispatch pointer, runs `hiprtSceneTraversalClosest`/`AnyHit` with
+  the function table and a stack `payload` carrying the any-hit mode, and distinguishes
+  custom hits from triangle hits by the scene instance index. The custom descriptor struct
+  is guarded and manifest-digest named so several kernels in one module can coexist.
+
+### Metal
+- Unchanged linear helper in the compute kernel (`rt_prim_code.build_helper_source`),
+  parse-checked as C++14 off macOS and hardware-unverified there.

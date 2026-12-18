@@ -244,5 +244,7 @@ def launch_meta_for(plan:object, host_region_snapshot:Dict[str, object])->Dict[s
             getattr(plan, "optix_phase_pointer_flags", None) or []),
         "optix_callables": list(getattr(plan, "optix_callables", None) or []),
         "optix_scene_count": int(getattr(plan, "optix_scene_count", 1) or 1),
+        "optix_prim_scene_classes": list(
+            getattr(plan, "optix_prim_scene_classes", None) or []),
         "optix_reason": getattr(plan, "optix_reason", ""),
     }

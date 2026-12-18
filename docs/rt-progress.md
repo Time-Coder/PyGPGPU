@@ -460,3 +460,15 @@ The image in ``rt_reference.png`` is the oracle's CPU render of the scene model,
 result; ``examples/27_rt_shadow_rays.py`` prints the device frame beside the reference one and
 reports their largest per-pixel difference.
 
+
+Custom primitives (native traversal)
+------------------------------------
+The `rt.Prim` backend path now uses the hardware traversal on OptiX (custom-primitive
+AABB GAS + per-class IS/CH hitgroups + SBT index offsets) and on HIP RT (AABB-list geometry
++ function table + descriptor-carried dispatch function pointer), matching the existing
+linear CUDA fallback and the Python oracle. Local-space ray directions are normalized and
+`t` rescaled by the direction length so non-uniform instance scaling agrees with the
+world AABBs. Metal keeps the linear compute-kernel helper (hardware-unverified off macOS).
+Pinned by `tests/test_rt_optix_prim_programs.py`, `tests/test_rt_hiprt_prim_native.py`
+and the existing custom-primitive suites. Never use `printf` in HIP device code on this
+machine: the AMD driver resets and takes the display down (observed 2026-12-18).

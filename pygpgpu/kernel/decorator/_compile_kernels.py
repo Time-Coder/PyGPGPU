@@ -227,9 +227,14 @@ class _CompileKernelsMixin:
                 phase_bodies:List[str] = list(
                     getattr(plan, "optix_phase_raygen_bodies", None) or [])
                 scene_count:int = int(getattr(plan, "optix_scene_count", 1) or 1)
+                prim_scenes:List[int] = list(
+                    getattr(plan, "optix_prim_scene_classes", None) or [])
+                prim_programs:List[str] = list(
+                    getattr(plan, "optix_prim_programs", None) or [])
                 plan.optix_phase_sources = [
                     _optix_kernel.program_source(plan.own_header, helper_pieces,
-                                                 declarations, body, scene_count)
+                                                 declarations, body, scene_count,
+                                                 prim_scenes, prim_programs)
                     for declarations, body in zip(phase_declarations, phase_bodies)]
                 plan.optix_source = plan.optix_phase_sources[0]
                 plan.optix_phase_pointer_flags = [
@@ -240,7 +245,9 @@ class _CompileKernelsMixin:
                 plan.optix_source = _optix_kernel.program_source(
                     plan.own_header, helper_pieces, plan.optix_declarations,
                     plan.optix_raygen_body,
-                    int(getattr(plan, "optix_scene_count", 1) or 1))
+                    int(getattr(plan, "optix_scene_count", 1) or 1),
+                    list(getattr(plan, "optix_prim_scene_classes", None) or []),
+                    list(getattr(plan, "optix_prim_programs", None) or []))
             plan.optix_source_dir = os.path.dirname(plan.source_path or "") or "."
 
         plan.param_index:Dict[str, int] = {plan.name: i for i, (plan.name, plan._) in enumerate(plan.translator.params)}

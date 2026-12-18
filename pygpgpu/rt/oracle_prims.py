@@ -17,10 +17,25 @@ def _ray_vectors(origin: object, direction: object) -> Tuple[np.ndarray, np.ndar
 
 
 def _local_ray(inverse: np.ndarray, origin: np.ndarray, direction: np.ndarray,
-               tmin: float, tmax: float) -> Ray:
+               tmin: float, tmax: float) -> Tuple[Ray, float]:
+    """Transform a world ray into primitive-local space.
+
+    The local direction is normalized so the callback's ray parameter ``t`` stays a
+    unit-direction parameter (non-uniform scaling would otherwise change its length and
+    break callbacks that assume a unit ray direction).  The world parameter is
+    ``t_local / scale`` and the window is scaled to match.  Answers ``(ray, scale)``.
+    """
     local_origin = inverse[:3, :3] @ origin + inverse[:3, 3]
-    local_direction = inverse[:3, :3] @ direction
-    return Ray(local_origin, local_direction, tmin=tmin, tmax=tmax)
+    raw_direction = inverse[:3, :3] @ direction
+    scale = float(np.linalg.norm(raw_direction))
+    if scale > 0.0:
+        local_direction = raw_direction / scale
+    else:
+        local_direction = raw_direction
+    local_tmin = tmin * scale if scale > 0.0 else tmin
+    local_tmax = tmax * scale if scale > 0.0 else tmax
+    return (Ray(local_origin, local_direction, tmin=local_tmin, tmax=local_tmax),
+            scale)
 
 
 def _world_normal(inverse: np.ndarray, local_normal: np.ndarray,
@@ -59,11 +74,12 @@ def nearest_prim(scene: Scene, origin: object, direction: object,
                 f"inverted: {error}") from None
         instance_id = instance.resolved_id(position)
         for prim_id, prim in enumerate(prims):
-            ray = _local_ray(inverse, o, d, float(tmin), float(tmax))
+            ray, scale = _local_ray(inverse, o, d, float(tmin), float(tmax))
             local = read_prim_hit(prim.intersect(ray))
             if local is None:
                 continue
-            t, local_normal, uv = local
+            local_t, local_normal, uv = local
+            t = local_t / scale if scale > 0.0 else local_t
             if not (float(tmin) <= t <= float(tmax)):
                 continue
             if not (t < limit):
@@ -89,7 +105,7 @@ def any_hit_prim(scene: Scene, origin: object, direction: object,
         except np.linalg.LinAlgError:
             continue
         for prim in prims:
-            ray = _local_ray(inverse, o, d, float(tmin), float(tmax))
+            ray, _scale = _local_ray(inverse, o, d, float(tmin), float(tmax))
             if bool(prim.any_hit(ray)):
                 return True
     return False

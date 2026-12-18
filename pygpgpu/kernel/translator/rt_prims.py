@@ -171,6 +171,75 @@ class _RtPrimsMixin:
         self._rt_prim_cache[key] = info
         return info
 
+    def _rt_prim_ensure_optix_programs(self, scene: str, manifest: object) -> None:
+        """Compile the scene's primitive callbacks and register their IS/CH programs."""
+        from ...rt import optix_prim_code
+        from .. import structs
+
+        scene_index = (self._optix_scene_names.index(scene)
+                       if scene in self._optix_scene_names
+                       else len(self.optix_prim_scene_classes))
+        self.optix_prim_scene_classes[scene] = len(manifest.classes)  # type: ignore[attr-defined]
+        key = ("optix_programs", scene, manifest.digest, scene_index)  # type: ignore[attr-defined]
+        source = self._rt_prim_cache.get(key)
+        if source is None:
+            struct_names: Dict[int, str] = {}
+            callbacks: Dict[object, object] = {}
+            for spec in manifest.classes:  # type: ignore[attr-defined]
+                structs.register_name_hint(spec.struct_dtype, spec.cls)
+                struct_names[spec.index] = structs.register(
+                    spec.struct_dtype, manifest.count)  # type: ignore[attr-defined]
+                intersect_info = self._rt_prim_callback_info(spec, "intersect", manifest)
+                any_info = self._rt_prim_callback_info(
+                    spec, "any_hit", manifest, intersect_info)
+                callbacks[(spec.index, "intersect")] = optix_prim_code.OptixPrimCallback(
+                    intersect_info.name, intersect_info.return_type,
+                    intersect_info.shape_args)
+                callbacks[(spec.index, "any_hit")] = optix_prim_code.OptixPrimCallback(
+                    any_info.name, any_info.return_type, any_info.shape_args)
+            _hit_name, ray_name, prim_hit_name = self._rt_prim_type_names()
+            source = optix_prim_code.build_prim_programs(
+                scene, scene_index, manifest.classes, struct_names, callbacks,  # type: ignore[attr-defined]
+                ray_name, prim_hit_name)
+            self._rt_prim_cache[key] = source
+        if source and source not in self.optix_prim_programs:
+            self.optix_prim_programs.append(source)
+
+    def _rt_prim_ensure_hiprt_helper(self, scene: str, manifest: object) -> str:
+        """Compile the scene's primitive callbacks and register the HIP RT dispatch."""
+        from ...rt import hiprt_prim_code
+        from .rt_prim_code import PrimCallbackInfo
+        from .. import structs
+
+        key = ("hiprt_programs", scene, manifest.digest, self.launch_backend)  # type: ignore[attr-defined]
+        cached = self._rt_prim_cache.get(key)
+        if cached is not None:
+            helper, pieces = cached
+            for piece in pieces:
+                if piece not in self.rt_prim_definitions:
+                    self.rt_prim_definitions.append(piece)
+            return str(helper)
+        struct_names: Dict[int, str] = {}
+        callbacks: Dict[Tuple[int, str], PrimCallbackInfo] = {}
+        for spec in manifest.classes:  # type: ignore[attr-defined]
+            structs.register_name_hint(spec.struct_dtype, spec.cls)
+            struct_names[spec.index] = structs.register(
+                spec.struct_dtype, manifest.count)  # type: ignore[attr-defined]
+            intersect_info = self._rt_prim_callback_info(spec, "intersect", manifest)
+            callbacks[(spec.index, "intersect")] = intersect_info
+            callbacks[(spec.index, "any_hit")] = self._rt_prim_callback_info(
+                spec, "any_hit", manifest, intersect_info)
+        _hit_name, ray_name, prim_hit_name = self._rt_prim_type_names()
+        helper = hiprt_prim_code.helper_name(scene, manifest)
+        pieces = hiprt_prim_code.build_hiprt_prim_pieces(
+            scene, manifest, callbacks, struct_names, ray_name, prim_hit_name,
+            self._device_type)
+        for piece in pieces:
+            if piece not in self.rt_prim_definitions:
+                self.rt_prim_definitions.append(piece)
+        self._rt_prim_cache[key] = (helper, pieces)
+        return helper
+
     def _rt_prim_ensure_helper(self, scene: str, manifest: object) -> str:
         from .rt_prim_code import build_helper_source, helper_name
         from .. import structs

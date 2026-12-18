@@ -242,6 +242,20 @@ def _world_bounds(lower: np.ndarray, upper: np.ndarray, matrix: np.ndarray
     return world.min(axis=0), world.max(axis=0)
 
 
+def descriptor_field_names(manifest: ScenePrimManifest) -> List[str]:
+    """The HIP RT primitive descriptor words, in the order both sides spell them.
+
+    Word 0 is the dispatch-function pointer the kernel writes before traversal; the
+    rest are device addresses of the packed arrays and per-class attribute rows.
+    """
+    names: List[str] = ["_dispatch", "class_ids", "inst", "pid", "inv"]
+    for spec in manifest.classes:
+        names.append(f"data_{spec.index}")
+        for attr in spec.array_attrs:
+            names.append(f"arr_{spec.index}_{attr.name}")
+    return names
+
+
 def _entries_of(scene: Scene) -> List[Tuple[PrimLike, Instance, int, int, int]]:
     entries: List[Tuple[PrimLike, Instance, int, int, int]] = []
     for position, instance in enumerate(scene):
@@ -391,7 +405,7 @@ def _refresh_transforms(pack: ScenePrimPack,
 
 __all__ = [
     "ArrayAttrSpec", "PrimClassSpec", "ScenePrimManifest", "ScenePrimPack",
-    "build_prim_pack", "manifest_with_scene", "pack_to_values",
-    "prim_manifest_digest", "prim_parameter_names", "prim_parameter_types",
-    "scene_has_prims", "with_scene_manifest",
+    "build_prim_pack", "descriptor_field_names", "manifest_with_scene",
+    "pack_to_values", "prim_manifest_digest", "prim_parameter_names",
+    "prim_parameter_types", "scene_has_prims", "with_scene_manifest",
 ]

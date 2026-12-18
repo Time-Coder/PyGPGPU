@@ -15,7 +15,7 @@ from __future__ import annotations
 import ctypes
 import os
 import tempfile
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -36,6 +36,68 @@ def available() -> Tuple[bool, str]:
     return bool(buildable), str(reason)
 
 
+class _CustomHost:
+    """The concatenated custom-primitive GPU inputs held during one native build."""
+
+    __slots__ = ("total", "arrays", "kind")
+
+    def __init__(self, total: int, arrays: "Dict[str, np.ndarray]",
+                 kind: "Callable[[str], ctypes.c_void_p]") -> None:
+        self.total = total
+        self.arrays = arrays
+        self.kind = kind
+
+
+def _custom_arrays(custom_scenes: "Optional[Sequence[Optional[Tuple[np.ndarray, np.ndarray, int]]]]",
+                   scene_count: int) -> _CustomHost:
+    """Concatenate per-scene ``(bounds, class_ids, class_count)`` into GPU inputs."""
+    bounds: List[np.ndarray] = []
+    counts: List[int] = []
+    class_ids: List[np.ndarray] = []
+    class_counts: List[int] = []
+    for scene in range(scene_count):
+        entry = (custom_scenes[scene]
+                 if custom_scenes is not None and scene < len(custom_scenes) else None)
+        if entry is None:
+            bounds.append(np.zeros((0, 6), np.float32))
+            counts.append(0)
+            class_ids.append(np.zeros((0,), np.uint32))
+            class_counts.append(0)
+            continue
+        scene_bounds, scene_classes, scene_class_count = entry
+        aabbs = np.ascontiguousarray(scene_bounds, dtype=np.float32).reshape(-1, 6)
+        ids = np.ascontiguousarray(scene_classes, dtype=np.uint32).reshape(-1)
+        if aabbs.shape[0] != ids.shape[0]:
+            raise ValueError(
+                f"scene {scene}'s custom primitive bounds ({aabbs.shape[0]}) and class "
+                f"ids ({ids.shape[0]}) disagree")
+        bounds.append(aabbs)
+        counts.append(int(aabbs.shape[0]))
+        class_ids.append(ids)
+        class_counts.append(int(scene_class_count))
+    total = int(sum(class_counts))
+    if total == 0:
+        def empty_pointer(name: str) -> ctypes.c_void_p:
+            return ctypes.c_void_p()
+        return _CustomHost(0, {}, empty_pointer)
+    flat_bounds = np.ascontiguousarray(np.concatenate(bounds, axis=0), dtype=np.float32)
+    flat_ids = np.ascontiguousarray(np.concatenate(class_ids), dtype=np.uint32)
+    count_array = np.ascontiguousarray(counts, dtype=np.uint32)
+    class_array = np.ascontiguousarray(class_counts, dtype=np.uint32)
+    arrays: Dict[str, np.ndarray] = {
+        "bounds": flat_bounds, "counts": count_array, "class_ids": flat_ids,
+        "class_counts": class_array,
+    }
+
+    def pointer(name: str) -> ctypes.c_void_p:
+        array = arrays.get(name)
+        if array is None or array.size == 0:
+            return ctypes.c_void_p()
+        return array.ctypes.data_as(ctypes.c_void_p)
+
+    return _CustomHost(total, arrays, pointer)
+
+
 class OptixTracer:
     """A pipeline plus one scene's acceleration structure, ready to launch."""
 
@@ -45,7 +107,8 @@ class OptixTracer:
                  ir: Optional[bytes] = None,
                  include_dirs: Optional[List[str]] = None,
                  scene_triangles: Optional[Sequence[np.ndarray]] = None,
-                 callable_entries: Optional[Sequence[str]] = None) -> None:
+                 callable_entries: Optional[Sequence[str]] = None,
+                 custom_scenes: Optional[Sequence[Optional[Tuple[np.ndarray, np.ndarray, int]]]] = None) -> None:
         sources: List[np.ndarray] = []
         raw_scenes = list(scene_triangles) if scene_triangles is not None else (
             [triangles] if triangles is not None else [])
@@ -73,6 +136,8 @@ class OptixTracer:
         self._vertices = np.ascontiguousarray(np.concatenate(sources, axis=0), dtype=np.float32)
         self.triangle_count = triangle_counts[0]
         self._handle: Optional[int] = None
+        custom_host = _custom_arrays(custom_scenes, len(sources))
+        self._custom_host = custom_host
 
         if ir is None:
             if source is None:
@@ -89,13 +154,19 @@ class OptixTracer:
         self.callable_entries = entries
         entry_array = ((ctypes.c_char_p * len(entries))(
             *(entry.encode("utf-8") for entry in entries)) if entries else None)
+        prim_kind = custom_host.kind
         handle = self.library.pygpgpu_optix_create_scenes(
             ctypes.c_uint64(device_context or 0), ir, ctypes.c_uint64(len(ir)),
             ctypes.c_uint32(self.launch_params_size), ctypes.c_uint32(self.scene_count),
             pointer, count_ptr,
             (ctypes.cast(entry_array, ctypes.POINTER(ctypes.c_char_p))
              if entry_array is not None else ctypes.POINTER(ctypes.c_char_p)()),
-            ctypes.c_uint32(len(entries)))
+            ctypes.c_uint32(len(entries)),
+            prim_kind("bounds"),
+            prim_kind("counts"),
+            prim_kind("class_ids"),
+            prim_kind("class_counts"),
+            ctypes.c_uint32(custom_host.total))
         if not handle:
             raise RuntimeError(self._error("the OptiX pipeline did not build"))
         self._handle = handle
@@ -123,6 +194,12 @@ class OptixTracer:
     def traversable(self) -> int:
         """The traversable handle scene 0's generated program traces through."""
         return self.traversable_at(0)
+
+    def custom_traversable_at(self, scene: int) -> int:
+        """The custom-primitive GAS handle for scene ``scene`` (0 when none)."""
+        self._require_live()
+        return int(self.library.pygpgpu_optix_custom_traversable_at(
+            self._handle, ctypes.c_uint32(scene)))
 
     def triangle_count_built_at(self, scene: int) -> int:
         self._require_live()

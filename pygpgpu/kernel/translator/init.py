@@ -81,6 +81,9 @@ class _InitMixin:
             # A helper that receives an rt.Scene gets hidden per-scene device arguments;
             # this maps its Python scene name to the hidden handle argument's C name.
             self._optix_scene_handle_params:Dict[str, str] = {}
+            # Map of a scene name to the raygen local carrying its custom-primitive GAS
+            # handle (native OptiX custom primitives).
+            self._optix_scene_custom_handles:Dict[str, str] = {}
             # Original scene parameter names the body can hand to helpers (flattened
             # to four arrays in the device signature).
             self._scene_parameter_aliases:Set[str] = set()
@@ -98,6 +101,10 @@ class _InitMixin:
             self.rt_prim_manifests:Dict[str, object] = dict(rt_prim_manifests or {})
             self.rt_prim_definitions:List[str] = (
                 rt_prim_definitions if rt_prim_definitions is not None else [])
+            # OptiX-only native program pieces (IS/CH programs for custom primitives)
+            # emitted after the Params block; never part of the CUDA fallback header.
+            self.optix_prim_programs:List[str] = []
+            self.optix_prim_scene_classes:Dict[str, int] = {}
             self._rt_prim_cache:Dict[object, object] = (
                 rt_prim_cache if rt_prim_cache is not None else {})
             self.rt_prim_structs:List[object] = (

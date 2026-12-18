@@ -171,7 +171,15 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_uint64),  # triangle count per scene
         ctypes.POINTER(ctypes.c_char_p),  # callable program entry names
         ctypes.c_uint32,          # callable count
+        ctypes.c_void_p,          # custom primitive AABB bounds (6 floats per prim)
+        ctypes.c_void_p,          # custom primitive count per scene
+        ctypes.c_void_p,          # custom primitive class id per primitive
+        ctypes.c_void_p,          # custom primitive class count per scene
+        ctypes.c_uint32,          # sum of custom primitive class counts
     ]
+    library.pygpgpu_optix_custom_traversable_at.restype = ctypes.c_uint64
+    library.pygpgpu_optix_custom_traversable_at.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32]
     library.pygpgpu_optix_launch.restype = ctypes.c_int
     library.pygpgpu_optix_launch.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]

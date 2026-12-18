@@ -58,8 +58,13 @@ def schema_from_meta(meta: Dict[str, object],
     declarations = _declarations_from_meta(meta, phase_index)
     if declarations is None:
         return None, "the compiled entry carries no OptiX program declarations"
+    prim_classes: object = meta.get("optix_prim_scene_classes") or []
+    prim_scene_count = sum(
+        1 for value in prim_classes if isinstance(value, int) and value > 0) \
+        if isinstance(prim_classes, list) else 0
     try:
-        return schema_for(declarations, _scene_count_from_meta(meta)), ""
+        return schema_for(declarations, _scene_count_from_meta(meta),
+                          prim_scene_count), ""
     except _Unsupported as error:
         return None, str(error)
 

@@ -130,7 +130,7 @@ def empty_scene_hip(out, scene):
 def test_hiprt_binding_layouts_match_the_headers():
     expected = {
         "context": 16, "options": 8, "geometry": 128,
-        "instance": 16, "scene": 80, "frame": 64,
+        "instance": 16, "scene": 80, "frame": 64, "func_data_set": 16,
     }
     assert {key: value[0] for key, value in hiprt._LAYOUT_SIZES.items()} == expected
     assert {key: value[1] for key, value in hiprt._LAYOUT_SIZES.items()} == expected
@@ -141,6 +141,13 @@ def test_hiprt_binding_layouts_match_the_headers():
     assert hiprt._SceneBuildInput.frameType.offset == 64
     assert hiprt._HiprtInstance.data.offset == 8
     assert ctypes.sizeof(hiprt._TriangleMeshPrimitive) == 48
+    assert ctypes.sizeof(hiprt._AABBListPrimitive) == 16
+    assert hiprt._AABBListPrimitive.aabbs.offset == 0
+    assert hiprt._AABBListPrimitive.aabbCount.offset == 8
+    assert hiprt._AABBListPrimitive.aabbStride.offset == 12
+    assert ctypes.sizeof(hiprt._FuncDataSet) == 16
+    assert hiprt._FuncDataSet.intersectFuncData.offset == 0
+    assert hiprt._FuncDataSet.filterFuncData.offset == 8
 
 
 @pytest.mark.skipif(not _hip_ready(), reason="HIP RT is not usable on this machine")
