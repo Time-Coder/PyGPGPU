@@ -41,6 +41,10 @@ namespace
         std::vector<OptixProgramGroup> callables;
         std::uint32_t           callable_count = 0;
         std::vector<CUdeviceptr> vertex_buffers;
+        // The vertex buffers the pipeline does NOT own: a caller's device-resident array
+        // the structure was built on. They are listed in `vertex_buffers` too (the
+        // closest-hit program reads the build's own buffer), and skipped when freeing.
+        std::vector<CUdeviceptr> adopted_vertex_buffers;
         std::vector<CUdeviceptr> index_buffers;
         std::vector<CUdeviceptr> traversables;
         std::vector<CUdeviceptr> custom_buffers;
@@ -103,7 +107,17 @@ namespace
         {
             return;
         }
-        for (CUdeviceptr vertex : pipeline->vertex_buffers) if (vertex) cuMemFree(vertex);
+        for (CUdeviceptr vertex : pipeline->vertex_buffers)
+        {
+            if (!vertex) continue;
+            if (std::find(pipeline->adopted_vertex_buffers.begin(),
+                          pipeline->adopted_vertex_buffers.end(),
+                          vertex) != pipeline->adopted_vertex_buffers.end())
+            {
+                continue;  // the caller's buffer: the array that owns it frees it
+            }
+            cuMemFree(vertex);
+        }
         for (CUdeviceptr index : pipeline->index_buffers) if (index) cuMemFree(index);
         for (CUdeviceptr traversable : pipeline->traversables) if (traversable) cuMemFree(traversable);
         for (CUdeviceptr buffer : pipeline->custom_buffers) if (buffer) cuMemFree(buffer);
@@ -205,17 +219,26 @@ namespace
     }
 
     bool build_accel(Pipeline* pipeline, const float* vertices, std::uint64_t triangle_count,
-                     CUdeviceptr* out_traversable)
+                     CUdeviceptr* out_traversable, CUdeviceptr adopted = 0)
     {
         const std::uint64_t vertex_count = triangle_count * 3;
         const std::size_t vertex_bytes =
             static_cast<std::size_t>(vertex_count) * 3 * sizeof(float);
-        CUdeviceptr vertex_buffer = 0;
-        if (cuMemAlloc(&vertex_buffer, vertex_bytes) != CUDA_SUCCESS ||
-            cuMemcpyHtoD(vertex_buffer, vertices, vertex_bytes) != CUDA_SUCCESS)
+        CUdeviceptr vertex_buffer = adopted;
+        if (vertex_buffer == 0)
         {
-            g_error = "could not upload the vertices";
-            return false;
+            if (cuMemAlloc(&vertex_buffer, vertex_bytes) != CUDA_SUCCESS ||
+                cuMemcpyHtoD(vertex_buffer, vertices, vertex_bytes) != CUDA_SUCCESS)
+            {
+                g_error = "could not upload the vertices";
+                return false;
+            }
+        }
+        else
+        {
+            // Built on the caller's device buffer: nothing is uploaded, and the buffer
+            // is recorded so the pipeline never frees memory it does not own.
+            pipeline->adopted_vertex_buffers.push_back(vertex_buffer);
         }
         pipeline->vertex_buffers.push_back(vertex_buffer);
 
@@ -315,7 +338,8 @@ static void* create_impl(
     const std::uint32_t* prim_counts,
     const std::uint32_t* prim_class_ids,
     const std::uint32_t* prim_class_counts,
-    std::uint32_t prim_class_total)
+    std::uint32_t prim_class_total,
+    const std::uint64_t* adopted_vertex_buffers)
 {
     g_error.clear();
     if (scene_count == 0 || triangle_counts == nullptr || vertices == nullptr)
@@ -557,7 +581,12 @@ static void* create_impl(
             return nullptr;
         }
         CUdeviceptr traversable = 0;
-        if (!build_accel(pipeline, vertices + float_offset, triangle_count, &traversable))
+        // An adopted scene's slice of `vertices` is never read: the structure is built
+        // on the caller's device buffer instead, so the host needs no bytes for it.
+        const std::uint64_t adopted = adopted_vertex_buffers != nullptr
+            ? adopted_vertex_buffers[scene] : 0;
+        if (!build_accel(pipeline, vertices + float_offset, triangle_count, &traversable,
+                         static_cast<CUdeviceptr>(adopted)))
         {
             destroy_pipeline(pipeline);
             return nullptr;
@@ -693,7 +722,8 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create(
 {
     const std::uint64_t triangle_count = vertex_count / 3;
     return create_impl(native_context, ir, ir_size, launch_params_size, 1, vertices,
-                       &triangle_count, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0);
+                       &triangle_count, nullptr, 0, nullptr, nullptr, nullptr, nullptr, 0,
+                       nullptr);
 }
 
 // Multi-scene entry point: `vertices` is the concatenation of each scene's world-space
@@ -717,7 +747,33 @@ PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create_scenes(
     return create_impl(native_context, ir, ir_size, launch_params_size, scene_count,
                        vertices, triangle_counts, callable_entries, callable_count,
                        prim_bounds, prim_counts, prim_class_ids, prim_class_counts,
-                       prim_class_total);
+                       prim_class_total, nullptr);
+}
+
+// The adopting spelling of the multi-scene entry point: `adopted_vertex_buffers[scene]`
+// names device memory already holding that scene's world-space vertices (zero uploads
+// from `vertices` instead). The caller keeps the buffer alive for the pipeline's life.
+PYGPGPU_OPTIX_EXPORT void* pygpgpu_optix_create_scenes_adopt(
+    std::uint64_t native_context,
+    const char*   ir,
+    std::uint64_t ir_size,
+    std::uint32_t launch_params_size,
+    std::uint32_t scene_count,
+    const float*  vertices,
+    const std::uint64_t* triangle_counts,
+    const char* const* callable_entries,
+    std::uint32_t callable_count,
+    const float*  prim_bounds,
+    const std::uint32_t* prim_counts,
+    const std::uint32_t* prim_class_ids,
+    const std::uint32_t* prim_class_counts,
+    std::uint32_t prim_class_total,
+    const std::uint64_t* adopted_vertex_buffers)
+{
+    return create_impl(native_context, ir, ir_size, launch_params_size, scene_count,
+                       vertices, triangle_counts, callable_entries, callable_count,
+                       prim_bounds, prim_counts, prim_class_ids, prim_class_counts,
+                       prim_class_total, adopted_vertex_buffers);
 }
 
 // Launch the raygen over `width` work items with the given parameter block.

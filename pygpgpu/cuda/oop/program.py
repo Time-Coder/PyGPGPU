@@ -18,7 +18,7 @@ from .context import Context
 
 class Program(CUObject):
 
-    def __init__(self, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, nvrtc_program:Optional[NVRTCProgram]=None):
+    def __init__(self, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, nvrtc_program:Optional[NVRTCProgram]=None, prepend_code:str=""):
         self._kernels:Dict[str, Kernel] = {}
         # The kernel dict is filled lazily (see _fetch_kernels), and every thread that
         # reaches this program shares it.
@@ -28,6 +28,11 @@ class Program(CUObject):
             self._nvrtc_program:NVRTCProgram = NVRTCProgram(file_name, includes, defines, options)
         else:
             self._nvrtc_program:NVRTCProgram = nvrtc_program
+        if prepend_code:
+            # Text compiled ahead of the parsed source (a handwritten source's traversal
+            # helper): the binary cache key folds it in, so the augmented unit never
+            # loads a binary the plain source built.
+            self._nvrtc_program._prepend_code = prepend_code
 
         program_id = CUmodule()
         ptr_program_id = pointer(program_id)

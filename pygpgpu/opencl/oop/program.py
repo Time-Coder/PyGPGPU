@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 
 class Program(CLObject):
 
-    def __init__(self, context:Context, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, program_parser:Optional[ProgramParser]=None):
+    def __init__(self, context:Context, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, program_parser:Optional[ProgramParser]=None, prepend_code:str=""):
         self._context:Context = context
         self._binaries:Dict[Device, bytes] = {}
         self._kernels:Dict[str, Kernel] = {}
@@ -40,6 +40,10 @@ class Program(CLObject):
         # thread that reaches this program.
         self._kernel_lock:threading.RLock = threading.RLock()
         self._type_checked:bool = type_checked
+        # Text compiled ahead of the parsed source (a handwritten source's traversal
+        # helper): folded into the binary cache key and read in place of the parsed
+        # text by the compiler. Empty for every generated source.
+        self._prepend_code:str = prepend_code
 
         if program_parser is None:
             self._program_parser:ProgramParser = ProgramParser()
@@ -78,10 +82,26 @@ class Program(CLObject):
         with source_paths.write_lock(path):
             yield
 
+    def _source_text(self)->str:
+        """The code the compiler reads: ``_prepend_code`` (when any) and the parsed text."""
+        if not self._prepend_code:
+            return self._program_parser.clean_code
+        return self._prepend_code + self._program_parser.clean_code
+
+    @property
+    def md5(self)->str:
+        """The parser's content key, with the prepended code folded in when there is any."""
+        base:str = self._program_parser.md5
+        if not self._prepend_code:
+            return base
+        from ...utils import md5sums
+        return md5sums(base + self._prepend_code)
+
     def _create_with_source(self)->cl_program:
-        source_len:int = c_size_t(len(self._program_parser.clean_code))
+        source_text:str = self._source_text()
+        source_len:int = c_size_t(len(source_text))
         error_code = cl_int(0)
-        source = (c_char_p * 1)(self._program_parser.clean_code.encode("utf-8"))
+        source = (c_char_p * 1)(source_text.encode("utf-8"))
         program_id = CL.clCreateProgramWithSource(self.context.id, cl_uint(1), source, pointer(source_len), pointer(error_code))
         CLObject.__init__(self, program_id)
         self._build(True)
@@ -180,7 +200,7 @@ class Program(CLObject):
                     warnings.warn(final_message, CompileWarning)
     
     def _bin_file_name(self, device:Device)->str:
-        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self._program_parser.md5}.bin"
+        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self.md5}.bin"
 
     def _save_bin(self)->None:
         for device in self.devices:
@@ -262,7 +282,7 @@ class Program(CLObject):
     
     @property
     def clean_code(self)->str:
-        return self._program_parser.clean_code
+        return self._source_text()
 
     @property
     def line_map(self)->Dict[int, str]:

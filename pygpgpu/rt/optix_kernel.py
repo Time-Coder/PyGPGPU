@@ -68,20 +68,30 @@ def program_source(header_lines: Sequence[str], helper_pieces: Sequence[str],
 
 
 class _Entry:
-    __slots__ = ("tracer", "instances")
+    """One compiled program's pipeline for one scene revision on one device.
 
-    def __init__(self, tracer: OptixTracer, instances: List[int]) -> None:
+    ``adopted`` holds the device-resident vertex buffers the acceleration structures
+    were built on: a reference is what keeps that memory alive for the pipeline's life,
+    because the arrays that own it may replace or release their bindings at any time.
+    """
+
+    __slots__ = ("tracer", "instances", "adopted")
+
+    def __init__(self, tracer: OptixTracer, instances: List[int],
+                 adopted: Optional[List[object]] = None) -> None:
         self.tracer = tracer
         self.instances = instances
+        self.adopted: List[object] = list(adopted or ())
 
     def release(self) -> None:
         self.tracer.release()
         for address in self.instances:
             _free(address)
         self.instances = []
+        self.adopted = []
 
 
-_ENTRIES: Dict[Tuple[str, tuple, int, Tuple[str, ...], Tuple[Optional[int], ...]], _Entry] = {}
+_ENTRIES: Dict[Tuple[object, ...], _Entry] = {}
 _ENTRY_LOCK = threading.RLock()
 _IR_CACHE: Dict[str, bytes] = {}
 _IR_LOCK = threading.Lock()
@@ -149,7 +159,8 @@ def _prim_class_counts(meta: Dict[str, object], scene_count: int) -> List[int]:
 
 
 def _custom_scenes(scenes: List[Tuple[str, Scene]], class_counts: List[int],
-                   device_obj: _DeviceLike
+                   device_obj: _DeviceLike,
+                   type_map: Optional[Dict[str, str]] = None
                    ) -> List[Optional[Tuple[np.ndarray, np.ndarray, int]]]:
     """Per-scene ``(bounds, class_ids, class_count)`` tuples from the launch packs."""
     result: List[Optional[Tuple[np.ndarray, np.ndarray, int]]] = []
@@ -158,7 +169,7 @@ def _custom_scenes(scenes: List[Tuple[str, Scene]], class_counts: List[int],
         if classes <= 0:
             result.append(None)
             continue
-        pack = scene.prim_pack("cuda", device_obj)
+        pack = scene.prim_pack("cuda", device_obj, type_map)
         if not isinstance(pack, ScenePrimPack) or pack.manifest is None:
             result.append(None)
             continue
@@ -169,33 +180,55 @@ def _custom_scenes(scenes: List[Tuple[str, Scene]], class_counts: List[int],
 def _entry_for(source: str, source_dir: str, schema: _Schema,
                scenes: List[Tuple[str, Scene]], device_obj: _DeviceLike,
                callables: List[str],
-               prim_classes: Optional[List[int]] = None) -> _Entry:
+               prim_classes: Optional[List[int]] = None,
+               type_map: Optional[Dict[str, str]] = None) -> _Entry:
     context_handle = _context_handle(device_obj)
     versions = tuple(_scene_version(scene) for _name, scene in scenes)
     digest = hashlib.md5(source.encode("utf-8")).hexdigest()
     class_counts = prim_classes or [0] * len(scenes)
-    custom_scenes = _custom_scenes(scenes, class_counts, device_obj)
+    custom_scenes = _custom_scenes(scenes, class_counts, device_obj, type_map)
     custom_sig = tuple(
         None if entry is None else int(entry[2])
         for entry in custom_scenes)
-    key = (digest, versions, context_handle, tuple(callables), custom_sig)
+    from .prim_pack import type_map_key
+    map_key = type_map_key(type_map)
+    key = (digest, versions, context_handle, tuple(callables), custom_sig, map_key)
     with _ENTRY_LOCK:
         entry = _ENTRIES.get(key)
         if entry is not None:
             return entry
         _release_stale(digest, context_handle, versions)
         ir = _ir_for(source, source_dir)
-        from ..kernel.decorator.rt_scene import flattened_arrays
+        from ..kernel.decorator.rt_scene import as_host_array, flattened_arrays
+        from .device_geometry import scene_device_geometry
 
         scene_triangles: List[np.ndarray] = []
         instance_tables: List[np.ndarray] = []
+        adopted: List[object] = []
+        adopted_addresses: List[int] = []
         for _name, scene in scenes:
             vertices, _indices, instances, count = flattened_arrays(scene)
-            if int(count) == 0:
+            # A vertex buffer already resident on this device is the build input itself:
+            # the structure is built on it and its host bytes are never pulled back. The
+            # OptiX build indexes a triangle soup, so an indexed geometry (whose rows
+            # name N vertices, not 3T) still uploads the gathered world-space triangles.
+            resident = scene_device_geometry(scene, "cuda", device_obj)
+            address = 0
+            if resident is not None and resident.indices is None and int(count) > 0:
+                address = resident.address
+                adopted.append(resident.buffer)
+                # The native build never reads an adopted scene's slice of the host
+                # array; a zero block of the right size keeps the concatenation's
+                # per-scene offsets intact without a single byte of the array's.
+                vertices = np.zeros((int(count) * 3, 3), dtype=np.float32)
+            elif int(count) == 0:
                 # OptiX needs a non-empty triangle GAS even when the scene's geometry is
                 # entirely custom primitives (traversed by the generated prim helper). A
                 # degenerate triangle has zero area and never intersects a ray.
                 vertices = np.zeros((3, 3), dtype=np.float32)
+            else:
+                vertices = as_host_array(vertices)
+            adopted_addresses.append(address)
             scene_triangles.append(vertices)
             instance_tables.append(np.ascontiguousarray(instances, dtype=np.uint32))
         tracer = OptixTracer(
@@ -203,7 +236,7 @@ def _entry_for(source: str, source_dir: str, schema: _Schema,
             device_context=context_handle, ir=ir,
             include_dirs=[source_dir] if source_dir else None,
             scene_triangles=scene_triangles, callable_entries=callables,
-            custom_scenes=custom_scenes)
+            custom_scenes=custom_scenes, adopted_vertices=adopted_addresses)
         instance_addresses: List[int] = []
         try:
             for table in instance_tables:
@@ -215,7 +248,7 @@ def _entry_for(source: str, source_dir: str, schema: _Schema,
             for address in instance_addresses:
                 _free(address)
             raise
-        entry = _Entry(tracer, instance_addresses)
+        entry = _Entry(tracer, instance_addresses, adopted)
         _ENTRIES[key] = entry
         return entry
 
@@ -283,8 +316,11 @@ def launch(plan: _OptixPlan, phase_index: int = 0,
     callables: List[str] = ([item for item in raw_callables if isinstance(item, str)]
                             if isinstance(raw_callables, list) else [])
     prim_classes = _prim_class_counts(meta, len(scenes))
+    raw_type_map: object = getattr(plan, "rt_prim_type_map", None)
+    type_map = (cast(Dict[str, str], raw_type_map)
+                if isinstance(raw_type_map, dict) else None)
     entry = _entry_for(source, source_dir, schema, scenes, plan.device_obj, callables,
-                       prim_classes)
+                       prim_classes, type_map)
     params = schema.structure()
     for index in range(len(scenes)):
         setattr(params, optix_codegen.scene_handle_field(index),

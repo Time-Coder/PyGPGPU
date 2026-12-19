@@ -1,6 +1,8 @@
 # The module object a handwritten kernel file imports as.
 from __future__ import annotations
 from .source import _BackendSource
+from .rt_scene import (expand_arguments, helper_name, is_scene, readable_signature,
+                       scene_indexes, scene_slot_of)
 from .tables import _signature_text
 from .tables import (
     _BACKEND_EXTENSIONS,
@@ -8,6 +10,17 @@ from .tables import (
 )
 import types
 from typing import Dict, List, Optional, Tuple, Union
+
+
+def _is_scene(value: object) -> bool:
+    """Whether a call argument is an ``rt.Scene`` (the object the expansion consumes)."""
+    return is_scene(value)
+
+
+def _scene_slot_of(backend: str, signature: Tuple[Tuple[str, str], ...],
+                   position: int) -> bool:
+    """Whether the declared parameter at ``position`` is a flattened scene slot."""
+    return scene_slot_of(backend, signature, position)
 
 
 
@@ -121,9 +134,15 @@ class KernelImportWrapper:
 
     def _bind_arguments(self, signature:Tuple[Tuple[str, str], ...],
                         args:Tuple[object, ...],
-                        kwargs:Dict[str, object])->Optional[List[object]]:
-        """The arguments in declaration order, or None when they do not fit the signature."""
-        names:List[str] = [name for name, _ in signature]
+                        kwargs:Dict[str, object],
+                        backend:str = "")->Optional[List[object]]:
+        """The arguments in declaration order, or None when they do not fit the signature.
+
+        A scene declaration's flattened slots except its first are filled by the scene
+        expansion, so the READABLE signature (one ``rt.Scene`` per scene) is what the
+        caller's arguments bind against; every other declaration binds as written.
+        """
+        names:List[str] = [name for name, _ in readable_signature(backend, signature)]
         if len(args) > len(names):
             return None
         values:Dict[str, object] = dict(zip(names, args))
@@ -145,14 +164,24 @@ class KernelImportWrapper:
         is -- the shape of the value is the backend's own business, not this dispatch's.
         """
         import numpy as _np
-        bound:Optional[List[object]] = self._bind_arguments(signature, args, kwargs)
+        bound:Optional[List[object]] = self._bind_arguments(signature, args, kwargs, backend)
         if bound is None:
             return False
+        scene_positions: Dict[int, object] = {
+            position: declaration
+            for position, declaration in scene_indexes(backend, signature)}
         tables:Dict[str, Dict[str, type]] = _scalar_tables(backend)
         scalar_types:Dict[str, type] = tables.get("basic", {})
         vec_types:Dict[str, type] = tables.get("vec", {})
         uncertain:bool = False
-        for (_name, type_str), value in zip(signature, bound):
+        for position, ((_name, type_str), value) in enumerate(zip(signature, bound)):
+            if position in scene_positions:
+                # The declared scene's flattened slots: the caller passes one rt.Scene.
+                if not _is_scene(value):
+                    return False
+                continue
+            if _scene_slot_of(backend, signature, position):
+                continue    # a flattened slot: filled by the scene expansion
             pointer:bool = type_str.strip().endswith("*")
             base:str = (type_str.strip()[:-1].strip() if pointer else type_str.strip())
             if pointer:
@@ -258,7 +287,7 @@ class KernelImportWrapper:
         signature:Optional[Tuple[Tuple[str, str], ...]] = self._declarations.get(backend)
         if signature is None:
             return
-        bound:Optional[List[object]] = self._bind_arguments(signature, args, kwargs)
+        bound:Optional[List[object]] = self._bind_arguments(signature, args, kwargs, backend)
         if bound is None:
             return
         tables:Dict[str, Dict[str, type]] = _scalar_tables(backend)
@@ -270,7 +299,12 @@ class KernelImportWrapper:
             ctypes_device_type_name,
         )
 
-        for (name, type_str), value in zip(signature, bound):
+        scenes: Dict[int, object] = {
+            position: declaration
+            for position, declaration in scene_indexes(backend, signature)}
+        for position, ((name, type_str), value) in enumerate(zip(signature, bound)):
+            if position in scenes or _scene_slot_of(backend, signature, position):
+                continue    # the scene's flattened slots are validated by the expansion
             pointer:bool = type_str.strip().endswith("*")
             base:str = (type_str.strip()[:-1].strip() if pointer else type_str.strip())
             if pointer:
@@ -309,18 +343,76 @@ class KernelImportWrapper:
                 continue
             check_integer_range(int(value), declared, name)
 
-    def _ready_kernel(self, args:Tuple[object, ...], kwargs:Dict[str, object])->object:
+    def _ready_kernel(self, args:Tuple[object, ...], kwargs:Dict[str, object]
+                      )->Tuple[object, Tuple[object, ...], List[object]]:
+        """The backend kernel, the (expanded) arguments, and the pending scene states.
+
+        A kernel taking a scene gets the scene's device parameters expanded here, on
+        the host: the caller passes one ``rt.Scene`` and the source's declaration
+        names what it becomes. The state is returned rather than kept on the wrapper
+        because two threads calling one module attribute would race on it.
+        """
         backend:str = self._select_backend(args, kwargs)[0]
         self._check_scalar_widths(backend, args, kwargs)
         source:_BackendSource = self._sources[backend]
-        return source.kernel(self._name, self._bracket_device, self._bracket)
+        signature:Optional[Tuple[Tuple[str, str], ...]] = self._declarations.get(backend)
+        assigned:Optional[List[object]] = (
+            self._bind_arguments(signature, args, kwargs, backend)
+            if signature is not None else None)
+        if signature is not None and assigned is not None and any(
+                _is_scene(value) for value in assigned):
+            # A traversing call on a backend without a traversal: refused by
+            # name BEFORE anything compiles, the same rule every tracing path
+            # follows (OpenCL has no ray-tracing API for these kernels).
+            helper:Optional[str] = helper_name(backend)
+            if helper is None:
+                raise NotImplementedError(
+                    f"kernel '{self._name}[{backend}]' takes an rt.Scene, but the "
+                    f"{backend} backend has no ray tracing implementation; trace on "
+                    f"cuda or hip, or run the python backend for the serial oracle")
+        kernel:object = source.kernel(self._name, self._bracket_device, self._bracket)
+        call_args:Tuple[object, ...] = tuple(args)
+        pending:List[object] = []
+        if signature is not None and assigned is not None:
+            device:object = source._device(self._bracket_device)
+            expanded, pending = expand_arguments(backend, signature, assigned, device)
+            call_args = tuple(expanded)
+        return kernel, call_args, pending
+
+    @staticmethod
+    def _settle_after(future: object, pending: List[object]) -> None:
+        """Commit a launching call's scene states once its future lands cleanly."""
+        if not pending or not hasattr(future, "add_done_callback"):
+            return
+        from ..kernel.decorator.rt_scene import commit_scene_states
+
+        def done(settled: object) -> None:
+            try:
+                failed: bool = bool(settled.cancelled()) or settled.exception() is not None
+            except BaseException:  # noqa: BLE001 - a cancelled future has no result
+                failed = True
+            if not failed:
+                commit_scene_states(pending)
+
+        future.add_done_callback(done)
 
     def __call__(self, *args:object, **kwargs:object)->object:
-        return self._ready_kernel(args, kwargs)(*args, **kwargs)
+        from ..kernel.decorator.rt_scene import commit_scene_states
+
+        kernel, call_args, pending = self._ready_kernel(args, kwargs)
+        result: object = kernel(*call_args)
+        # A synchronous call that returned has enqueued the launch: the reconciled
+        # scene states are current. A failed expansion or launch never reaches here,
+        # so a primitive's dirty flag stays set for the next call.
+        commit_scene_states(pending)
+        return result
 
     def launch(self, *args:object, **kwargs:object)->object:
         """Non-blocking launch; the bracket language matches the call."""
-        return self._ready_kernel(args, kwargs).launch(*args, **kwargs)
+        kernel, call_args, pending = self._ready_kernel(args, kwargs)
+        future: object = kernel.launch(*call_args)
+        self._settle_after(future, pending)
+        return future
 
 
 class _MergedModuleLoader:
@@ -337,6 +429,15 @@ class _MergedModuleLoader:
         self.kernels:Dict[str, KernelImportWrapper] = {}
         self.structs:Dict[str, type] = {}
 
+    def _refuse_underivable_scenes(self) -> None:
+        """Refuse a declaration whose scene parameters the convention cannot derive."""
+        from .rt_scene import refuse_underivable
+
+        for backend, source in self.backends.items():
+            for kernel_name, kernel_info in source.kernel_infos().items():
+                refuse_underivable(backend, kernel_name,
+                                   [arg.name for arg in kernel_info.args.values()])
+
     def create_module(self, spec:object)->None:
         # The default module creation is what a merged module wants (a plain ModuleType);
         # returning None asks the import machinery to do exactly that.
@@ -351,6 +452,7 @@ class _MergedModuleLoader:
                 continue
             self.backends[backend] = _BackendSource(
                 backend, file_name, self.options.get(backend), self.type_checked)
+        self._refuse_underivable_scenes()
 
         # Structures: the first declaration wins. Two backends describe the same layouts,
         # and a type only one of them declares is still published.

@@ -162,7 +162,7 @@ class MetalSceneBinding:
 
     @staticmethod
     def _arrays(scene: Scene) -> Tuple[np.ndarray, np.ndarray, int]:
-        from ..kernel.decorator.rt_scene import flattened_arrays
+        from ..kernel.decorator.rt_scene import as_host_array, flattened_arrays
 
         vertices, _indices, _instances, count = flattened_arrays(scene)
         triangles = int(count)
@@ -170,7 +170,7 @@ class MetalSceneBinding:
             return (np.zeros((0, 3), dtype=np.float32),
                     np.zeros((0, 3), dtype=np.uint32), 0)
         indices = np.arange(triangles * 3, dtype=np.uint32).reshape(triangles, 3)
-        return (np.ascontiguousarray(vertices, dtype=np.float32),
+        return (np.ascontiguousarray(as_host_array(vertices), dtype=np.float32),
                 np.ascontiguousarray(indices, dtype=np.uint32), triangles)
 
     def _build(self, scene: Scene, device: object) -> None:
@@ -344,11 +344,9 @@ def scene_handle(scene: Scene, action: Action, backend: str,
             existing.release(swallow=True)
         binding = MetalSceneBinding.build(scene, device)
         scene.set_binding(backend, device, binding)
-        scene.reconciled(backend, device)
         return binding.handle
     if action is Action.REFIT:
         existing.refit(scene)
-    scene.reconciled(backend, device)
     return existing.handle
 
 

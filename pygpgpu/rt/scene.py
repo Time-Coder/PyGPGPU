@@ -135,19 +135,36 @@ class Scene:
             for prim in instance.geometry_prims() or ():
                 clear_prim_dirty(prim)
 
-    def prim_pack(self, backend: str, device: object) -> object:
-        """The cached custom-primitive packing for this device, if any."""
-        return self._prim_packs.get(self._key(backend, device))
+    def prim_pack(self, backend: str, device: object,
+                  type_map: Optional[Dict[str, str]] = None) -> object:
+        """The cached custom-primitive packing for this device and type map, if any."""
+        from .prim_pack import type_map_key
 
-    def set_prim_pack(self, backend: str, device: object, pack: object) -> None:
-        self._prim_packs[self._key(backend, device)] = pack
+        return self._prim_packs.get((self._key(backend, device),
+                                     type_map_key(type_map)))
 
-    def binding(self, backend: str, device: object) -> object:
-        return self._bindings.get(self._key(backend, device))
+    def set_prim_pack(self, backend: str, device: object, pack: object,
+                      type_map: Optional[Dict[str, str]] = None) -> None:
+        from .prim_pack import type_map_key
 
-    def set_binding(self, backend: str, device: object, handle: object) -> None:
+        key = type_map_key(type_map)
+        if not key:
+            key = str(getattr(pack, "type_map_key", "") or "")
+        self._prim_packs[(self._key(backend, device), key)] = pack
+
+    def binding(self, backend: str, device: object,
+                type_map: Optional[Dict[str, str]] = None) -> object:
+        from .prim_pack import type_map_key
+
+        return self._bindings.get((self._key(backend, device),
+                                   type_map_key(type_map)))
+
+    def set_binding(self, backend: str, device: object, handle: object,
+                    type_map: Optional[Dict[str, str]] = None) -> None:
         """Attach the built device structure, so the kernel binding can find it."""
-        self._bindings[self._key(backend, device)] = handle
+        from .prim_pack import type_map_key
+
+        self._bindings[(self._key(backend, device), type_map_key(type_map))] = handle
 
     def __repr__(self) -> str:
         return f"Scene({len(self._instances)} instances)"

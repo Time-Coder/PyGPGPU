@@ -176,6 +176,7 @@ class GraphKernel(_DevicePathMixin, _WarmupMixin, _OraclePathMixin):
         self._default_devices: Optional[DefaultDeviceEntries] = default_devices
         self._plan: Optional[GraphPlan] = None
         self._array_flags: Optional[List[bool]] = None
+        self._scene_flags: Optional[List[bool]] = None
         self._kernel_map: Dict[str, PyKernel] = {}
         # The graphs this body calls (section 8.4): the callee names the
         # oracle binds, each to its own `["python"]` form -- the serial

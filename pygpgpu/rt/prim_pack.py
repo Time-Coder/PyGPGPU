@@ -13,8 +13,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .instance import Instance
-from .prim import PrimLike, validate_prim
+from .instance import Instance, invert_instance_transform
+from .prim import PrimLike, prim_dirty_epoch, validate_prim
 from .prim_manifest import (
     ArrayAttrSpec, PrimClassSpec, ScenePrimManifest, ScenePrimPack,
     manifest_with_scene, pack_to_values, prim_manifest_digest,
@@ -57,6 +57,13 @@ def _source_digest(func: Callable) -> str:
     digest = code_digest(code) if code is not None else ""
     identity = f"{getattr(func, '__module__', '')}|{getattr(func, '__qualname__', '')}"
     return f"{identity}|{digest}"
+
+
+def type_map_key(type_map: Optional[Dict[str, str]]) -> str:
+    """The canonical cache key of a kernel's ``int=``/``float=`` device width mapping."""
+    if not type_map:
+        return ""
+    return ",".join(f"{key}={type_map[key]}" for key in sorted(type_map))
 
 
 def _vector_class_for(dtype: np.dtype, shape: Tuple[int, ...]) -> Optional[type]:
@@ -165,6 +172,9 @@ def _collect_class_spec(index: int, cls: type, prim: object,
     dtype = np.dtype(structure)
     structs.register_name_hint(dtype, cls)
     structs.register(dtype)
+    layout = ",".join(
+        f"{field_name}:{getattr(field_cls, '__name__', field_cls)}"
+        for field_name, field_cls in getattr(structure, "_fields_", ()))
     digest = "|".join([
         f"{getattr(cls, '__module__', '')}.{getattr(cls, '__qualname__', cls.__name__)}",
         _source_digest(intersect), _source_digest(any_hit),
@@ -172,6 +182,7 @@ def _collect_class_spec(index: int, cls: type, prim: object,
                  for name, scalar in sorted(scalar_specs.items())),
         ",".join(f"{spec.name}:{spec.dtype.str}:{spec.shape}"
                  for spec in array_specs),
+        layout,
     ])
     spec = PrimClassSpec(index, cls, intersect, intersect_self, any_hit, any_hit_self,
                          list(scalar_specs), array_specs, structure, digest)
@@ -270,9 +281,12 @@ def _entries_of(scene: Scene) -> List[Tuple[PrimLike, Instance, int, int, int]]:
     return entries
 
 
-def _live_signature(scene: Scene, backend: str) -> str:
-    """Signature of the live primitive classes and their callback source bodies."""
-    entries = _entries_of(scene)
+def _live_signature(scene: Scene, backend: str, map_key: str = "",
+                    entries: Optional[Sequence[Tuple[PrimLike, Instance, int, int, int]]] = None
+                    ) -> str:
+    """Signature of the live primitive classes, state and callback source bodies."""
+    if entries is None:
+        entries = _entries_of(scene)
     seen: set = set()
     pieces: List[str] = []
     for prim, _instance, _position, _prim_id, _instance_id in entries:
@@ -287,6 +301,11 @@ def _live_signature(scene: Scene, backend: str) -> str:
             f"{cls.__module__}.{cls.__qualname__}",
             _source_digest(intersect), _source_digest(any_hit), iself, aself, backend,
         ]))
+    prim_parts = ["|".join([
+        type(prim).__name__, str(position), str(prim_id), str(prim_dirty_epoch(prim)),
+    ]) for prim, _instance, position, prim_id, _instance_id in entries]
+    pieces.append(f"type_map={map_key}")
+    pieces.append("prims=" + ",".join(prim_parts))
     return "||".join(pieces)
 
 
@@ -295,9 +314,11 @@ def build_prim_pack(scene: Scene, backend: str, action: Action,
                     type_map: Optional[Dict[str, str]] = None) -> ScenePrimPack:
     """Build or refit the packed host data for ``scene``'s custom primitives."""
     entries = _entries_of(scene)
-    signature = _live_signature(scene, backend)
+    map_key = type_map_key(type_map)
+    signature = _live_signature(scene, backend, map_key, entries)
     rebuild = (previous is None or action is Action.REBUILD
-               or previous.signature != signature)
+               or previous.signature != signature
+               or previous.type_map_key != map_key)
     if not rebuild and previous is not None:
         pack = previous
         pack.entries = entries
@@ -305,6 +326,7 @@ def build_prim_pack(scene: Scene, backend: str, action: Action,
         return pack
     pack = ScenePrimPack()
     pack.signature = signature
+    pack.type_map_key = map_key
     pack.entries = entries
     count = len(entries)
     pack.count = count
@@ -334,18 +356,15 @@ def build_prim_pack(scene: Scene, backend: str, action: Action,
         local_bounds[p, :3] = local[0]
         local_bounds[p, 3:] = local[1]
         matrix = np.asarray(instance.transform, dtype=np.float64)
-        try:
-            inv = np.linalg.inv(matrix)
-        except np.linalg.LinAlgError as error:
-            raise ValueError(
-                f"Instance transform for primitive {type(prim).__name__} at position "
-                f"{_position} is singular and cannot be inverted: {error}") from None
+        inv = invert_instance_transform(matrix, prim, _position)
         inverses[p] = inv.astype(np.float32).reshape(16)
         wmin, wmax = _world_bounds(local[0], local[1], matrix)
         bounds[p, :3] = wmin.astype(np.float32)
         bounds[p, 3:] = wmax.astype(np.float32)
     manifest = ScenePrimManifest(
-        "", specs, "|".join([f"count={count}"] + [spec.source_digest for spec in specs]),
+        "", specs,
+        "|".join([f"count={count}", f"type_map={map_key}"]
+                 + [spec.source_digest for spec in specs]),
         count=count)
     struct_rows: Dict[int, np.ndarray] = {}
     array_rows: Dict[Tuple[int, str], np.ndarray] = {}
@@ -390,9 +409,9 @@ def _refresh_transforms(pack: ScenePrimPack,
         return
     inverses = np.zeros_like(pack.inverses)
     bounds = np.zeros_like(pack.bounds)
-    for p, (_prim, instance, _position, _prim_id, _instance_id) in enumerate(entries):
+    for p, (prim, instance, position, _prim_id, _instance_id) in enumerate(entries):
         matrix = np.asarray(instance.transform, dtype=np.float64)
-        inv = np.linalg.inv(matrix)
+        inv = invert_instance_transform(matrix, prim, position)
         inverses[p] = inv.astype(np.float32).reshape(16)
         lower = pack.local_bounds[p, :3].astype(np.float64)
         upper = pack.local_bounds[p, 3:].astype(np.float64)
@@ -407,5 +426,6 @@ __all__ = [
     "ArrayAttrSpec", "PrimClassSpec", "ScenePrimManifest", "ScenePrimPack",
     "build_prim_pack", "descriptor_field_names", "manifest_with_scene",
     "pack_to_values", "prim_manifest_digest", "prim_parameter_names",
-    "prim_parameter_types", "scene_has_prims", "with_scene_manifest",
+    "prim_parameter_types", "scene_has_prims", "type_map_key",
+    "with_scene_manifest",
 ]

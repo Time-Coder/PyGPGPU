@@ -19,7 +19,7 @@ from .context import Context
 
 class Program(HIPObject):
 
-    def __init__(self, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, compiler:Optional[HipCompiler]=None):
+    def __init__(self, file_name:str="", includes:Optional[List[str]]=None, defines:Optional[Dict[str, object]]=None, options:Optional[BuildOptions]=None, type_checked:bool=False, compiler:Optional[HipCompiler]=None, prepend_code:str=""):
         self._kernels:Dict[str, Kernel] = {}
         # The kernel dict is filled lazily (see _fetch_kernels), and every thread that
         # reaches this program shares it.
@@ -29,6 +29,11 @@ class Program(HIPObject):
             self._compiler:HipCompiler = HipCompiler(file_name, includes, defines, options)
         else:
             self._compiler:HipCompiler = compiler
+        if prepend_code:
+            # Text compiled ahead of the parsed source (a handwritten source's traversal
+            # helper): the compile cache key folds it in, so the augmented unit never
+            # reuses an object the plain source built.
+            self._compiler._prepend_code = prepend_code
 
         ctx = Context.current()
         if ctx is None:

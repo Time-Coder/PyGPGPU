@@ -37,12 +37,14 @@ import numpy as np
 
 from ..driver import CUDA
 from ...graph.plan import GraphConditional, GraphPlan
+from ...graph.scene_binding import _GraphSceneMixin
 from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                creation_initial_value,
                                _fill_scalar, _host_pointer,
                                _matching_cache_entry, _member_arrays_of,
                                _node_arg_dtypes,
                                graph_index_of)
+from ...graph.scene_node import scene_pointers_of
 from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
                          _pad_struct, _make_member_buffer_of)
 from .graph_member_write_back import _MemberWriteBackMixin
@@ -55,7 +57,7 @@ from .graph_coverage import check_call_coverage as _check_call_coverage
 from .graph_gnp import _GraphGnpMixin
 from .graph_binding_update import _fill_node_params
 
-class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
+class GraphExecCUDA(_GraphGnpMixin, _GraphSceneMixin, _ConditionalGraphMixin,
                     _MemberWriteBackMixin):
     """One instantiated CUDA graph, bound to one plan and one device.
 
@@ -136,6 +138,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
         # fill-SetParams-launch section -- the host work a call does before
         # the enqueue returns.
         self._launch_lock: threading.Lock = threading.Lock()
+        self._init_scenes()
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, np.dtype]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -312,9 +315,11 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
         member_arrays: set = _member_arrays_of(node, self._instance)
         expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
             node, self._first_values, self._instance, self._created_by_name)
+        scene_pointers: Dict[str, List[str]] = scene_pointers_of(
+            node, tuple(self._first_values), "cuda", self.context.device)
         entry: object = _matching_cache_entry(kernel, node, self._array_params,
                                               member_arrays, [device_key],
-                                              expected_dtypes)
+                                              expected_dtypes, scene_pointers)
         if entry is not None:
             return entry[0]
         raise RuntimeError(
@@ -371,6 +376,7 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
         context.make_current()
         uploaded: Dict[int, object] = {}
         self._stream: Stream = stream
+        self._reset_scene_round()
         # The receiver's members first: a method-kernel node's struct and
         # member-array buffers are refreshed from THIS call's instance, so
         # the graph reads the receiver the caller passed (two instances
@@ -411,6 +417,9 @@ class GraphExecCUDA(_GraphGnpMixin, _ConditionalGraphMixin,
             CUDA.cuGraphExecKernelNodeSetParams_v2(self._exec, self._nodes[index],
                                                    pointer(binding.params))
         CUDA.cuGraphLaunch(self._exec, stream.id)
+        # The scenes this call reconciled are current as far as this graph is
+        # concerned: their state is adopted now that the launch was enqueued.
+        self._commit_scene_round()
         # The read-back round: every array at least one node WRITES comes home
         # once, behind the launch on the SAME stream -- a completion attached
         # to the stream therefore covers the copies too. A CONDITIONAL body's

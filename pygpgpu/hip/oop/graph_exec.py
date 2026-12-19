@@ -32,6 +32,8 @@ from ...graph.bindings import (_array_extents_from_values, _deferred_workers,
                                _node_arg_dtypes,
                                _scalar_slot, graph_index_of)
 from .graph_base import GraphBuffer
+from ...graph.scene_binding import _GraphSceneMixin
+from .graph_scene import bind_scene_pointer, scene_match_pointers, scene_scalar_source
 from ...cuda.oop.graph_base import ReceiverState, _dispatch_of
 from ..driver import HIP
 from ..driver.hipinfo_sig_graph import hipKernelNodeParams, hipDim3
@@ -54,22 +56,23 @@ class _NodeBinding:
     """
 
     def __init__(self) -> None:
-        self.scalar_order: List[Tuple[str, object, Optional[int]]] = []
-        self.array_order: List[Tuple[str, GraphBuffer]] = []
+        self.scalar_order: List[Tuple[str, object, Optional[object]]] = []
+        self.array_order: List[Tuple[str, Optional[GraphBuffer]]] = []
         # The pointer holder one array parameter's slot owns, by kernel
         # parameter name: `pointers` follows the DEVICE parameter order
         # (`args.items()`), which is not "scalars first, arrays after" --
         # a per-call re-point of an array slot (a gnp argument binds the
         # array's own buffer) needs the holder by NAME, not by offset.
         self.array_pointers: Dict[str, object] = {}
+        self.scene_order: List[Tuple[str, str, int]] = []
+        self.scene_names: Set[str] = set()
         self.pointers: List[object] = []
-        self.params: hipKernelNodeParams = hipKernelNodeParams()
-        self.params.extra = None
+        self.params: hipKernelNodeParams = hipKernelNodeParams()  # (scalars + scene order)        self.params.extra = None
         self.params.sharedMemBytes = 0
         self.param_array: Optional[object] = None
 
 
-class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
+class GraphExecHIP(_GraphGnpMixin, _GraphSceneMixin, _GraphReceiverMixin):
     """One instantiated HIP graph, bound to one plan and one device.
 
     `written_params` is the set of graph parameter indexes at least one node
@@ -132,6 +135,7 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         # executor's state, and two threads calling one graph object
         # interleaved the fill and the SetParams (the G-06 argument mixing).
         self._launch_lock: threading.Lock = threading.Lock()
+        self._init_scenes()
         self._resolve_device_kernels()
         self._array_extents: Dict[int, Tuple[int, object]] = \
             _array_extents_from_values(plan, param_names, first_values)
@@ -241,7 +245,8 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         for name, arg_info in device_kernel.args.items():
             if not arg_info.is_ptr:
                 slot: object = _scalar_slot(arg_info.base_type_str)
-                source_array: Optional[int] = _extent_source(node, name)
+                source_array: Optional[object] = scene_scalar_source(
+                    node, name, tuple(self._first_values)) or _extent_source(node, name)
                 binding.scalar_order.append((name, slot, source_array))
                 holder: object = pointer(slot)
                 binding.pointers.append(holder)
@@ -255,6 +260,9 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                 binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
+            elif bind_scene_pointer(binding, node, name, tuple(self._first_values),
+                                    kernel_params):
+                pass  # a scene-derived pointer: its holder was recorded
             elif name in node.arg_members:
                 # A receiver-member ARRAY argument (`self.table`): the
                 # executor's own graph-lifetime buffer for the member,
@@ -294,9 +302,10 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         member_arrays: set = _member_arrays_of(node, self._instance)
         expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
             node, self._first_values, self._instance, self._created_by_name)
-        entry: object = _matching_cache_entry(kernel, node, self._array_params,
-                                              member_arrays, [device_key],
-                                              expected_dtypes)
+        entry: object = _matching_cache_entry(
+            kernel, node, self._array_params, member_arrays, [device_key],
+            expected_dtypes,
+            scene_match_pointers(node, tuple(self._first_values), self.context.device))
         if entry is not None:
             return entry[0]
         raise RuntimeError(
@@ -315,11 +324,9 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         """The device buffer one node's array argument reads and writes.
 
         A graph parameter's buffer is keyed by its parameter index; a body
-        creation's by its plan name (`node.arg_created`). The two never
-        collide -- a creation name that shadowed a parameter was refused at
-        build -- and a creation's buffer is created ONCE per executor with
-        the plan's frozen size, the same graph-lifetime owner the
-        parameters' buffers are.
+        creation's by its plan name (`node.arg_created`); the two never collide
+        because a creation name shadowing a parameter was refused at build, and a
+        creation's buffer is created ONCE per executor with the frozen plan size.
         """
         created_name: Optional[str] = node.arg_created.get(name)
         if created_name is not None:
@@ -350,6 +357,7 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
         context.make_current()
         uploaded: Dict[int, object] = {}
         self._stream: Stream = stream
+        self._reset_scene_round()
         for state in self._receiver_states.values():
             state.pack(instance)
             state.struct_buffer.buffer.set_data(
@@ -381,6 +389,9 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                     # instance, read fresh per launch -- the same value the
                     # struct pack and the oracle read.
                     _fill_scalar(slot, getattr(instance, node.arg_members[name]))
+                elif isinstance(source_array, tuple) and source_array[0] == "scene":
+                    _fill_scalar(slot, self._scene_scalar(node, name, source_array[1],
+                                                          values, instance))
                 elif isinstance(source_array, tuple) and source_array[0] == "member":
                     # A shape/stride extent of a receiver-member ARRAY: from
                     # the call's instance, the same derivation the plain
@@ -403,6 +414,10 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
             array_base: int = len(binding.scalar_order)
             self_param: str = getattr(node.kernel, "_self_param", "") or ""
             for slot_position, (name, buffer) in enumerate(binding.array_order):
+                if name in binding.scene_names:
+                    kernel_params.append(
+                        cast(binding.pointers[array_base + slot_position], c_void_p))
+                    continue
                 created_name: Optional[str] = node.arg_created.get(name)
                 if created_name is not None:
                     # A body creation: its buffer is the executor's own, no
@@ -444,11 +459,13 @@ class GraphExecHIP(_GraphGnpMixin, _GraphReceiverMixin):
                     self._repoint_gnp(binding, name, graph_index)
                 kernel_params.append(cast(binding.pointers[array_base + slot_position],
                                           c_void_p))
+            self._upload_scene_round(node, binding, values, instance)
             binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)
             binding.params.kernelParams = cast(binding.param_array, POINTER(c_void_p))
             HIP.hipGraphExecKernelNodeSetParams(self._exec, self._nodes[index],
                                                 pointer(binding.params))
         HIP.hipGraphLaunch(self._exec, stream.id)
+        self._commit_scene_round()
         # The read-back round: every array at least one node WRITES comes home
         # once, behind the launch on the SAME stream -- a completion attached
         # to the stream therefore covers the copies too.

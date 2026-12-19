@@ -11,9 +11,12 @@
 # beside the selection they serve.
 from __future__ import annotations
 
-from typing import List, Optional, Set, Tuple
+from typing import List, Optional, Set, Tuple, cast
 
 import numpy as np
+
+from .scene_binding import is_scene as _is_scene
+from ..rt.scene import Scene
 
 
 def _signature_of_instance(instance: object) -> str:
@@ -43,14 +46,23 @@ def _signature_of_instance(instance: object) -> str:
     return ("|receiver:" + "|".join(parts)) if parts else ""
 
 
-def _signature_of(values: Tuple[object, ...]) -> str:
+def _scene_part(value: Scene, backend: str) -> str:
+    """The cache-key part one ``rt.Scene`` graph parameter contributes."""
+    from .scene_binding import scene_signature
+
+    return scene_signature(value, backend)
+
+
+def _signature_of(values: Tuple[object, ...], backend: str = "") -> str:
     """The per-call signature a graph executor is cached against: dtypes and shapes.
 
     Two calls with the same signature share one instantiated graph (values are
     updated per call); a changed dtype or a changed shape instantiates another.
     Scalars enter by their python type, arrays by dtype and shape -- the exact
     parts a graph bakes in (the scalar SLOTS are fixed-width carriers, the
-    buffers are fixed-size device allocations).
+    buffers are fixed-size device allocations). An ``rt.Scene`` enters by what a
+    graph freezes about it (``scene_binding.scene_signature``): its buffer sizes
+    and its primitive layout, never the content a per-call refresh carries.
     """
     parts: List[str] = []
     for value in values:
@@ -62,12 +74,14 @@ def _signature_of(values: Tuple[object, ...]) -> str:
             parts.append("int")
         elif isinstance(value, float):
             parts.append("float")
+        elif _is_scene(value):
+            parts.append(_scene_part(cast(Scene, value), backend))
         else:
             parts.append(type(value).__name__)
     return "|".join(parts)
 
 
-def _signature_of_frozen(values: Tuple[object, ...]) -> str:
+def _signature_of_frozen(values: Tuple[object, ...], backend: str = "") -> str:
     """The signature a FROZEN-arguments executor is cached against.
 
     A backend without per-call argument updates (OpenCL without
@@ -84,6 +98,8 @@ def _signature_of_frozen(values: Tuple[object, ...]) -> str:
             parts.append(f"{value.dtype.str}{value.shape}")
         elif isinstance(value, (bool, int, float, np.integer, np.floating)):
             parts.append(f"{type(value).__name__}={value}")
+        elif _is_scene(value):
+            parts.append(_scene_part(cast(Scene, value), backend))
         else:
             parts.append(type(value).__name__)
     return "|".join(parts)

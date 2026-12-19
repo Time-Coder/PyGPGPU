@@ -152,7 +152,7 @@ def touched_members_of(plan: GraphPlan) -> "List[str]":
     return sorted(names)
 
 
-def written_params_of(plan: GraphPlan) -> set:
+def written_params_of(plan: GraphPlan, skip: Optional[Set[int]] = None) -> set:
     """The graph parameter indexes at least one node WRITES (the read-back set).
 
     The executor copies these arrays home after the launch; the audit's own
@@ -162,14 +162,20 @@ def written_params_of(plan: GraphPlan) -> set:
     nothing travels home to the caller. A CONDITIONAL body's writes count --
     the branch may run on any call, so its arrays come home regardless of
     whether it did.
+
+    ``skip`` names graph parameters that are never written whatever a node's
+    body says -- an ``rt.Scene``, which the conservative escape rule counts as
+    written because a node hands it to ``trace``, and which no kernel can
+    write: its arrays are the traversal's input and nothing reads them home.
     """
     written: set = set()
+    skipped: Set[int] = skip if skip is not None else set()
     for node in _nodes_of(plan):
         _reads: Set[str]
         writes: Set[str]
         _reads, writes = param_io(node.kernel)
         for kernel_param, graph_param in node.arg_params.items():
-            if kernel_param in writes:
+            if kernel_param in writes and graph_param not in skipped:
                 written.add(graph_param)
     return written
 

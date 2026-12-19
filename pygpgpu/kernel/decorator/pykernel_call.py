@@ -328,6 +328,7 @@ class _PykernelCallMixin:
             from ...rt.scene import Scene as _Scene
         except Exception:      # noqa: BLE001 - rt is optional for a plain kernel launch
             _prim_pack = None
+        pending:List[object] = []
         if _prim_pack is not None:
             candidates = list(args)
             if instance is not None:
@@ -336,15 +337,31 @@ class _PykernelCallMixin:
                 if not isinstance(value, _Scene) or not _prim_pack.scene_has_prims(value):
                     continue
                 action = value.reconcile("python", None)
-                previous = value.prim_pack("python", None)
+                previous = value.prim_pack("python", None, self._type_map)
                 if not isinstance(previous, _prim_pack.ScenePrimPack):
                     previous = None
                 pack = _prim_pack.build_prim_pack(
                     value, "python", action, previous, self._type_map)
-                value.set_prim_pack("python", None, pack)
+                value.set_prim_pack("python", None, pack, self._type_map)
                 if action is not _Action.NONE:
+                    pending.append(value)
+        result:object = runner.call(instance, args, global_size, local_size, launch=launch)
+        if pending and launch == "launch" and hasattr(result, "add_done_callback"):
+            def done(future:object) -> None:
+                try:
+                    if getattr(future, "cancelled", lambda: False)() \
+                            or getattr(future, "exception", lambda: None)() is not None:
+                        return
+                except BaseException:  # noqa: BLE001 - a cancelled future has no result
+                    return
+                for value in pending:
                     value.reconciled("python", None)
-        return runner.call(instance, args, global_size, local_size, launch=launch)
+
+            result.add_done_callback(done)
+            return result
+        for value in pending:
+            value.reconciled("python", None)
+        return result
 
 
     @staticmethod

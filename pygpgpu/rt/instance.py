@@ -65,6 +65,21 @@ def _check_id(instance_id: Optional[int]) -> None:
             f"got {instance_id}")
 
 
+def invert_instance_transform(matrix: object, prim: object, position: int) -> np.ndarray:
+    """Invert one primitive instance's transform, or raise the uniform singular error.
+
+    ``position`` is the instance's index in the scene; ``prim`` names the primitive
+    class in the message.  Both the host packing (rebuild and refit) and the oracle use
+    this one spelling so a singular transform fails identically everywhere.
+    """
+    try:
+        return np.linalg.inv(np.asarray(matrix, dtype=np.float64))
+    except np.linalg.LinAlgError as error:
+        raise ValueError(
+            f"Instance transform for primitive {type(prim).__name__} at position "
+            f"{position} is singular and cannot be inverted: {error}") from None
+
+
 class Instance:
     """One placement of a :class:`Triangles`, a custom Prim, or a Prim sequence."""
 
@@ -130,4 +145,4 @@ class Instance:
                 f"transform_version={self._transform_version})")
 
 
-__all__ = ["Instance", "IDENTITY"]
+__all__ = ["Instance", "IDENTITY", "invert_instance_transform"]

@@ -138,3 +138,42 @@ The backend compatibility differences that matter:
 * **OpenCL** remains a named refusal, and the interpreter backend remains the backend-free
   serial oracle. Existing tests for the cross-backend contract live in
   `tests/test_rt_cross_backend.py` (and the backend-specific tests beside them).
+
+## Part 3: graph scenes, handwritten sources, resident geometry (landed 2026-12-19)
+
+### `@graph` node kernels
+
+| backend | a node kernel taking `rt.Scene` | recorded as |
+| --- | --- | --- |
+| CUDA | linear `__global__` kernel (OptiX `optixLaunch` is not graph-capturable) | `GraphNode.rt_path = "linear"`, `optix_reason` |
+| HIP | HIP RT scene; the handle is a flattened scalar filled per call | `rt_path = "hiprt"` |
+| python | the oracle launches the same body serially | — |
+| OpenCL | refused by name (`NotImplementedError`) | — |
+| Metal | refused by its graph executor's reason (positional binding has no scene route) | — |
+
+The executor flattens the scene per call through the plain launch's
+`flatten_scene_arguments`, binds scene-derived pointers to graph-lifetime buffers (or a
+resident `gnp` array's own buffer), fills scene scalars (count, HIP handle, pack pointers),
+and commits reconciled scene state after the launch is enqueued. The executor cache key
+carries the scene signature (triangle/primitive counts, primitive classes and callback
+digests); the layout match receives the scene's pointer list from its manifest so a
+different primitive pack never matches a compiled entry. The audit treats the scene as
+read-only.
+
+### Handwritten `kernel_import` sources
+
+The source declares the flattened scene names and calls the helper; the wrapper expands
+one `rt.Scene` argument on the host and the stub says `scene: Scene`. The helper text is
+prepended to the compiled `clean_code` and folded into the compile key. Triangles only;
+custom `rt.Prim` scenes are refused at the call boundary; OpenCL refused by name; Metal
+compiles through `metal_trace_source` (hardware-unverified). See `rt/handwritten.py`.
+
+### Resident `gnp` geometry
+
+`rt/device_geometry.py` answers when a scene's triangles ARE a resident device buffer (one
+identity triangle instance, adopted contiguous float32 `gnp` vertices current on the
+target `(backend, device)`). HIP RT builds on the array's buffer; OptiX adopts it
+(`pygpgpu_optix_create_scenes_adopt`); the oracle and the host flatten read the newest
+bytes through `as_host_array`; a host/device edit, a transform edit, an indexed geometry
+or a non-contiguous array falls back and triggers the ordinary rebuild/refit. CUDA's
+linear traversal uses the ordinary launch path.

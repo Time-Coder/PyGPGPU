@@ -131,7 +131,7 @@ class Program:
     def __init__(self, file_name:str, includes:Optional[List[str]]=None,
                  defines:Optional[Dict[str, str]]=None, type_checked:bool=False,
                  device:object=None, options:Optional[CompileOptions]=None,
-                 **build_options:object)->None:
+                 prepend_code:str="", **build_options:object)->None:
         # The parser reads the signature the launch binds arguments to; it runs
         # before the compile so a source the scanner cannot read is refused with
         # the scanner's own message rather than the compiler's.
@@ -157,7 +157,12 @@ class Program:
         self._context:"Context" = context
         self._device:"Device" = context.device
 
-        library_id:int = self._load(self._parser.clean_code, self.compile_options)
+        # `prepend_code` is text compiled ahead of the parsed source (a handwritten
+        # source's traversal helper): it is part of the source the digest is taken over,
+        # so an augmented unit never reuses the library the plain source built.
+        source:str = prepend_code + self._parser.clean_code if prepend_code \
+            else self._parser.clean_code
+        library_id:int = self._load(source, self.compile_options)
         if not library_id:
             raise RuntimeError(f"Metal could not compile {file_name}")
         self._library_id:int = library_id

@@ -29,6 +29,10 @@ class HipCompiler:
                  defines:Optional[Dict[str, object]]=None, options:object=None,
                  program_parser:Optional[ProgramParser]=None):
         self._objects:Dict[str, bytes] = {}   # (md5, arch) -> code object bytes
+        # Text compiled ahead of the parsed source (a handwritten source's traversal
+        # helper). The compile cache key folds it in, so the same source file compiled
+        # with and without the helper never share an object; empty by default.
+        self._prepend_code:str = ""
 
         if program_parser is None:
             self._program_parser:ProgramParser = ProgramParser()
@@ -108,28 +112,38 @@ class HipCompiler:
                 return candidate
         return "clang.exe"
 
+    @property
+    def md5(self)->str:
+        """The parser's content key, with the prepended code folded in when there is any."""
+        base:str = self._program_parser.md5
+        if not self._prepend_code:
+            return base
+        import hashlib
+
+        return hashlib.md5((base + self._prepend_code).encode("utf-8")).hexdigest()[:16]
+
     # ---------- compilation ----------
 
     def code_object(self, device:object)->bytes:
         """Compile for the device architecture (gfx1036 etc.) and return code object bytes hipModuleLoadData can load directly."""
         arch:str = device.arch
         parser:ProgramParser = self._program_parser
-        key:str = f"{parser.md5}|{arch}"
+        key:str = f"{self.md5}|{arch}"
         cached = self._objects.get(key)
         if cached is not None:
             return cached
 
         cache_dir:str = os.path.join(parser.cache_folder, device.unique_key)
         os.makedirs(cache_dir, exist_ok=True)
-        clean_path:str = os.path.join(cache_dir, f"{parser.base_name}_{parser.md5}_clean.hip")
-        obj_path:str = os.path.join(cache_dir, f"{parser.base_name}_{parser.md5}_{arch}.o")
+        clean_path:str = os.path.join(cache_dir, f"{parser.base_name}_{self.md5}_clean.hip")
+        obj_path:str = os.path.join(cache_dir, f"{parser.base_name}_{self.md5}_{arch}.o")
 
         # `<cmath>` is here for the math functions the device code calls. HIP's own
         # device header declares only a part of them (the fast intrinsics, the error
         # function, the Bessel functions); the rest -- `fminf`, `fmaxf`, `fmaf`,
         # `copysignf`, `remainderf`, `nextafterf`, `ldexpf`, `powf` -- are the C++
         # standard library's, and a device source that calls one needs this header.
-        uses_hiprt:bool = "hiprt" in parser.clean_code
+        uses_hiprt:bool = "hiprt" in self._source_text()
         prefix:str = "#include <hip/hip_runtime.h>\n#include <cmath>\n"
         if uses_hiprt:
             # HIP RT's traversal templates come from this header; the linker needs the two
@@ -156,7 +170,7 @@ class HipCompiler:
                        "    if (!fn) return false;\n"
                        "    return fn(data, ray, payload, hit);\n"
                        "}\n")
-        clean_code:str = (prefix + 'extern "C" {\n#line 1\n' + parser.clean_code + "\n}")
+        clean_code:str = (prefix + 'extern "C" {\n#line 1\n' + self._source_text() + "\n}")
         existing:Optional[str] = None
         if os.path.isfile(clean_path):
             with open(clean_path, "r", encoding="utf-8") as file:
@@ -276,9 +290,15 @@ class HipCompiler:
     def n_options(self)->int:
         return self._program_parser.n_options
 
+    def _source_text(self)->str:
+        """The code the compiler reads: ``_prepend_code`` (when any) and the parsed text."""
+        if not self._prepend_code:
+            return self._program_parser.clean_code
+        return self._prepend_code + self._program_parser.clean_code
+
     @property
     def clean_code(self)->str:
-        return self._program_parser.clean_code
+        return self._source_text()
 
     @property
     def line_map(self):

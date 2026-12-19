@@ -26,6 +26,7 @@ from ..driver.cuinfo_sig_graph import CUDA_KERNEL_NODE_PARAMS, CUgraphNodeParams
 from ...graph.plan import GraphConditional
 from ...graph.bindings import (_extent_source,
                                _scalar_slot)
+from ...graph.scene_binding import scene_device_name_of
 from .cond_set import _cond_set_function
 from .graph_base import (GraphBuffer, ReceiverState, _NodeBinding,
                          _dispatch_of)
@@ -180,7 +181,13 @@ class _ConditionalGraphMixin:
         for name, arg_info in device_kernel.args.items():
             if not arg_info.is_ptr:
                 slot: object = _scalar_slot(arg_info.base_type_str)
-                source_array: Optional[object] = _extent_source(node, name)
+                # A scene-derived scalar (the triangle count, a handle, a pack
+                # pointer) fills from the node scene's flattening this call.
+                scene_param: Optional[str] = scene_device_name_of(
+                    name, node, tuple(self._first_values))
+                source_array: Optional[object] = (
+                    ("scene", scene_param) if scene_param is not None
+                    else _extent_source(node, name))
                 binding.scalar_order.append((name, slot, source_array))
                 holder: object = pointer(slot)
                 binding.pointers.append(holder)
@@ -206,6 +213,22 @@ class _ConditionalGraphMixin:
                 binding.array_pointers[name] = holder
                 binding.pointers.append(holder)
                 kernel_params.append(cast(holder, c_void_p))
+            elif scene_device_name_of(name, node, tuple(self._first_values)) is not None:
+                # A scene-derived pointer (a triangle array, a pack array): a
+                # holder of its own, re-pointed at this call's bytes before
+                # every launch -- the flattened array is never a graph
+                # parameter the upload round knows.
+                scene_param = scene_device_name_of(name, node, tuple(self._first_values))
+                holder = pointer(c_void_p(0))
+                binding.array_pointers[name] = holder
+                binding.pointers.append(holder)
+                kernel_params.append(cast(holder, c_void_p))
+                binding.scene_order.append((name, scene_param,
+                                            node.arg_params[scene_param]))
+                binding.scene_names.add(name)
+                # Listed in `array_order` too, with no buffer of its own: the
+                # per-call fill skips a scene name there and uploads it below.
+                binding.array_order.append((name, None))
             elif name in node.arg_members:
                 # A receiver-member ARRAY argument (`self.table`): the
                 # executor's own graph-lifetime buffer for the member,

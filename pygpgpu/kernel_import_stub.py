@@ -51,6 +51,10 @@ def _annotation_for(type_str:str, backend:str)->str:
 
     tables:Dict[str, object] = _scalar_tables(backend)
     stripped:str = type_str.strip()
+    if stripped == "rt.Scene":
+        # A normalized scene declaration: the readable parameter the stub publishes
+        # stands for the scene's flattened device parameters.
+        return "Scene"
     pointer:bool = stripped.endswith("*")
     base:str = (stripped[:-1].strip() if pointer else stripped).strip()
 
@@ -84,10 +88,13 @@ def _distinct_parameter_lists(
     lists:List[List[Tuple[str, str]]] = []
     normalized_lists:List[Tuple[Tuple[str, str], ...]] = []
     notes:List[str] = []
+    from .kernel_import.rt_scene import readable_signature
     for backend, signature in declarations.items():
-        parameters:List[Tuple[str, str]] = list(signature)
+        parameters:List[Tuple[str, str]] = list(
+            readable_signature(backend, signature))
         # Compare normalized spellings: OpenCL's `__global const float*` and CUDA's
-        # `const float*` are one parameter list, not two overloads.
+        # `const float*` are one parameter list, not two overloads; a scene's
+        # flattened parameters read as the one `scene: Scene` a caller passes.
         normalized:Tuple[Tuple[str, str], ...] = normalized_signature(parameters)
         for index, existing in enumerate(normalized_lists):
             if existing == normalized:
@@ -129,6 +136,16 @@ def generate_pyi_for(sources:Dict[str, str], backends:Dict[str, object],
     pyi_file_name:str = first_source.rsplit(".", 1)[0] + ".pyi"
 
     content:str = _STUB_HEADER
+    from .kernel_import.rt_scene import readable_signature as _readable
+
+    has_scene:bool = False
+    for declared_by_backend in (wrapper.declarations() for wrapper in kernels.values()):
+        for backend, declared_signature in declared_by_backend.items():
+            if any(type_str == "rt.Scene"
+                   for _name, type_str in _readable(backend, declared_signature)):
+                has_scene = True
+    if has_scene:
+        content += "from pygpgpu.rt import Scene\n"
 
     # Structures, from the first backend that declares each one.
     seen_structs:set = set()

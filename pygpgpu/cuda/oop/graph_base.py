@@ -253,13 +253,20 @@ class _NodeBinding:
 
     def __init__(self) -> None:
         self.scalar_order: List[Tuple[str, object, Optional[object]]] = []
-        self.array_order: List[Tuple[str, GraphBuffer]] = []
+        # `(name, buffer)` per non-scalar pointer parameter; a scene-derived
+        # pointer is listed with None (its bytes are uploaded per call).
+        self.array_order: List[Tuple[str, Optional[GraphBuffer]]] = []
         # The pointer holder one array parameter's slot owns, by kernel
         # parameter name: `pointers` follows the DEVICE parameter order
         # (`args.items()`), which is not "scalars first, arrays after" --
         # a per-call re-point of an array slot (a gnp argument binds the
         # array's own buffer) needs the holder by NAME, not by offset.
         self.array_pointers: Dict[str, object] = {}
+        # The pointer parameters derived from a node SCENE parameter, as
+        # (device name, kernel scene parameter, graph parameter index): their
+        # bytes are re-flattened and uploaded every call.
+        self.scene_order: List[Tuple[str, str, int]] = []
+        self.scene_names: Set[str] = set()
         # A method-kernel node's receiver facts (None for a plain kernel
         # node): the state the per-call launch packs the instance's members
         # through, and the member parameters the launch uploads.

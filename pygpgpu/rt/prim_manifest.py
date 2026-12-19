@@ -84,17 +84,18 @@ class ScenePrimManifest:
 
 
 class ScenePrimPack:
-    """The packed per-primitive host data cached per scene/(backend, device)."""
+    """The packed per-primitive host data cached per scene/(backend, device, type map)."""
 
     __slots__ = (
-        "manifest", "signature", "entries", "count", "class_ids", "inst_ids",
-        "prim_ids", "inverses", "bounds", "local_bounds", "struct_rows",
+        "manifest", "signature", "type_map_key", "entries", "count", "class_ids",
+        "inst_ids", "prim_ids", "inverses", "bounds", "local_bounds", "struct_rows",
         "array_rows",
     )
 
     def __init__(self) -> None:
         self.manifest: Optional[ScenePrimManifest] = None
         self.signature: str = ""
+        self.type_map_key: str = ""
         self.entries: List[Tuple[PrimLike, Instance, int, int, int]] = []
         self.count: int = 0
         self.class_ids: np.ndarray = np.zeros(0, np.uint32)

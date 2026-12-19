@@ -177,6 +177,10 @@ def _bind(library: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,          # custom primitive class count per scene
         ctypes.c_uint32,          # sum of custom primitive class counts
     ]
+    library.pygpgpu_optix_create_scenes_adopt.restype = ctypes.c_void_p
+    library.pygpgpu_optix_create_scenes_adopt.argtypes = (
+        library.pygpgpu_optix_create_scenes.argtypes
+        + [ctypes.POINTER(ctypes.c_uint64)])   # adopted vertex buffer per scene (0 = upload)
     library.pygpgpu_optix_custom_traversable_at.restype = ctypes.c_uint64
     library.pygpgpu_optix_custom_traversable_at.argtypes = [
         ctypes.c_void_p, ctypes.c_uint32]

@@ -24,9 +24,18 @@ from types import FunctionType
 from typing import Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 from ..kernel import PyKernel
+from ..kernel.builtin_registry import builtin_name_of
+from ..kernel.device_builtins.rt import TRACE_BUILTINS
 from ..kernel.translator.dispatch_domain import _dispatch_indexes, _parameter_names_of
 from ..kernel.translator.source_text import parse_kernel_body
 from ..kernel.translator.walk import _BUILTIN_NAMES, _UNRESOLVED, _declared_scope_names
+
+
+#: The refusal a traversal call spelled in a graph BODY gets (never a node kernel).
+_TRACE_IN_A_GRAPH_BODY = (
+    "a graph body cannot call '{name}' itself: ray traversal runs inside a node "
+    "kernel -- write a @kernel whose body calls trace(scene, ...) with the rt.Scene "
+    "as a parameter, and launch that kernel from the graph body")
 
 
 class KernelVetMixin:
@@ -57,6 +66,10 @@ class KernelVetMixin:
                              f"graph launch has no host region of its own)")
             self._refuse(node, f"'{name}' is not defined")
         if not isinstance(value, PyKernel):
+            if builtin_name_of(value) in TRACE_BUILTINS:
+                # `trace` / `trace_any` named directly: traversal is device work
+                # inside a node kernel, and a graph body only launches kernels.
+                self._refuse(node, _TRACE_IN_A_GRAPH_BODY.format(name=name))
             self._refuse(node,
                          f"'{name}' is not a @kernel function: a graph body may only "
                          f"call kernels")
@@ -267,6 +280,25 @@ class KernelVetMixin:
 
     def _refuse_at(self, node: ast.AST, func: Callable, message: str) -> NoReturn:
         raise NotImplementedError  # BodyBuilder's own; declared for `self.`
+
+
+def _trace_call_name(call: ast.AST, func: Optional[FunctionType] = None) -> Optional[str]:
+    """The spelling of a ``trace`` / ``trace_any`` call, or None for any other node.
+
+    Recognized by what the callee names: an attribute whose name is a traversal
+    builtin (``scene.trace(...)``, ``rt.trace_any(...)``) or a bare name that
+    resolves to the builtin object in ``func``'s scope -- the registry's own
+    rule, so a user's ``def trace`` stays an ordinary name.
+    """
+    if not isinstance(call, ast.Call):
+        return None
+    callee: ast.expr = call.func
+    if isinstance(callee, ast.Attribute) and callee.attr in TRACE_BUILTINS:
+        return callee.attr
+    if isinstance(callee, ast.Name) and func is not None \
+            and builtin_name_of(_lookup_name(func, callee.id)) in TRACE_BUILTINS:
+        return callee.id
+    return None
 
 
 def _is_inert_statement(statement: ast.stmt) -> bool:

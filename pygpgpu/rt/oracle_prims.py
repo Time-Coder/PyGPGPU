@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 import numpy as np
 
 from .hit import Ray
+from .instance import invert_instance_transform
 from .prim import read_prim_hit
 from .scene import Scene
 
@@ -66,12 +67,7 @@ def nearest_prim(scene: Scene, origin: object, direction: object,
         if not prims:
             continue
         matrix = np.asarray(instance.transform, dtype=np.float64)
-        try:
-            inverse = np.linalg.inv(matrix)
-        except np.linalg.LinAlgError as error:
-            raise ValueError(
-                f"Instance transform at position {position} is singular and cannot be "
-                f"inverted: {error}") from None
+        inverse = invert_instance_transform(matrix, prims[0], position)
         instance_id = instance.resolved_id(position)
         for prim_id, prim in enumerate(prims):
             ray, scale = _local_ray(inverse, o, d, float(tmin), float(tmax))
@@ -100,10 +96,7 @@ def any_hit_prim(scene: Scene, origin: object, direction: object,
         if not prims:
             continue
         matrix = np.asarray(instance.transform, dtype=np.float64)
-        try:
-            inverse = np.linalg.inv(matrix)
-        except np.linalg.LinAlgError:
-            continue
+        inverse = invert_instance_transform(matrix, prims[0], position)
         for prim in prims:
             ray, _scale = _local_ray(inverse, o, d, float(tmin), float(tmax))
             if bool(prim.any_hit(ray)):

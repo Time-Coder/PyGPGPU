@@ -12,7 +12,6 @@
 # call) read them, so an already-compiled node cannot lose the check.
 from __future__ import annotations
 
-import inspect
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -22,6 +21,9 @@ from ..utils import detect_work_size
 from .bindings import _member_arrays_of, _matching_cache_entry, _node_arg_dtypes
 from .coverage import _node_coverage, _node_domain
 from .plan import CreatedBuffer, GraphConditional, GraphNode, GraphPlan
+from .scene_binding import scene_dtypes, scene_params_of
+from .scene_node import (GRAPH_NODE_OPTIX_REASON, node_positional_values,
+                         refuse_and_name_scene_node)
 from .vet import _positional_params
 
 
@@ -161,39 +163,21 @@ class _WarmupMixin:
             expected_dtypes: Dict[str, np.dtype] = _node_arg_dtypes(
                 node, bound, instance, created_by_name)
             # The node's own positional arguments, in the kernel's declaration
-            # order: a mapped graph parameter takes the call's value, a
-            # build-time scalar the plan snapshotted, an omitted scalar its
-            # default (an array default was refused at build). The values are
-            # what the TYPES are read from -- nothing is launched -- so the
-            # caller's arrays pass unchanged. A method kernel's receiver
-            # param is absent from that list (the binder skipped it); the
-            # INSTANCE supplies it instead -- the same first call's receiver
-            # the executor's buffers are sized from. BOTH branches build
-            # them: the prepare compiles with them, and the node's warm
+            # order (`scene_node.node_positional_values` names the sources). The
+            # values are what the TYPES are read from -- nothing is launched --
+            # so the caller's arrays and scenes pass unchanged. BOTH branches
+            # build them: the prepare compiles with them, and the node's warm
             # values (below) record them either way.
-            signature_parameters = inspect.signature(kernel.raw_func).parameters
-            values: List[object] = []
-            for name in _positional_params(kernel.raw_func):
-                if name == kernel._self_param:
-                    continue
-                if name in node.arg_params:
-                    values.append(bound[node.arg_params[name]])
-                elif name in node.arg_members:
-                    # A receiver member (`self.factor`): the same value the
-                    # per-call fill reads -- the instance's, at this first
-                    # call.
-                    values.append(getattr(instance, node.arg_members[name]))
-                elif name in node.arg_created:
-                    # A body creation: a fresh numpy array of the plan's
-                    # frozen shape, whose dtype is the one the node's
-                    # signature carries.
-                    created: CreatedBuffer = _created_by_name(
-                        plan, node.arg_created[name])
-                    values.append(np.zeros(created.shape, dtype=created.dtype))
-                elif name in node.arg_consts:
-                    values.append(node.arg_consts[name])
-                else:
-                    values.append(signature_parameters[name].default)
+            values: List[object] = node_positional_values(node, bound, instance, plan)
+            # A node taking an rt.Scene: its flattened pointer parameters, read
+            # from the scene's manifest this call, join the layout match, and
+            # its triangle arrays' dtypes the dtype check. The backends without
+            # a traversal refuse the node here, by name.
+            scenes: Dict[str, int] = scene_params_of(node, tuple(bound))
+            scene_pointers: Dict[str, List[str]] = refuse_and_name_scene_node(
+                backend, node, scenes, tuple(bound), device_keys)
+            for scene_param in scenes:
+                expected_dtypes.update(scene_dtypes(scene_param))  # ty: ignore[no-matching-overload]
             # The warm values travel with the node on BOTH branches: a body
             # creation's extent reads the fresh array the warm-up built (its
             # shape IS the plan's frozen shape) through `_warm_creation_value`
@@ -213,7 +197,7 @@ class _WarmupMixin:
             # then wrote only part of it and returned (G-04's other half).
             entry: object = _matching_cache_entry(
                 kernel, node, array_params, member_arrays, device_keys,
-                expected_dtypes)
+                expected_dtypes, scene_pointers)
             if entry is None:
                 # One prepare, no launch: `plan.entry` lands in the kernel's
                 # `_cache` at the end of the prepare phase
@@ -230,7 +214,15 @@ class _WarmupMixin:
                                        backend, device_sel, None, None, "call")
                 entry = _matching_cache_entry(
                     kernel, node, array_params, member_arrays, device_keys,
-                    expected_dtypes)
+                    expected_dtypes, scene_pointers)
+            if scenes:
+                # WHICH traversal the node runs. A graph node is an ordinary
+                # kernel launch inside the backend's graph, so on CUDA it is
+                # the compiled `__global__` kernel -- the linear traversal --
+                # never the OptiX raygen program the same cache entry may also
+                # carry (`optixLaunch` cannot be captured by a CUDA graph).
+                node.rt_path = "hiprt" if backend == "hip" else "linear"
+                node.optix_reason = GRAPH_NODE_OPTIX_REASON if backend == "cuda" else ""
             if entry is not None:
                 # The coverage facts the entry records (its launch dimensions
                 # and the parameter-name table): the per-call invoke re-runs
@@ -246,7 +238,10 @@ class _WarmupMixin:
                 # hand, and the resolution is frozen per node: a stated
                 # bracket never re-derives, and a derived one is baked into
                 # the executor this warm-up precedes.
-                resolve_auto_work_sizes(node, tuple(values), instance)
+                # `bound`, not the node's positional values: the mapping in
+                # `arg_params` indexes the GRAPH's parameters, and
+                # `coverage.self_value_of` reads through it.
+                resolve_auto_work_sizes(node, tuple(bound), instance)
         # The coverage check runs for EVERY node with a STATED bracket, skip
         # or warm: a bracket smaller than the loop's domain leaves part of the
         # domain unwritten, which the plain launch refuses with its own check

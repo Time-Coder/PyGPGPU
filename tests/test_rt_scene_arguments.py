@@ -10,7 +10,9 @@ import numpy as np
 
 import pygpgpu.numpy as gnp
 from pygpgpu import kernel, rt
-from pygpgpu.kernel.decorator.rt_scene import flatten_scene_arguments, flattened_arrays
+from pygpgpu.kernel.decorator.rt_scene import (
+    commit_scene_states, flatten_scene_arguments, flattened_arrays,
+)
 
 
 def _scene(*, count: int = 1) -> rt.Scene:
@@ -101,8 +103,21 @@ def test_the_reconciliation_runs_once_per_launch():
     def kernel_body(out, scene):
         pass
 
-    flatten_scene_arguments(kernel_body, "", [np.zeros(1, np.float32), scene], "cuda", None)
+    pending = []
+    flatten_scene_arguments(
+        kernel_body, "", [np.zeros(1, np.float32), scene], "cuda", None,
+        pending_sink=pending)
+    assert len(pending) == 1
+    # Flattening records the work but does not adopt the state before the launch succeeds.
+    assert scene.reconcile("cuda", None) is rt.Action.REBUILD
+    commit_scene_states(pending)
+    assert pending == []
     assert scene.reconcile("cuda", None) is rt.Action.NONE
+    later = []
+    flatten_scene_arguments(
+        kernel_body, "", [np.zeros(1, np.float32), scene], "cuda", None,
+        pending_sink=later)
+    assert later == []
 
 
 # ---------- the device side ----------

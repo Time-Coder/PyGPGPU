@@ -19,6 +19,7 @@ from ..kernel.decorator.devices import DefaultDeviceEntries, _graph_target
 from .audit import _member_touches_of, written_members_of, written_params_of
 from .bindings import const_slot_value
 from .plan import GraphPlan
+from .scene_binding import is_scene as _scene_is
 from .selection import (_graph_device_index, _opencl_flat_devices,
                         _opencl_graph_device_index, _signature_of,
                         _signature_of_frozen, _signature_of_instance)
@@ -54,6 +55,7 @@ class _DevicePathMixin:
     _default_devices: Optional[DefaultDeviceEntries]
     _plan: Optional[GraphPlan]
     _array_flags: Optional[List[bool]]
+    _scene_flags: Optional[List[bool]]
     _executors: Dict[str, object]
     _is_method: bool
     raw_func: FunctionType
@@ -83,12 +85,13 @@ class _DevicePathMixin:
             # VALUES are baked into the recording, so the cache key carries
             # them (see _signature_of_frozen) -- and the receiver members a
             # call site passed, whose values bake the same way.
-            key: str = (f"{backend}|{device}|{_signature_of_frozen(bound)}"
+            key: str = (f"{backend}|{device}|{_signature_of_frozen(bound, backend)}"
                         f"{receiver_signature}"
                         f"{self._frozen_member_signature(plan, instance)}"
                         f"{self._frozen_const_signature(plan)}")
         else:
-            key: str = f"{backend}|{device}|{_signature_of(bound)}{receiver_signature}"
+            key: str = (f"{backend}|{device}|{_signature_of(bound, backend)}"
+                        f"{receiver_signature}")
         executor: object = self._executors.get(key)
         if executor is None:
             if backend not in ("cuda", "hip", "opencl", "metal"):
@@ -103,6 +106,9 @@ class _DevicePathMixin:
             else:
                 device_keys = [context.device.name]  # ty: ignore[unresolved-attribute]
             self._warm_kernels(plan, bound, backend, device_keys, instance)  # ty: ignore[unresolved-attribute]
+            # A scene is never read back: its arrays are the traversal's input
+            # (see `written_params_of`).
+            written: set = written_params_of(plan, self._scene_param_set())
             # One import and one construction per branch: the executor and its
             # context are the branch's OWN classes (a shared scope would make
             # both names unions, and every cross pairing a type error). The
@@ -114,7 +120,7 @@ class _DevicePathMixin:
                 from ..cuda.oop.context import Context as _CudaContext
                 executor = GraphExecCUDA(plan, cast(_CudaContext, context),
                                          self._params, bound,
-                                         written_params_of(plan),
+                                         written,
                                          self._array_param_set(), instance)
                 executor.set_written_members(written_members_of(plan))
             elif backend == "hip":
@@ -122,7 +128,7 @@ class _DevicePathMixin:
                 from ..hip.oop.context import Context as _HipContext
                 executor = GraphExecHIP(plan, cast(_HipContext, context),
                                         self._params, bound,
-                                        written_params_of(plan),
+                                        written,
                                         self._array_param_set(), instance)
                 executor.set_written_members(written_members_of(plan))
             elif backend == "metal":
@@ -145,7 +151,7 @@ class _DevicePathMixin:
                 from ..opencl.oop.context import Context as _OpenCLContext
                 executor = GraphExecOpenCL(plan, cast(_OpenCLContext, context),
                                            self._params, bound,
-                                           written_params_of(plan),
+                                           written,
                                            self._array_param_set(), instance,
                                            written_members_of(plan))
             self._executors[key] = executor
@@ -154,6 +160,15 @@ class _DevicePathMixin:
     def _array_param_set(self) -> set:
         """The graph parameter indexes that carry ARRAYS (from the first call's flags)."""
         return _array_param_set_of(self._array_flags)
+
+    def _scene_param_set(self) -> set:
+        """The graph parameter indexes that carry an ``rt.Scene`` (the first call's fact).
+
+        A scene is the one object argument a node may take: the launch flattens it
+        into the traversal's own device parameters, so the plan's node mapping still
+        names it as ONE kernel parameter, and no node ever writes it.
+        """
+        return {index for index, flag in enumerate(self._scene_flags or []) if flag}
 
     @staticmethod
     def _vet_object_arguments(plan: GraphPlan, bound: Tuple[object, ...],
@@ -170,7 +185,10 @@ class _DevicePathMixin:
 
         A scalar (python or numpy) and an array (numpy or gnp) are the two
         kinds every executor binds; anything else an object makes of the
-        value is refused here.
+        value is refused here. An ``rt.Scene`` is the one object allowed: a
+        node kernel takes it as its traversal input, and the launch flattens
+        it into the device parameters the compiled kernel declares
+        (`graph/scene_binding.py`).
         """
         for node in _all_kernel_nodes(plan):
             for kernel_param, graph_index in node.arg_params.items():
@@ -178,6 +196,8 @@ class _DevicePathMixin:
                 if isinstance(value, np.ndarray):
                     continue
                 if isinstance(value, (bool, int, float, complex, np.generic)):
+                    continue
+                if _scene_is(value):
                     continue
                 raise ValueError(
                     f"the graph parameter '{param_names[graph_index]}' feeds "
@@ -282,6 +302,9 @@ class _DevicePathMixin:
                         f"an image argument cannot travel through a graph yet: "
                         f"'{self._name}' takes one")
             self._array_flags = [isinstance(value, np.ndarray) for value in bound]
+            # Which parameters are scenes: never read back, and flattened per
+            # node by the executors rather than bound as one value.
+            self._scene_flags = [_scene_is(value) for value in bound]
             receiver_name: Optional[str] = None
             receiver_owner: Optional[object] = None
             if self._is_method and instance is not None:

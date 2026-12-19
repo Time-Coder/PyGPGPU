@@ -32,11 +32,32 @@ class NVRTCProgram(CUObject):
 
         CUObject.__init__(self, nvrtcProgram(0))
 
+    #: Added text -- a generated traversal helper a handwritten source calls -- compiled
+    #: before the parsed code. The binary cache key folds it in (see `md5`), so a source
+    #: and its augmentation never share a cached binary, and an empty augmentation
+    #: leaves the key exactly as it was.
+    _prepend_code:str = ""
+
+    def _source_text(self)->str:
+        """The code the compiler reads: ``_prepend_code`` (when any) and the parsed text."""
+        if not self._prepend_code:
+            return self._program_parser.clean_code
+        return self._prepend_code + self._program_parser.clean_code
+
+    @property
+    def md5(self)->str:
+        """The parser's content key, with the prepended code folded in when there is any."""
+        base:str = self._program_parser.md5
+        if not self._prepend_code:
+            return base
+        from ...utils import md5sums
+        return md5sums(base + self._prepend_code)
+
     def _create_with_source(self)->nvrtcProgram:
         program_id = nvrtcProgram(0)
         ptr_program_id = pointer(program_id)
-        # NVRTC compiles as C++; extern "C" stops kernel names being mangled; #line 1 keeps error line numbers mapped
-        source_text:str = 'extern "C" {\n#line 1\n' + self._program_parser.clean_code + "\n}"
+        # NVRTC compiles as C++; extern "C" stops kernel names being mangled; #line 1 keeps error line numbers mapped.
+        source_text:str = 'extern "C" {\n#line 1\n' + self._source_text() + "\n}"
         source = c_char_p(source_text.encode("utf-8") + b"\0")
         name = c_char_p(b"<kernel>")
         NVRTC.nvrtcCreateProgram(ptr_program_id, source, name, 0, None, None)
@@ -102,10 +123,10 @@ class NVRTCProgram(CUObject):
                     raise CompileError(error_message)
     
     def _cubin_file_name(self, device:Device)->str:
-        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self._program_parser.md5}.cubin"
+        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self.md5}.cubin"
     
     def _ptx_file_name(self, device:Device)->str:
-        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self._program_parser.md5}.ptx"
+        return f"{self._program_parser.cache_folder}/{device.unique_key}/{self._program_parser.base_name}_{self.md5}.ptx"
 
     def _save_cubin(self, device:Device)->None:
         save_bin(self._cubin[device], self._cubin_file_name(device))
@@ -231,7 +252,7 @@ class NVRTCProgram(CUObject):
     
     @property
     def clean_code(self)->str:
-        return self._program_parser.clean_code
+        return self._source_text()
 
     @property
     def line_map(self)->Dict[int, str]:

@@ -19,8 +19,9 @@ from types import FunctionType
 from typing import Dict, List, NoReturn, Optional, Tuple
 
 from ..kernel import PyKernel
+from ..kernel.device_builtins.rt import TRACE_BUILTINS
 from .subgraph import SubgraphExpander
-from .vet import _lookup_name
+from .vet import _TRACE_IN_A_GRAPH_BODY, _lookup_name
 
 
 class GraphBodySelectorWarning(Warning):
@@ -114,6 +115,11 @@ class _CalleeResolveMixin:
         target: ast.expr = func
         if isinstance(target, ast.Attribute):
             if target.attr != "launch":
+                if target.attr in TRACE_BUILTINS:
+                    # `scene.trace(...)` / `rt.trace(...)`: the method spelling
+                    # of the traversal builtins, refused like the bare name is.
+                    self._refuse(func, _TRACE_IN_A_GRAPH_BODY.format(
+                        name=_dotted_name(target)))
                 # The attribute spelling names its own cause: an attribute of
                 # a KERNEL has no `.foo` to call (the existing message), and
                 # an attribute of anything else (a module -- the route a

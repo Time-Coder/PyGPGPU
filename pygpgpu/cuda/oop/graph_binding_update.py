@@ -51,6 +51,10 @@ def _fill_node_params(executor: "_GraphGnpMixin", binding: _NodeBinding,
             # read fresh per launch -- the same value the struct pack and
             # the oracle read.
             _fill_scalar(slot, getattr(instance, node.arg_members[name]))
+        elif isinstance(source_array, tuple) and source_array[0] == "scene":
+            # A scene-derived scalar: the node's scene, flattened THIS call.
+            _fill_scalar(slot, executor._scene_scalar(
+                node, name, source_array[1], values, instance))  # ty: ignore[unresolved-attribute]
         elif isinstance(source_array, tuple) and source_array[0] == "member":
             # A shape/stride extent of a receiver-member ARRAY: from the
             # call's instance, the same derivation the plain path bakes
@@ -70,6 +74,9 @@ def _fill_node_params(executor: "_GraphGnpMixin", binding: _NodeBinding,
             _fill_scalar(slot, _extent_of(name, array_value))
     self_param: str = getattr(node.kernel, "_self_param", "") or ""
     for name, buffer in binding.array_order:
+        if name in binding.scene_names:
+            # A scene-derived pointer: uploaded below, from the flattening.
+            continue
         created_name: object = node.arg_created.get(name)
         if created_name is not None:
             # A body creation: its buffer is the executor's own, no upload
@@ -101,6 +108,9 @@ def _fill_node_params(executor: "_GraphGnpMixin", binding: _NodeBinding,
             # node's slot still holds the executor's own address, and its
             # kernel would read the graph buffer the upload skipped.
             executor._repoint_gnp(binding, name, graph_index)
+        for name, scene_param, graph_index in binding.scene_order:
+            executor._upload_scene(binding.array_pointers[name], node, name,
+                                   scene_param, graph_index, values, instance)  # ty: ignore[unresolved-attribute]
     kernel_params: List[c_void_p] = [cast(holder, c_void_p)
                                      for holder in binding.pointers]
     binding.param_array = (c_void_p * len(kernel_params))(*kernel_params)

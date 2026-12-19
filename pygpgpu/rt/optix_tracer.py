@@ -108,7 +108,8 @@ class OptixTracer:
                  include_dirs: Optional[List[str]] = None,
                  scene_triangles: Optional[Sequence[np.ndarray]] = None,
                  callable_entries: Optional[Sequence[str]] = None,
-                 custom_scenes: Optional[Sequence[Optional[Tuple[np.ndarray, np.ndarray, int]]]] = None) -> None:
+                 custom_scenes: Optional[Sequence[Optional[Tuple[np.ndarray, np.ndarray, int]]]] = None,
+                  adopted_vertices: Optional[Sequence[int]] = None) -> None:
         sources: List[np.ndarray] = []
         raw_scenes = list(scene_triangles) if scene_triangles is not None else (
             [triangles] if triangles is not None else [])
@@ -128,6 +129,10 @@ class OptixTracer:
             triangle_counts.append(int(vertices.shape[0] // 3))
         self.library = optix_native.load_library()
         self.launch_params_size = int(launch_params_size)
+        # ``adopted_vertices[scene]`` names device memory already holding that scene's
+        # world-space vertices: its structure is built on that buffer and nothing is
+        # uploaded for it (zero, the default, uploads the host array). The caller keeps
+        # the buffer alive for as long as the tracer lives.
         self.scene_count = len(sources)
         self._triangle_counts = triangle_counts
         # Keep the per-scene arrays alive for the call; the concatenation is the host
@@ -155,7 +160,18 @@ class OptixTracer:
         entry_array = ((ctypes.c_char_p * len(entries))(
             *(entry.encode("utf-8") for entry in entries)) if entries else None)
         prim_kind = custom_host.kind
-        handle = self.library.pygpgpu_optix_create_scenes(
+        adopted = np.ascontiguousarray(
+            [int(address) for address in (adopted_vertices or (0,) * self.scene_count)],
+            dtype=np.uint64)
+        if len(adopted) != self.scene_count:
+            raise ValueError(
+                f"{len(adopted)} adopted vertex buffers were named for "
+                f"{self.scene_count} scenes")
+        create = (self.library.pygpgpu_optix_create_scenes_adopt
+                  if np.any(adopted) else self.library.pygpgpu_optix_create_scenes)
+        adopt_ptr = (adopted.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+                     if np.any(adopted) else None)
+        handle = create(
             ctypes.c_uint64(device_context or 0), ir, ctypes.c_uint64(len(ir)),
             ctypes.c_uint32(self.launch_params_size), ctypes.c_uint32(self.scene_count),
             pointer, count_ptr,
@@ -166,7 +182,8 @@ class OptixTracer:
             prim_kind("counts"),
             prim_kind("class_ids"),
             prim_kind("class_counts"),
-            ctypes.c_uint32(custom_host.total))
+            ctypes.c_uint32(custom_host.total),
+            adopt_ptr)
         if not handle:
             raise RuntimeError(self._error("the OptiX pipeline did not build"))
         self._handle = handle

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import byref, c_size_t, c_void_p
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -77,7 +77,7 @@ class HiprtSceneBinding:
         "context", "geometry", "scene", "vertices", "indices", "instances",
         "frames", "vertex_count", "triangle_count", "handle", "released",
         "custom_geometry", "func_table", "prim_desc", "prim_buffers",
-        "prim_count", "custom_instance", "prim_pack",
+        "prim_count", "custom_instance", "prim_pack", "prim_type_map", "adopted",
     )
 
     def __init__(self) -> None:
@@ -99,18 +99,30 @@ class HiprtSceneBinding:
         self.prim_count: int = 0
         self.custom_instance: int = 0
         self.prim_pack: Optional[ScenePrimPack] = None
+        self.prim_type_map: Optional[Dict[str, str]] = None
+        # The device-resident vertex buffer an identity instance's structure was built
+        # on (None when the binding owns its upload): referenced so the memory outlives
+        # the structure, and never freed here -- the array owns it.
+        self.adopted: Optional[object] = None
 
     @classmethod
-    def build(cls, scene: Scene, device: object) -> "HiprtSceneBinding":
+    def build(cls, scene: Scene, device: object,
+              type_map: Optional[Dict[str, str]] = None) -> "HiprtSceneBinding":
         binding = cls()
         try:
-            binding._build(scene, device)
+            binding._build(scene, device, type_map)
         except BaseException:
             binding.release(swallow=True)
             raise
         return binding
 
-    def _arrays(self, scene: Scene) -> Tuple[np.ndarray, np.ndarray, int]:
+    def _arrays(self, scene: Scene) -> Tuple[object, np.ndarray, int]:
+        """``(vertices, soup indices, triangle count)`` as the flatten answers them.
+
+        ``vertices`` may be the geometry's own device-resident object (an identity
+        instance); whether its bytes are read on the host or adopted on the device is
+        :meth:`_vertex_storage`'s decision, so nothing is pulled to the host here.
+        """
         from ..kernel.decorator.rt_scene import flattened_arrays
 
         vertices, _indices, _instances, count = flattened_arrays(scene)
@@ -118,11 +130,38 @@ class HiprtSceneBinding:
         if triangles <= 0:
             return vertices, np.zeros((0, 3), np.uint32), 0
         indices = np.arange(triangles * 3, dtype=np.uint32).reshape(triangles, 3)
-        return (np.ascontiguousarray(vertices, dtype=np.float32),
-                np.ascontiguousarray(indices, dtype=np.uint32), triangles)
+        return vertices, indices, triangles
 
-    def _pack(self, scene: Scene, device: object) -> Optional[ScenePrimPack]:
-        pack = scene.prim_pack("hip", device)
+    def _vertex_storage(self, scene: Scene, device: Optional[object], vertices: object,
+                        indices: np.ndarray, triangles: int
+                        ) -> Tuple[int, int, np.ndarray]:
+        """``(vertex address, vertex count, index rows)`` the geometry reads this launch.
+
+        A scene whose vertex buffer is already resident on this device (see
+        :mod:`pygpgpu.rt.device_geometry`) is built on that buffer: nothing is allocated
+        or uploaded, and the buffer object is kept alive on the binding for as long as
+        the structure stands. Every other scene reads the binding's OWN allocation --
+        created the first time it is needed and re-uploaded from the current host bytes
+        on every later refit.
+        """
+        from .device_geometry import scene_device_geometry
+        from ..kernel.decorator.rt_scene import as_host_array
+
+        self.adopted = None
+        resident = scene_device_geometry(scene, "hip", device) if device is not None else None
+        if resident is not None:
+            self.adopted = resident.buffer
+            return resident.address, resident.vertex_count, resident.index_rows()
+        host_vertices: np.ndarray = np.ascontiguousarray(as_host_array(vertices),
+                                                         dtype=np.float32)
+        if not self.vertices:
+            self.vertices = hip_alloc(int(host_vertices.nbytes))
+        hip_upload(self.vertices, host_vertices)
+        return self.vertices, int(host_vertices.shape[0]), indices
+
+    def _pack(self, scene: Scene, device: object,
+              type_map: Optional[Dict[str, str]] = None) -> Optional[ScenePrimPack]:
+        pack = scene.prim_pack("hip", device, type_map)
         if not isinstance(pack, ScenePrimPack):
             return None
         manifest = pack.manifest
@@ -130,12 +169,14 @@ class HiprtSceneBinding:
             return None
         return pack
 
-    def _build(self, scene: Scene, device: object) -> None:
+    def _build(self, scene: Scene, device: object,
+               type_map: Optional[Dict[str, str]] = None) -> None:
         loaded, reason = hiprt.library()
         if loaded is None:
             raise RuntimeError(f"HIP RT is unavailable: {reason}")
         vertices, indices, triangles = self._arrays(scene)
-        pack = self._pack(scene, device)
+        self.prim_type_map = dict(type_map) if type_map else None
+        pack = self._pack(scene, device, self.prim_type_map)
         if triangles == 0 and pack is None:
             # An empty scene has no acceleration structure; the device helper
             # answers a miss for a null handle.
@@ -145,7 +186,7 @@ class HiprtSceneBinding:
         if context_obj is not None:
             context_obj.make_current()
         self.context = hiprt.create_context(device)
-        vertex_count = int(vertices.shape[0])
+        vertex_count = 0
         self.prim_pack = pack
         options = hiprt._BuildOptions(0, 0)
 
@@ -153,11 +194,11 @@ class HiprtSceneBinding:
         instance_count = 0
         has_triangles = triangles > 0
         if has_triangles:
-            self.vertices = hip_alloc(int(vertices.nbytes))
-            self.indices = hip_alloc(int(indices.nbytes))
-            hip_upload(self.vertices, vertices)
-            hip_upload(self.indices, indices)
-            geometry_input = _geometry_input(self.vertices, self.indices,
+            vertex_address, vertex_count, index_rows = self._vertex_storage(
+                scene, device, vertices, indices, triangles)
+            self.indices = hip_alloc(int(index_rows.nbytes))
+            hip_upload(self.indices, index_rows)
+            geometry_input = _geometry_input(vertex_address, self.indices,
                                              vertex_count, triangles)
             geometry = c_void_p(0)
             hiprt.check(loaded.hiprtCreateGeometry(
@@ -232,16 +273,21 @@ class HiprtSceneBinding:
         if loaded is None:
             raise RuntimeError(f"HIP RT is unavailable: {reason}")
         vertices, indices, triangles = self._arrays(scene)
-        if (triangles != self.triangle_count
-                or int(vertices.shape[0]) != self.vertex_count):
+        # The storage decision comes first because it decides the counts the topology
+        # check reads: a resident indexed buffer names N vertices where the flatten's
+        # soup names 3T, and only the storage in hand says which this launch binds.
+        vertex_address, vertex_count, index_rows = (
+            self._vertex_storage(scene, device, vertices, indices, triangles)
+            if triangles > 0 else (0, self.vertex_count, indices))
+        if triangles != self.triangle_count or vertex_count != self.vertex_count:
             raise RuntimeError(
                 "HIP RT refit received a scene whose triangle topology changed; "
                 "a rebuild is required")
         options = hiprt._BuildOptions(0, 0)
         if triangles > 0:
-            hip_upload(self.vertices, vertices)
-            geometry_input = _geometry_input(self.vertices, self.indices,
-                                             self.vertex_count, self.triangle_count)
+            hip_upload(self.indices, index_rows)
+            geometry_input = _geometry_input(vertex_address, self.indices,
+                                             vertex_count, self.triangle_count)
             temporary_size = c_size_t(0)
             hiprt.check(loaded.hiprtGetGeometryBuildTemporaryBufferSize(
                 c_void_p(self.context), byref(geometry_input), options,
@@ -259,7 +305,7 @@ class HiprtSceneBinding:
             # Transform-only edit: refresh inverses, world bounds and the descriptor's
             # array pointers, then UPDATE the AABB geometry and the function table.
             if device is not None:
-                current = self._pack(scene, device)
+                current = self._pack(scene, device, self.prim_type_map)
                 if current is not None:
                     pack = current
                     self.prim_pack = current
@@ -280,6 +326,22 @@ class HiprtSceneBinding:
                 "hiprtBuildScene")
         finally:
             hip_free(temporary)
+
+    def needs_rebuild_for(self, scene: Scene, device: object) -> bool:
+        """Whether a refit of this binding would have to change its vertex storage.
+
+        A structure built on an adopted device buffer cannot be refitted onto the
+        binding's own upload (the counts an indexed buffer names differ from the
+        flatten's soup), so a scene that stops being resident -- its instance moved,
+        its vertex array changed on the host -- is rebuilt instead of refitted. The
+        reverse costs nothing: an owned upload stays valid whether or not the array
+        has since become resident.
+        """
+        if self.adopted is None:
+            return False
+        from .device_geometry import scene_device_geometry
+
+        return scene_device_geometry(scene, "hip", device) is None
 
     def release(self, swallow: bool = False) -> None:
         if self.released:
@@ -333,6 +395,7 @@ class HiprtSceneBinding:
             except BaseException as error:  # noqa: BLE001
                 first_error = first_error or error
         self.prim_buffers = []
+        self.adopted = None
         self.scene = 0
         self.geometry = 0
         self.custom_geometry = 0
@@ -349,7 +412,8 @@ class HiprtSceneBinding:
 
 
 def scene_handle(scene: Scene, action: Action, backend: str,
-                 device: object) -> int:
+                 device: object,
+                 type_map: Optional[Dict[str, str]] = None) -> int:
     """The HIP RT scene handle for ``scene`` on ``device``, building/updating as needed."""
     if backend != "hip":
         return 0
@@ -357,25 +421,26 @@ def scene_handle(scene: Scene, action: Action, backend: str,
     usable, _reason = hiprt.available(arch)
     if not usable:
         return 0
-    existing = scene.binding(backend, device)
+    existing = scene.binding(backend, device, type_map)
     if not isinstance(existing, HiprtSceneBinding):
         existing = None
-    if existing is None or action is Action.REBUILD:
+    if existing is None or action is Action.REBUILD \
+            or existing.needs_rebuild_for(scene, device):
         if existing is not None:
             existing.release(swallow=True)
-        binding = HiprtSceneBinding.build(scene, device)
-        scene.set_binding(backend, device, binding)
-        scene.reconciled(backend, device)
+        binding = HiprtSceneBinding.build(scene, device, type_map)
+        scene.set_binding(backend, device, binding, type_map)
         return binding.handle
     if action is Action.REFIT:
         existing.refit(scene, device)
-    scene.reconciled(backend, device)
     return existing.handle
 
 
-def scene_binding(scene: Scene, backend: str, device: object) -> Optional[HiprtSceneBinding]:
+def scene_binding(scene: Scene, backend: str, device: object,
+                  type_map: Optional[Dict[str, str]] = None
+                  ) -> Optional[HiprtSceneBinding]:
     """The binding currently attached to ``scene`` for this device, if any."""
-    value = scene.binding(backend, device)
+    value = scene.binding(backend, device, type_map)
     return value if isinstance(value, HiprtSceneBinding) else None
 
 

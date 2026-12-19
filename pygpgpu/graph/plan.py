@@ -89,6 +89,11 @@ class GraphNode:
         # before deriving, instead of skipping on a leftover from the first
         # call. A stated bracket never re-derives.
         self.bracket_stated: bool = work_sizes is not None
+        # Which traversal a node taking an ``rt.Scene`` runs, and why it is not
+        # OptiX on CUDA: set by the device path's warm-up ("linear" on CUDA,
+        # "hiprt" on HIP); empty for a node that takes no scene.
+        self.rt_path: str = ""
+        self.optix_reason: str = ""
 
     def __repr__(self) -> str:
         return (f"GraphNode({self.name!r}, parents={sorted(self.parents)}, "

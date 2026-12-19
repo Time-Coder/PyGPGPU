@@ -18,6 +18,7 @@ from typing import Callable, Dict, List, NoReturn, Optional
 from .creation import CreationRecorder
 from .literals import LiteralFolder
 from .plan import _Recording
+from .vet import _TRACE_IN_A_GRAPH_BODY, _trace_call_name
 
 
 class _StatementWalkMixin:
@@ -81,6 +82,9 @@ class _StatementWalkMixin:
                          f"'{targets[0].id}': on the python backend the binding "
                          f"would replace the caller's value")
         call: ast.expr = statement.value
+        trace_name: Optional[str] = _trace_call_name(call, self._func)
+        if trace_name is not None:
+            self._refuse(statement, _TRACE_IN_A_GRAPH_BODY.format(name=trace_name))
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
                 and call.func.attr == "launch"):
             self._refuse(statement,

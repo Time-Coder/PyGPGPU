@@ -55,6 +55,28 @@ class _LaunchBindingMixin:
         return self._bind_for_launch(target, cmd_queue, kernel_flags)
 
 
+    def resident_binding(self, backend: str, device: object) -> Optional[object]:
+        """The device buffer holding this array's CURRENT bytes on ``(backend, device)``.
+
+        None unless the array was copied to that device and nothing changed since -- on
+        the host, or on another device -- and no copy to it is still queued. That is
+        exactly the state in which a consumer on the same device can read the buffer
+        instead of asking for the bytes: the device copy is the newest content there is.
+        The answer is the binding's buffer object; a caller that keeps using it holds the
+        reference, because the array replaces or releases its own binding whenever its
+        content moves.
+        """
+        target: Target = target_of((backend, device))
+        family = self._state
+        key: tuple = (target.key, self._layout_key(target.backend))
+        binding: Optional[_Binding] = self._bindings.get(key)
+        if binding is None:
+            return None
+        self._wait_pending([binding])
+        if binding.epoch != family.epoch or binding.pending:
+            return None
+        return binding.mem_obj
+
     def _bind_for_launch(self, target: Target, cmd_queue: object,
                          kernel_flags: KernelFlags) -> Tuple[object, object]:
         """Bind this element's bytes to ``target`` on the caller's own channel."""
