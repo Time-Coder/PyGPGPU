@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from pygpgpu import float3, kernel, rt, trace, trace_any
-from pygpgpu.rt import oracle
+from pygpgpu.rt import oracle, prim_pack
 
 
 class CountingSphere(rt.Prim):
@@ -167,6 +167,12 @@ def test_prim_base_defaults_and_update():
     assert prim.dirty is True
 
 
+def test_geometry_types_are_not_framework_exports():
+    """Spheres and other shapes belong to renderers, not the rt module."""
+    assert not hasattr(rt, "Sphere")
+    assert "Sphere" not in rt.__all__
+
+
 def test_prim_hit_carries_local_fields_with_optional_uv():
     hit = rt.PrimHit(t=2.5, normal=(0.0, 0.0, 1.0), uv=(0.25, 0.5))
     assert hit.t == pytest.approx(2.5)
@@ -263,13 +269,27 @@ def test_heterogeneous_prims_report_list_prim_id_and_instance_id():
     assert int(hit_second.inst_id) == 22
 
 
-def test_builtin_sphere_uses_the_same_prim_contract():
-    prim = rt.Sphere([0.0, 0.0, 0.0], 1.0)
-    scene = rt.Scene([rt.Instance(prim, id=4)])
-    hit = oracle.trace(scene, _f3(0, 0, 3), _f3(0, 0, -1))
-    assert hit and hit.t == pytest.approx(2.0)
-    assert np.allclose(hit.normal, [0, 0, 1])
-    assert int(hit.inst_id) == 4
-    assert oracle.trace_any(scene, _f3(0, 0, 3), _f3(0, 0, -1)) is True
-
+def test_singular_instance_transform_error_is_uniform_across_pack_and_oracle():
+    singular = np.zeros((4, 4), dtype=np.float32)
+    prim = CountingSphere()
+    scene = rt.Scene([rt.Instance(prim, transform=singular)])
+    with pytest.raises(ValueError) as rebuild:
+        prim_pack.build_prim_pack(scene, "python", rt.Action.REBUILD, None)
+    message = str(rebuild.value)
+    assert "primitive CountingSphere" in message
+    assert "position 0" in message and "singular" in message
+    with pytest.raises(ValueError) as nearest:
+        oracle.trace(scene, _f3(0, 0, 3), _f3(0, 0, -1))
+    with pytest.raises(ValueError) as any_hit:
+        oracle.trace_any(scene, _f3(0, 0, 3), _f3(0, 0, -1))
+    assert str(nearest.value) == message
+    assert str(any_hit.value) == message
+    # The refit path raises the very same formatted refusal.
+    instance = rt.Instance(CountingSphere())
+    refit_scene = rt.Scene([instance])
+    pack = prim_pack.build_prim_pack(refit_scene, "python", rt.Action.REBUILD, None)
+    instance.transform = singular
+    with pytest.raises(ValueError) as refit:
+        prim_pack.build_prim_pack(refit_scene, "python", rt.Action.REFIT, pack)
+    assert str(refit.value) == message
 

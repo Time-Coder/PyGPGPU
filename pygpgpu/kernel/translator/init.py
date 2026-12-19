@@ -34,6 +34,7 @@ class _InitMixin:
                      type_map:Optional[Dict[str, str]]=None,
                      argument_values:Optional[List[object]]=None,
                      object_array_members:Optional[Dict[str, List[Tuple[str, str]]]]=None,
+                     object_scene_members:Optional[Dict[str, str]]=None,
                      argument_names:Optional[List[str]]=None,
                      class_constants:Optional[Dict[str, object]]=None,
                      leading_skips:int=0,
@@ -205,6 +206,7 @@ class _InitMixin:
             # binds to (see _visit_attribute's object-array branch).
             self.object_array_members:Dict[str, List[Tuple[str, str]]] = dict(
                 object_array_members or {})
+            self.object_scene_members:Dict[str, str] = dict(object_scene_members or {})
             # A cross-class classmethod call's `cls.<attr>` reads: the callee's cls is
             # a class no caller value represents, so its scalar attributes travel as
             # compile-time constants keyed by the attribute name (see

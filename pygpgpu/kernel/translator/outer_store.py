@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import ast
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Set
 
 from .predicates import (
     is_ptr,
@@ -21,6 +21,7 @@ class _OuterStoreMixin:
     # (python's own rebind rule). A mutable default is safe because it is replaced per
     # instance, never mutated in place at the class.
     _reassigned_names:Optional[Dict[str, bool]] = None
+    _member_written_names:Optional[Set[str]] = None
 
     def _named_outer_target(self, target:ast.Name, node:ast.AST)->Optional[Dict[str, object]]:
         """Resolve a plain-name assignment to an outer variable, refusing what cannot work.
@@ -98,3 +99,36 @@ class _OuterStoreMixin:
                 count += 1
         cached[name] = count > 1
         return count > 1
+
+    def _name_members_written(self, name:str)->bool:
+        """Whether a local name's members are assigned somewhere in this body."""
+        cached:Optional[Set[str]] = self._member_written_names
+        if cached is None:
+            cached = set()
+            for node in ast.walk(self.tree):
+                targets:List[ast.expr] = []
+                if isinstance(node, ast.Assign):
+                    targets = list(node.targets)
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets = [node.target]
+                elif isinstance(node, ast.AugAssign):
+                    targets = [node.target]
+                for target in targets:
+                    base:ast.expr = target
+                    while isinstance(base, (ast.Attribute, ast.Subscript)):
+                        base = base.value
+                    if isinstance(base, ast.Name) and isinstance(target, ast.Attribute):
+                        cached.add(base.id)
+            self._member_written_names = cached
+        return name in cached
+
+    def _mark_member_alias_writes(self, target:ast.expr, value:ast.expr,
+                                  t:object, is_new:bool)->None:
+        """A member store through a fresh alias writes the source structure."""
+        if not (isinstance(target, ast.Name) and is_new
+                and isinstance(value, ast.Name) and isinstance(t, tuple) and is_ptr(t)):
+            return
+        from .. import structs
+
+        if structs.dtype_for(t[1]) is not None and self._name_members_written(target.id):
+            self.member_writes.add(value.id)

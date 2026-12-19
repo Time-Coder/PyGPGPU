@@ -26,6 +26,7 @@ class ObjectBinding:
         self.values:Dict[str, object] = {}
         self.instances:Dict[str, object] = {}
         self.array_members:Dict[str, List[Tuple[str, "np.ndarray"]]] = {}
+        self.scene_members:Dict[str, List[Tuple[str, object]]] = {}
 
     def write_back(self)->None:
         """Copy the final member values home, for every object the body wrote to.

@@ -8,7 +8,7 @@ from typing import (
     Tuple,
 )
 from .launch_plan import ANSWERED
-from .rt_scene import flatten_scene_arguments, parameter_names
+from .rt_scene import flatten_scene_arguments, flatten_scene_value, parameter_names
 import numpy as np
 from ...utils import device_limits
 from ..translator import (
@@ -315,10 +315,28 @@ class _PrepareLaunchMixin:
         # POSITION, and the device signature has four arrays where the scene was one. Doing
         # it later left those lists one entry short (see docs/rt-progress.md).
         plan.rt_prim_manifests:Dict[str, object] = {}
+        plan.rt_prim_type_map:Dict[str, str] = dict(self._type_map)
+        plan.scene_pending:List[Tuple[object, str, object]] = []
         plan.args, plan.argument_names = flatten_scene_arguments(
             self.raw_func, self._self_param, list(plan.args), plan.backend, plan.device_obj,
-            manifest_sink=plan.rt_prim_manifests, type_map=self._type_map)
+            manifest_sink=plan.rt_prim_manifests, type_map=self._type_map,
+            pending_sink=plan.scene_pending)
         plan.arg_types:List[DeviceType] = [infer_ctype(a, self._type_map) for a in plan.args]
+        plan.object_scene_members:Dict[str, str] = {}
+        for param_name, members in plan.object_binding.scene_members.items():
+            for member, scene_value in members:
+                alias = f"{param_name}_{member.replace('.', '_')}"
+                values, names = flatten_scene_value(
+                    scene_value, alias, plan.backend, plan.device_obj,
+                    manifest_sink=plan.rt_prim_manifests, type_map=self._type_map,
+                    pending_sink=plan.scene_pending)
+                plan.args = list(plan.args) + list(values)
+                plan.argument_names = list(plan.argument_names) + list(names)
+                plan.arg_types = list(plan.arg_types) + [
+                    infer_ctype(value, self._type_map) for value in values]
+                plan.object_scene_members[f"{param_name}.{member}"] = alias
+                plan.scene_arguments.append((alias, scene_value))
+        self._object_scene_members = dict(plan.object_scene_members)
         # An object ARGUMENT's ndarray members travel as their own kernel parameters,
         # appended after the converted arguments (`_<param>_<member>`, the same shape
         # the receiver's `_self_<attr>` spells): the launch passes the caller's array

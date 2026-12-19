@@ -74,8 +74,12 @@ full, uniform record `trace()` returns to kernels.
 
 | record | fields | owner |
 | --- | --- | --- |
-| `PrimHit` | `t`, `normal`, optional `uv`/attributes | primitive callback |
+| `PrimHit` | `t`, `normal`, optional `uv` | primitive callback |
 | `Hit` | `hit`, `t`, `position`, `normal`, `uv`, `prim_id`, `inst_id` | framework |
+
+`PrimHit.uv` is the only optional field; a callback may omit it (it defaults to
+`(0, 0)`). Custom per-hit attributes beyond `uv` are deliberately outside the Part 1
+contract and remain a future extension; `Hit` is fixed at the fields above.
 
 The framework fills the complete `Hit` from `PrimHit`, the ray, and the instance context:
 
@@ -176,9 +180,11 @@ sphere.dirty = True       # next launch rebuilds; geometry data and AABB are ref
      off macOS; hardware-unverified), with the same triangle intersector for triangles.
    * Python: call `bounds`, `intersect`, `any_hit` directly (oracle reference).
    * OpenCL: named refusal when no RT path exists.
-4. **Built-in primitives**
-   * `rt.Sphere` (`pygpgpu/rt/sphere.py`) implements the same `Prim` interface on the host
-     and device while preserving the same `PrimHit`/`Hit` semantics.
+4. **No built-in geometry types**
+   * The framework owns the `rt.Prim` contract and traversal, not concrete shapes. A
+     renderer defines its own sphere, box or other analytic primitive as an `rt.Prim`
+     subclass (or a duck-typed object); `examples/ray_tarcing_in_one_weekend/render.py`
+     keeps its `Sphere` next to the renderer that uses it.
 
 ## Tests added (landed)
 
@@ -201,8 +207,8 @@ sphere.dirty = True       # next launch rebuilds; geometry data and AABB are ref
   `Scene` per-`(backend, device)` pack/refit/rebuild cache. `bounds()` is called only on a
   rebuild; transform-only edits refit the inverse matrices and world bounds. Dirty epochs
   are per primitive and consumed per cached state, so clearing `dirty` after one device or
-  scene rebuild never hides the change from another cached state. Built-in `rt.Sphere`
-  (`pygpgpu/rt/sphere.py`) uses the same contract.
+   scene rebuild never hides the change from another cached state. Geometry types are
+   renderer-owned `rt.Prim` implementations, not framework exports.
 * **Manifest and cache identity**: each primitive class contributes its callback code
   digests and packed attribute schema to the scene manifest; the manifest digest is folded
   into the kernel cache key and C kernel name, so callback/class source edits compile a new

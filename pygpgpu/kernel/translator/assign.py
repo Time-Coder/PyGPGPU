@@ -341,6 +341,7 @@ class _AssignMixin(_StoreWrapMixin, _PrivateArrayMixin, _OuterStoreMixin, _WorkG
                                   and isinstance(t, tuple) and is_ptr(t)
                                   and _structs_module.dtype_for(t[1]) is not None
                                   and self._name_is_reassigned(target.id))
+            self._mark_member_alias_writes(target, node.value, t, is_new)
             if snapshot_copy:
                 stored = t[1]
             self._define(target.id, stored, node)

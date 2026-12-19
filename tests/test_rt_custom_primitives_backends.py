@@ -24,17 +24,29 @@ class BackendSphere(rt.Prim):
         ox = ray.origin[0] - self.center[0]
         oy = ray.origin[1] - self.center[1]
         oz = ray.origin[2] - self.center[2]
-        b = ox * ray.direction[0] + oy * ray.direction[1] + oz * ray.direction[2]
+        dx = ray.direction[0]
+        dy = ray.direction[1]
+        dz = ray.direction[2]
+        a = dx * dx + dy * dy + dz * dz
+        if a <= 0.0:
+            return None
+        b = ox * dx + oy * dy + oz * dz
         c = ox * ox + oy * oy + oz * oz - self.radius * self.radius
-        disc = b * b - c
+        disc = b * b - a * c
         if disc < 0.0:
             return None
-        t = -b - np.sqrt(disc)
-        if t < ray.tmin or t > ray.tmax:
+        root = np.sqrt(disc)
+        t0 = (-b - root) / a
+        t1 = (-b + root) / a
+        if t0 >= ray.tmin and t0 <= ray.tmax:
+            t = t0
+        elif t1 >= ray.tmin and t1 <= ray.tmax:
+            t = t1
+        else:
             return None
-        nx = (ox + ray.direction[0] * t) / self.radius
-        ny = (oy + ray.direction[1] * t) / self.radius
-        nz = (oz + ray.direction[2] * t) / self.radius
+        nx = (ox + dx * t) / self.radius
+        ny = (oy + dy * t) / self.radius
+        nz = (oz + dz * t) / self.radius
         return rt.PrimHit(t=t, normal=(nx, ny, nz), uv=(self.uv[0], self.uv[1]))
 
     def any_hit(self, ray):
@@ -327,6 +339,30 @@ def test_prim_instance_transform_refit_moves_hits_on_every_backend(backend):
     assert moved[0, 0] == pytest.approx(2.0)
     assert moved[0, 6:9] == pytest.approx([3.0, 0.0, 1.0])
     assert prim.dirty is False
+
+
+@pytest.mark.parametrize("backend", _BACKENDS)
+def test_custom_sphere_inside_outgoing_and_second_root_match_oracle(backend):
+    scene = rt.Scene([rt.Instance(BackendSphere([0.0, 0.0, 0.0], 1.0), id=12)])
+    origins = _rays((0.0, 0.0, 3.0), (0.0, 0.0, 0.0), (5.0, 0.0, 3.0))
+    directions = _rays((0.0, 0.0, -1.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0))
+    out = _compare(backend, scene, origins, directions)
+    assert out[0, 0] == pytest.approx(2.0)
+    assert out[0, 3:6] == pytest.approx([0.0, 0.0, 1.0])
+    assert out[1, 0] == pytest.approx(1.0)
+    assert out[1, 3:6] == pytest.approx([0.0, 0.0, -1.0])
+    assert out[2, 0] == -1.0 and out[2, 11] == 0.0
+    window_origins = _rays((0.0, 0.0, 3.0), (0.0, 0.0, 0.0))
+    window_directions = _rays((0.0, 0.0, -1.0), (0.0, 0.0, 1.0))
+    far = np.zeros((2, 2), np.float32)
+    window_any[backend](far, scene, window_origins, window_directions, 3.0, 5.0)
+    assert np.allclose(far, [[4.0, 1.0], [-1.0, 0.0]], atol=1e-5)
+    inside = np.zeros((2, 2), np.float32)
+    window_any[backend](inside, scene, window_origins, window_directions, 0.5, 1.5)
+    assert np.allclose(inside, [[-1.0, 0.0], [1.0, 1.0]], atol=1e-5)
+    gap = np.zeros((2, 2), np.float32)
+    window_any[backend](gap, scene, window_origins, window_directions, 1.1, 1.9)
+    assert np.allclose(gap, [[-1.0, 0.0], [-1.0, 0.0]], atol=1e-5)
 
 
 @pytest.mark.skipif(not _OPTIX_USABLE or not _probe_backend("cuda"),

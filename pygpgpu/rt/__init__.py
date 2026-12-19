@@ -21,7 +21,9 @@ The kernel-visible surface is two functions and the values they carry::
 The host side is ``rt.Triangles`` / ``rt.Instance`` / ``rt.Scene``; there is no build or
 update step -- a launch reconciles the scene and rebuilds or refits what changed. The
 device side is ``trace`` (nearest hit, answering an :class:`rt.Hit`) and ``trace_any``
-(any occluding hit, answering a bool). See ``docs/rt-plan.md`` for the contract.
+(any occluding hit, answering a bool). Geometry types such as spheres belong to the
+renderer: implement ``rt.Prim`` (or duck-type its three methods) instead of expecting
+the framework to ship shapes. See ``docs/rt-plan.md`` for the contract.
 """
 from __future__ import annotations
 
@@ -30,12 +32,11 @@ from .instance import IDENTITY, Instance
 from .prim import Prim, PrimHit, prim_hit_dtype, prim_hit_miss
 from .reconcile import Action, SceneState
 from .scene import Scene
-from .sphere import Sphere
 from .triangles import INDEX_DTYPE, VERTEX_DTYPE, Triangles
 from . import samples
 
 __all__ = [
     "MISS", "Action", "Hit", "IDENTITY", "INDEX_DTYPE", "Instance", "Prim", "PrimHit",
-    "Ray", "Scene", "SceneState", "Sphere", "Triangles", "VERTEX_DTYPE", "hit_dtype",
+    "Ray", "Scene", "SceneState", "Triangles", "VERTEX_DTYPE", "hit_dtype",
     "miss", "prim_hit_dtype", "prim_hit_miss", "ray_dtype", "samples",
 ]

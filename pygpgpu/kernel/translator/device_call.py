@@ -19,7 +19,7 @@ from .scalar_recursion import (
     mark_in_progress,
 )
 from .callable_program import callable_call_code, callable_definition
-
+from .object_scene_members import extra_scene_arguments, propagate_written_arguments
 
 
 
@@ -52,6 +52,8 @@ class _DeviceCallMixin:
         # The call-site argument assembly -- the receiver/`_self_` forwarding, the
         # structure-argument addresses, the omitted-default accounting (K-17) --
         # lives in `call_defaults.py`, whose subject this is.
+        args, callee_scene_members = extra_scene_arguments(
+            self, node, args, receiver_as_argument)
         call_codes, param_types, self_types, receiver_offset, private_pointer_names = \
             _assemble_call_arguments(self, name, raw_func, args, node,
                                      self_param, receiver_as_argument,
@@ -74,9 +76,10 @@ class _DeviceCallMixin:
         exception_base:int = len(self.raise_sites)
         # The pointer spaces travel in the key: a callee declared for a `__global` argument
         # and one declared for a `__private` value are two functions on OpenCL (K-22).
-        sig_key:Tuple[Callable, Tuple[object, ...], int, int, FrozenSet[str]] = (
+        sig_key:Tuple[Callable, Tuple[object, ...], int, int, FrozenSet[str],
+                      Tuple[Tuple[str, str], ...]] = (
             raw_func, tuple(param_types), exception_base, leading_skips,
-            frozenset(private_pointer_names))
+            frozenset(private_pointer_names), tuple(sorted(callee_scene_members.items())))
         entry:Optional[Dict[str, object]] = self.device_cache.get(sig_key)
         if entry is not None:
             if entry["status"] == "in_progress":
@@ -145,6 +148,7 @@ class _DeviceCallMixin:
                 # so NVRTC refused the kernel at its first launch ("too few arguments in
                 # function call").
                 argument_codes.extend(tuple_targets)
+            propagate_written_arguments(self, raw_func, node, entry.get("member_writes"), self_param)
             if entry.get("needs_exception"):
                 # The callee can raise, so it declared the exception slot and stop flag; the
                 # caller forwards its own. The site ids the callee emitted are already
@@ -202,6 +206,7 @@ class _DeviceCallMixin:
                 # `_python_complex_kind`). Without this the helper silently answered the
                 # default while its caller was mapped to a double.
                 type_map=self.type_map,
+                object_scene_members=callee_scene_members,
                 private_pointer_params=private_pointer_names,
                 leading_skips=leading_skips,
                 optix=self._optix_syntax,
@@ -282,6 +287,7 @@ class _DeviceCallMixin:
                 "optix_slot": optix_slot,
                 "return_type": callee.return_type,
                 "uses_trace": bool(callee.uses_trace),
+                "member_writes": set(callee.member_writes),
                 # A tuple return's element types: the call site appends one `T*`
                 # destination per element and passes it after every other argument
                 # (render_device appends the matching declarations).
@@ -333,6 +339,7 @@ class _DeviceCallMixin:
             # that code lands (see _compile_write's own and foreign prefixes).
             entry["device_helpers"] = list(callee.device_helpers)
             self.device_cache[sig_key] = entry
+            propagate_written_arguments(self, raw_func, node, entry["member_writes"], self_param)
         except Exception:
             self.device_cache.pop(sig_key, None)
             raise

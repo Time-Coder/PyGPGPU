@@ -82,6 +82,7 @@ class Scan:
         self.members:Dict[str, List[str]] = {}
         self.methods:Dict[str, List[Tuple[str, Callable[..., object]]]] = {}
         self.lists:Dict[str, List[type]] = {}
+        self.scene_members:Dict[str, object] = {}
         self.written:List[str] = []
         # The values the body builds itself and hands around, keyed by its own local name.
         self.constructed:Dict[str, object] = {}

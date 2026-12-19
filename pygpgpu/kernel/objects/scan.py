@@ -188,6 +188,11 @@ def _scan_function(func:object, tracked:Dict[str, str], scan:Scan)->None:
             member_path:str = _member_path(current_path, attr)
             parent_value:object = scan.values.get(current_path)
             value:object = (getattr(parent_value, attr, None) if parent_value is not None else None)
+            from ...rt.scene import Scene as _RtScene
+            if isinstance(value, _RtScene):
+                if index < len(hops) - 1:
+                    scan.scene_members[member_path] = value
+                break
             if index < len(hops) - 1 and isinstance(value, ctypes.Structure):
                 # A vector member read through (`ray.origin.x`): the member *is* the payload,
                 # with a device type of its own, so it is noted and the walk stops here.

@@ -12,9 +12,8 @@ from pygf import (
 import math
 import numpy as np
 import random
-from ray import Ray
+from pygpgpu import kernel, rt
 from scene import Scene
-from pygpgpu import kernel
 
 
 class Camera:
@@ -129,7 +128,7 @@ class Camera:
     def view_dir_to_world(self, dir: vector3f) -> vector3f:
         return self.orientation * dir
 
-    def get_ray(self, i: int, j: int, sample: int)->Ray:
+    def get_ray(self, i: int, j: int, sample: int)->rt.Ray:
         offset: vector3f = self.sample_square(i, j)
         pixel_sample = (
               self.left_top_pixel_pos_in_world
@@ -139,7 +138,7 @@ class Camera:
         ray_origin = self.position
         ray_direction = pixel_sample - ray_origin
 
-        return Ray(ray_origin, ray_direction)
+        return rt.Ray(ray_origin, ray_direction)
 
     def sample_square(self, i, j):
         return vector3f(random.random()-0.5, random.random()-0.5, 0)
@@ -149,7 +148,7 @@ class Camera:
         for i, j in np.ndindex(self.image_height, self.image_width):
             pixel_color = color3f(0, 0, 0)
             for sample in range(0, self.samples_per_pixel):
-                ray: Ray = self.get_ray(i, j, sample)
+                ray: rt.Ray = self.get_ray(i, j, sample)
                 pixel_color += scene.ray_color(ray, self.max_depth)
 
             self.write_color(i, j, pixel_color/self.samples_per_pixel)

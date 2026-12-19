@@ -186,6 +186,7 @@ class _PhasesMixin:
                 type_map=self.type_map,
                 argument_values=list(self.argument_values),
                 object_array_members=dict(self.object_array_members),
+                object_scene_members=dict(self.object_scene_members),
                 argument_names=(list(self.argument_names) if self.argument_names else None),
                 optix=self._optix_syntax,
                 optix_scene_names=self._optix_scene_names,
@@ -372,4 +373,3 @@ class _PhasesMixin:
                 f"`break`. Use a flag instead: set `found = False` before the loop, set it "
                 f"before each `break`, and test `if not found:` after the loop",
                 node.orelse[0])
-

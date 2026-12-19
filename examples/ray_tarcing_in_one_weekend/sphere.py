@@ -1,47 +1,49 @@
-from hittable import Hittable, HitRecord
-from pygf import point3f, vector3f, dot
-from ray import Ray
+from pygf import point3f
 import math
-from interval import Interval
-# typing_extensions ships `override` for every interpreter this package supports;
-# importing it unconditionally keeps one spelling (a version-conditional try/except
-# is a pattern the static checkers cannot follow).
-from typing_extensions import override
+from pygpgpu import rt
 
 
-class Sphere(Hittable):
+class Sphere:
 
     def __init__(self, center: point3f, radius: float):
         self.center = center
-        self.radius = radius
+        self.radius = float(radius)
 
-    @override
-    def hit(self, ray: Ray, ray_range: Interval)->HitRecord:
-        oc: vector3f = self.center - ray.origin
-        a: float = dot(ray.direction, ray.direction)
-        h: float = dot(ray.direction, oc)
-        c: float = dot(oc, oc) - self.radius ** 2
+    def bounds(self):
+        r = self.radius
+        return ((self.center[0] - r, self.center[1] - r, self.center[2] - r),
+                (self.center[0] + r, self.center[1] + r, self.center[2] + r))
+
+    def intersect(self, ray):
+        ox: float = self.center[0] - ray.origin[0]
+        oy: float = self.center[1] - ray.origin[1]
+        oz: float = self.center[2] - ray.origin[2]
+        dx: float = ray.direction[0]
+        dy: float = ray.direction[1]
+        dz: float = ray.direction[2]
+        a: float = dx * dx + dy * dy + dz * dz
+        if a <= 0.0:
+            return None
+        h: float = ox * dx + oy * dy + oz * dz
+        c: float = ox * ox + oy * oy + oz * oz - self.radius ** 2
 
         discriminant: float = h**2 - a*c
         if discriminant < 0:
-            return HitRecord(is_hitted=False)
+            return None
 
         sqrtd: float = math.sqrt(discriminant)
 
         root: float = (h - sqrtd)/a
-        if not ray_range.surrounds(root):
+        if root < ray.tmin or root > ray.tmax:
             root = (h + sqrtd) / a
-            if not ray_range.surrounds(root):
-                return HitRecord(is_hitted=False)
+            if root < ray.tmin or root > ray.tmax:
+                return None
 
         t = root
-        pos = ray.at(t)
-        outward_normal = (pos - self.center) / self.radius
-        record = HitRecord(
-            is_hitted=True,
-            t=t,
-            position=pos
-        )
-        record.set_face_normal(ray, outward_normal)
+        nx: float = (ox + dx * t) / self.radius
+        ny: float = (oy + dy * t) / self.radius
+        nz: float = (oz + dz * t) / self.radius
+        return rt.PrimHit(t=t, normal=(nx, ny, nz), uv=(0.5, 0.5))
 
-        return record
+    def any_hit(self, ray):
+        return self.intersect(ray) is not None

@@ -1,46 +1,24 @@
-from hittable import Hittable, HitRecord
-from ray import Ray
-from pygf import color3f, normalize, mix, vector3f
+from pygf import color3f, normalize, mix, vector3f, point3f
 from utils import rand_vector3f_hemisphere
 import math
-# typing_extensions ships `override` for every interpreter this package supports;
-# importing it unconditionally keeps one spelling (a version-conditional try/except
-# is a pattern the static checkers cannot follow).
-from typing_extensions import override
-from interval import Interval
+from pygpgpu import rt
 
 
-class Scene(Hittable):
+class Scene:
 
     def __init__(self):
-        self.hittables: list[Hittable] = []
+        self.primitives: list[object] = []
+        self.rt_scene: rt.Scene = rt.Scene([])
 
     def clear(self):
-        self.hittables.clear()
+        self.primitives.clear()
+        self.rt_scene = rt.Scene([])
 
-    def add(self, object: Hittable):
-        self.hittables.append(object)
+    def add(self, object):
+        self.primitives.append(object)
+        self.rt_scene = rt.Scene([rt.Instance(item) for item in self.primitives])
 
-    @override
-    def hit(self, ray: Ray, ray_range: Interval) -> HitRecord:
-        record = HitRecord(is_hitted=False)
-        closest_so_far: float = ray_range.max_value
-
-        for hitable in self.hittables:
-            temp_record = hitable.hit(ray, Interval(ray_range.min_value, closest_so_far)) 
-            if temp_record.is_hitted:
-                closest_so_far = temp_record.t
-                record = temp_record
-
-        return record
-
-    def ray_color(self, ray: Ray, depth: int)->color3f:
-        # The recursive spelling. Each bounce is one self-call: the wrapper reads
-        # only the slot and the names that keep one value for the walk, so the
-        # translator takes it on every backend (opencl/metal included) -- the
-        # level counter loop stands in for the recursion there, and the bounce
-        # ray (a structure parameter the walk replaces per level) is carried by
-        # the conversion's own local-value snapshot.
+    def ray_color(self, ray: rt.Ray, depth: int)->color3f:
         # The walk's minimum hit distance is 0.01, not 0: a bounce ray leaves the
         # surface from a point ON it, and an interval starting at 0 accepts the
         # surface itself as an immediate hit (the book's shadow acne) -- the walk
@@ -48,13 +26,22 @@ class Scene(Hittable):
         # book's 0.001 is sized for its cosine-weighted sampler; the uniform
         # sampler this example uses produces grazing bounces that re-hit within
         # a millimetre, so the floor sits at a centimetre.
-        record = self.hit(ray, Interval(0.01, math.inf))
-        if record.is_hitted:
-            if depth <= 0:
-                return color3f(0)
-            direction: vector3f = rand_vector3f_hemisphere(record.normal)
-            return 0.5 * self.ray_color(
-                Ray(record.position, direction), depth - 1)
-        unit_dir = normalize(ray.direction)
-        weight = 0.5 * (unit_dir.y + 1.0)
-        return mix(color3f(1), color3f(0.5, 0.7, 1.0), weight)
+        weight: float = 1.0
+        current_ray = ray
+        current_ray.tmin = 0.01
+        current_ray.tmax = math.inf
+        for bounce in range(depth):
+            hit = self.rt_scene.trace(current_ray)
+            if not hit:
+                unit_dir = normalize(vector3f(current_ray.direction[0],
+                                              current_ray.direction[1],
+                                              current_ray.direction[2]))
+                sky_weight = 0.5 * (unit_dir.y + 1.0)
+                return weight * mix(color3f(1), color3f(0.5, 0.7, 1.0), sky_weight)
+            normal: vector3f = vector3f(hit.normal[0], hit.normal[1], hit.normal[2])
+            direction: vector3f = rand_vector3f_hemisphere(normal)
+            position: point3f = point3f(hit.position[0], hit.position[1], hit.position[2])
+            current_ray.origin = position
+            current_ray.direction = direction
+            weight = 0.5 * weight
+        return color3f(0)

@@ -4,7 +4,7 @@ Plan:    ``docs/rt-plan.md`` (the contract this file reports against).
 Status:  M0-M5 landed, plus the cross-backend contract, the first-class Ray, and v2
          custom primitives (``rt.Prim`` / ``rt.PrimHit`` / ``dirty`` rebuild epochs,
          heterogeneous primitive lists, host oracle, CUDA linear + OptiX, HIP RT, Metal
-         source and OpenCL named refusal, built-in ``rt.Sphere``): the ``python`` backend runs the brute-force oracle; CUDA traces through
+         source and OpenCL named refusal): the ``python`` backend runs the brute-force oracle; CUDA traces through
          ``trace``/``trace_any`` either in the linear device loop or, when OptiX is usable,
          as a generated OptiX raygen program (including promoted continuation callables) on
          the RT cores; HIP traces through a host-built HIP RT scene on every HIP device where
@@ -29,7 +29,6 @@ What landed
     ``prim.py``        ``Prim`` / ``PrimHit`` / duck-typing validation and dirty epochs.
     ``prim_manifest.py`` primitive class/manifest/pack records and parameter names.
     ``prim_pack.py``   host per-primitive packing, bounds/inverse transforms, dirty refit.
-    ``sphere.py``      built-in ``rt.Sphere`` on the same primitive contract.
     ``oracle_prims.py`` host-oracle custom primitive traversal and local/world transform.
     ``samples.py``     ``cube`` / ``quad`` / ``unit_triangle`` fixtures.
 
@@ -76,8 +75,9 @@ Examples
     ``examples/26_rt_optix_and_kernel.py`` a ``@kernel`` tracing many rays on the RT cores.
     ``examples/27_rt_shadow_rays.py`` a per-pixel ``@kernel`` rendering a shadowed frame,
                                      compared against the interpreter frame.
-    ``examples/28_rt_custom_primitives.py`` ``rt.Sphere`` + custom ``Box`` primitive, mixed
-                                     scene, ``update()`` rebuild and dirty clearing.
+    ``examples/28_rt_custom_primitives.py`` renderer-defined ``Sphere`` + custom ``Box``
+                                     primitives, mixed scene, ``update()`` rebuild and
+                                     dirty clearing.
 
 Known limits found while landing M0/M1
 --------------------------------------
@@ -262,18 +262,25 @@ see the section below and ``docs/rt-custom-primitives-plan.md``.
 
 `pygpgpu/rt/prim.py` defines `Prim` (default `bounds`/`intersect`/`any_hit` raises plus
 `update()` / `dirty`) and `PrimHit` (`t`, `normal`, optional `uv`, private `_hit`
-presence word). Inheritance is optional: `Instance` accepts an `rt.Triangles`, one
+presence word; custom per-hit attributes beyond `uv` are a future extension). Inheritance is optional: `Instance` accepts an `rt.Triangles`, one
 duck-typed `Prim`, or a non-empty sequence of primitives; missing methods, unsupported
 attribute types, malformed bounds, singular transforms, lambda/callable-object methods
 and outer-scope callback state are refused with named errors.
 
-`pygpgpu/rt/prim_manifest.py` and `prim_pack.py` pack each `(scene, backend, device)`
-into class/instance/primitive-id arrays, per-primitive inverse transforms and world
-bounds, per-class scalar structure rows (vector fields as `float3`-style members) and
-per-primitive ndarray rows. `bounds()` runs only on a rebuild; transform-only edits
-refit. Dirty epochs are tracked per primitive and consumed per cached state, so a dirty
-flag cleared by one device/scene rebuild still rebuilds the other cached states.
-`rt.Sphere` is a built-in primitive on the same contract.
+`pygpgpu/rt/prim_manifest.py` and `prim_pack.py` pack each `(scene, backend, device,
+type_map)` into class/instance/primitive-id arrays, per-primitive inverse transforms and
+world bounds, per-class scalar structure rows (vector fields as `float3`-style members)
+and per-primitive ndarray rows. `bounds()` runs only on a rebuild; transform-only edits
+refit. The kernel's `int=`/`float=` mapping is part of the pack key, manifest digest and
+kernel cache identity, so the same scene used under two mappings compiles and packs the
+widths each kernel actually declares. Dirty epochs are tracked per primitive and
+consumed per cached state; clearing is deferred until the launch (synchronous or settled
+future) succeeds, so a translation, compile or device-build failure leaves `dirty` set
+and the next call rebuilds. A singular `Instance.transform` is refused with one
+formatted `ValueError` (naming the primitive class and position) across host pack
+rebuild/refit and both oracle traversal entry points. Geometry belongs to the renderer:
+the framework supplies the `rt.Prim` contract, while concrete shapes (such as the
+ray-tracing example's own `Sphere`) implement it as ordinary `rt.Prim` subclasses.
 
 The manifest's callback code digests and schema are folded into the kernel cache key and
 C name; callback source edits recompile new callbacks/helpers instead of reusing stale
@@ -472,3 +479,110 @@ world AABBs. Metal keeps the linear compute-kernel helper (hardware-unverified o
 Pinned by `tests/test_rt_optix_prim_programs.py`, `tests/test_rt_hiprt_prim_native.py`
 and the existing custom-primitive suites. Never use `printf` in HIP device code on this
 machine: the AMD driver resets and takes the display down (observed 2026-12-18).
+
+Part 1 audit alignment (2026-12-18): the example's renderer-owned sphere primitive checks
+both roots and returns the nearest hit inside `[tmin, tmax]` (outside hits,
+inside-outgoing rays and tangent windows agree with `any_hit`); singular
+`Instance.transform` raises the same formatted `ValueError`
+from pack rebuild/refit and from both oracle entry points; custom-primitive pack/manifest
+identity includes the kernel `int=`/`float=` mapping; `prim.dirty` is cleared only after
+the launch succeeds; and `PrimHit` documents `uv` as its only optional field (custom
+attributes remain future work). Metal custom primitives stay on the linear
+compute-kernel helper and remain hardware-unverified off macOS; HIP custom primitives are
+verified on the development AMD GPU without device `printf`.
+
+Part 3: graph scenes, handwritten `kernel_import` tracing, and resident geometry (2026-12-19)
+---------------------------------------------------------------------------------------------
+Landed without the USD adapter. The design decisions are recorded in `docs/rt-plan.md`
+(section 12) and `docs/rt-backends-plan.md`; the new pinned suites are
+`tests/test_rt_graph_scene.py`, `tests/test_rt_kernel_import.py` and
+`tests/test_rt_zero_copy_geometry.py` (29 + 11 + 12 tests on the development machine:
+CUDA (OptiX + linear), HIP RT, OpenCL's named refusals, and the Python oracle; Metal is
+skip-aware).
+
+### 1. A `@graph` node kernel tracing an `rt.Scene`
+
+* **The flatten is the same one a plain launch uses.** `graph/scene_binding.py` and
+  `graph/scene_node.py` name a node's scene-derived device parameters from the flatten's
+  own parameter names (`_rt_vertices_<s>`, `_rt_indices_<s>`, `_rt_instances_<s>`,
+  `_rt_count_<s>`, `_rt_handle_<s>`, and the custom-primitive pack's arrays). The
+  executor's `_kernel_binding` gives each scene-derived pointer a holder of its own and
+  records it in `scene_order`/`scene_names`; every call, `_GraphSceneMixin` (composed by
+  the CUDA and HIP executors before `_GraphGnpMixin`, so its stub `_upload` never shadows
+  the gnp-aware one) re-flattens the node's scenes on the host, reconciles them (rebuild
+  or refit), and fills the scene scalars and pointers -- a device-resident `gnp` triangle
+  array binds through its own buffer, a host array uploads into a graph-lifetime buffer
+  the executor owns. The scene's reconciled state is committed after the launch is
+  enqueued (`rt_scene.commit_scene_states`), so a failed compile or device build leaves
+  primitives dirty.
+* **The audit reads a scene, never writes it.** The translator's escape rule counts a
+  scene parameter handed to `trace` as written; `written_params_of` takes a `skip` set of
+  graph parameters that are never written, and the graph's `_scene_flags` (Scene objects
+  among the first call's bound values) exclude the scene from the read-back round. Two
+  nodes reading one scene need no ordering (pinned), while plain arrays keep the audit.
+* **The executor cache keys the scene by what a graph freezes about it**: triangle
+  count, primitive count and each concrete primitive class with its callback source
+  digests (`scene_binding.scene_signature`). What a call refreshes (vertex contents,
+  transforms, instance ids, dirty flags) is left out, so a moved/refitted scene reuses its
+  instantiation while a changed scene shape, primitive count/class or edited callback
+  instantiates a new executor. The warm-up's layout match (`_fits_layout`) receives the
+  scene's pointer list from its manifest this call, so an entry compiled with a different
+  primitive pack never matches.
+* **CUDA runs the linear traversal on graph nodes and says why.** A graph node is a
+  plain CUDA kernel launch inside a CUDA graph and `optixLaunch` cannot be captured by
+  one; the node records `rt_path="linear"` and `optix_reason` naming that fact, and the
+  shared cache entry keeps its OptiX lowering for ordinary calls. HIP runs HIP RT (the
+  handle is a flattened scalar filled per call). OpenCL is refused by the node's name
+  (`NotImplementedError` naming the backend and the oracle), and Metal's graph executor
+  refuses a scene node with its own reason (positional binding has no route for the
+  flattened parameters and the acceleration-structure handle).
+* **A traversal call directly in the graph body is refused at the statement**, for the
+  bare builtins (`trace(...)`), their assignment form (`h = trace(...)`) and the method
+  spellings (`scene.trace(...)`, `rt.trace_any(...)`), with the message pointing at a
+  node kernel.
+
+### 2. Handwritten `.cl` / `.cu` / `.hip` sources using the unified layer
+
+* **The convention is the flattened names themselves** (`rt/handwritten.py`,
+  `kernel_import/rt_scene.py`): a source declares a scene as `_rt_vertices_<s>` ..
+  `_rt_count_<s>` (and `_rt_handle_<s>` on HIP/Metal, typed `unsigned long long` /
+  `primitive_acceleration_structure`), fills a local Hit record through the traversal
+  helper `__pygpgpu_rt_trace` (CUDA linear), `__pygpgpu_rt_trace_hiprt` (HIP RT) or
+  `__pygpgpu_rt_trace_metal` (Metal), and calls it with the ray's six floats and window.
+  The helper text is the package's own (`device_builtins/rt.py`), prepended to the
+  compiled `clean_code` -- the compile key folds it in, so a plain source and an augmented
+  one never share a cache entry; a source that does not name the helper is unchanged.
+* **The Python wrapper expands the single `rt.Scene` argument on the host** (through the
+  same `flatten_scene_arguments` a `@kernel` launch runs), binding and validating against
+  the readable signature (`(out, scene: Scene, ...)`); the stub and the overload collapse
+  say `scene: Scene`. A partial declaration (missing index/instance/count/handle names) is
+  refused at import naming the missing parameters; a scene with custom `rt.Prim` geometry
+  is refused at the call boundary with the module-callback reason; OpenCL refuses a
+  traversing call by name before anything compiles. The scene is reconciled per call and
+  its state committed after the launch lands (or the future settles).
+* **Triangles are supported on CUDA and HIP; Metal's handwritten tracing compiles
+  through `metal_trace_source` but is hardware-unverified.**
+
+### 3. Resident `gnp` geometry used without a host round trip
+
+* **`rt/device_geometry.py` decides when a scene's triangles ARE a resident buffer**: one
+  triangle instance at the exact identity transform, an adopted contiguous float32
+  vertex array of the device-resident layer whose binding on that `(backend, device)` is
+  current (nothing changed on the host or on another device since it was copied, nothing
+  queued). Everything else falls back to the host flatten and stays correct.
+* **`flattened_arrays` returns the geometry's own vertex object** for that identity case
+  (the world-space triangles are those bytes), so a consumer binds the resident buffer
+  directly: HIP RT's `HiprtSceneBinding` builds its geometry on the array's buffer (the
+  binding holds the buffer object alive and never frees it; an indexed geometry answers
+  its host index rows, a soup needs none), and the OptiX entry adopts the buffer
+  (`pygpgpu_optix_create_scenes_adopt`, zero-copy vertices, the pipeline never frees adopted
+  memory, the entry keeps the buffer object alive). CUDA's linear traversal receives the
+  flattened value through the ordinary launch path, which uploads from the host view when
+  not resident.
+* **A gnp array gained `resident_binding(backend, device)`** (the current device buffer,
+  or None when stale/queued/absent). A host edit (`arr[...] = v`), a device write by a
+  kernel, a transform edit, an indexed geometry, two instances or a non-contiguous view
+  each make the predicate answer None: the next launch re-flattens on the host and
+  rebuilds/refits through the existing reconciliation, and the oracle reads the newest
+  bytes (through `as_host_array`, which replaces the old implicit `np.asarray` on a
+  gnp array).

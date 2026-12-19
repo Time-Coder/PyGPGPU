@@ -202,6 +202,11 @@ def convert_object_arguments(func:object, args:Sequence[object],
                 if binding is not None:
                     binding.array_members.setdefault(name, []).append(
                         (member, attribute))
+    if binding is not None:
+        for scene_path, scene_value in scan.scene_members.items():
+            root, separator, member = scene_path.partition(".")
+            if separator and root in named and member:
+                binding.scene_members.setdefault(root, []).append((member, scene_value))
 
     # An object nothing reads has no structure to build: an empty one is not a portable
     # device type (CUDA accepts it, OpenCL rejects the launch), and there would be nothing to
@@ -219,7 +224,9 @@ def convert_object_arguments(func:object, args:Sequence[object],
         # the intended shape (a bag the body only fills element-wise through its
         # array member), not an object the body ignored.
         took_arrays:bool = bool(binding is not None and binding.array_members.get(name))
-        if not scan.members[name] and not scan.methods.get(name) and not took_arrays:
+        took_scenes:bool = bool(binding is not None and binding.scene_members.get(name))
+        if not scan.members[name] and not scan.methods.get(name) and not took_arrays \
+                and not took_scenes:
             raise SyntaxError(
                 f"'{name}' is a {type(named[name]).__name__}, but the kernel body reads none of "
                 f"its attributes and calls none of its methods, so there is nothing to put in a "

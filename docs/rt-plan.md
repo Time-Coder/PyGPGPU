@@ -1,7 +1,7 @@
 # Ray tracing: design and v1 plan
 
 **Status:** v1 design landed; v2 custom primitives (`rt.Prim` / `rt.PrimHit` / `dirty`
-rebuild epochs, heterogeneous lists, built-in `rt.Sphere`) are also landed; the CUDA backend compiles a ``@kernel`` trace body into an
+rebuild epochs, heterogeneous lists) are also landed; the CUDA backend compiles a ``@kernel`` trace body into an
 OptiX raygen program on the RT cores when OptiX is usable, keeping the linear device loop
 as the fallback. This document is the executable contract for v1 -- every item below is
 either a rule the code must follow or a test that must exist before the bullet is
@@ -39,6 +39,21 @@ custom primitives, spheres, curves, motion blur, vertex normals, multi-level sce
 per-geometry shading dispatch, `trace` inside `@graph`, handwritten `.cl`/`.cu`/`.hip` use
 of the unified layer, gnp device-resident geometry built zero-copy, and the USD adapter
 (host-side, may land later without touching the kernel surface).
+
+**Decision — geometry belongs to the renderer.** The framework supplies the `rt.Prim`
+contract and traversal, not built-in shape classes: a sphere, box or other analytic
+primitive is an `rt.Prim` implementation owned by the renderer. The ray-tracing example
+defines its own `Sphere(rt.Prim)` alongside its shading code.
+
+**Part 3 (landed 2026-12-19, USD adapter excluded):** the three items the v1 list above
+deferred are now in: `trace`/`trace_any` inside `@graph` **node kernels** (a scene graph
+parameter whose node kernels traverse; a direct traversal call in the graph body is still
+refused), handwritten `kernel_import` sources using the unified traversal layer through
+the flattened-name convention, and adopted resident `gnp` triangle buffers built on
+zero-copy on HIP RT and OptiX. Section 12 records the decisions. The USD adapter stays
+out of scope; ray masks and `trace_ids` stay deferred; part 2 (sphere extensions, curves,
+motion blur, vertex normals, multi-level scenes, per-geometry shading dispatch) stays
+out; the removed batch host API (`rt.trace_optix` / `rt.trace_linear`) stays removed.
 
 **Landed extensions beyond the initial v1 cut:** first-class `rt.Ray` overloads and
 `Scene.trace`/`Scene.trace_any` kernel sugar; OptiX continuation callables (a tracing Python
@@ -340,3 +355,76 @@ dirty-tracking tests would otherwise have to be rewritten.
 6. Shared objects share content (gnp's rule); structure change = a new `Scene`.
 7. Inline trace model; hit handling in the kernel body; OptiX synthesized to match.
 8. `python` is the oracle; OpenCL refuses by name.
+
+---
+
+## 12. Part 3: graph scenes, handwritten sources, resident geometry
+
+**Status:** landed 2026-12-19 (USD adapter excluded). Pinned by `tests/test_rt_graph_scene.py`,
+`tests/test_rt_kernel_import.py` and `tests/test_rt_zero_copy_geometry.py`. The detailed
+record (what was decided and why, per item) lives in `docs/rt-progress.md`; the contract
+facts follow.
+
+### 12.1 A `@graph` node kernel taking an `rt.Scene`
+
+* **Decision — the graph body's kernel node may take `rt.Scene`; the graph body itself
+  still may not call `trace`.** `trace`/`trace_any` and `scene.trace(...)`/
+  `scene.trace_any(...)` at graph-body statement level are refused at that statement
+  (`SyntaxError`, pointing at a node kernel). A node kernel's traversal is supported on
+  every backend that supports traversal: CUDA (linear), HIP (HIP RT), python (oracle),
+  Metal (plain kernel launches; the Metal graph executor refuses a scene node with its
+  reason), OpenCL refused by name.
+* **Contract — the flatten is the plain launch's.** The launch reconciles every scene
+  argument before every graph call (rebuild / refit, the existing tiers; `commit_scene_states`
+  after the launch is enqueued so a failed compile keeps `prim.dirty`), and expands the
+  node's scene into the same device parameters `flatten_scene_arguments` names. A scene
+  graph parameter is never read back (it is not a writable array in the audit; two readers
+  of one scene need no declared order).
+* **Contract — the executor cache keys a scene by what a graph freezes about it**:
+  triangle count, primitive count, primitive classes and their callback source digests;
+  not vertex contents, transforms, instance ids or dirty flags (refreshed per call by the
+  re-flatten). A changed signature instantiates a new executor.
+* **Decision — CUDA graph nodes never run the OptiX raygen.** `optixLaunch` cannot be
+  captured in a CUDA graph, so a graph node runs the compiled `__global__` linear kernel
+  and records that reason on the node (`GraphNode.rt_path = "linear"`,
+  `GraphNode.optix_reason`). The cache entry keeps the OptiX lowering for plain calls.
+
+### 12.2 Handwritten `.cl` / `.cu` / `.hip` sources on the unified layer
+
+* **Decision — a handwritten scene is declared by the flattened parameter names**
+  (`_rt_vertices_<s>`, `_rt_indices_<s>`, `_rt_instances_<s>`, `_rt_count_<s>`, and
+  `_rt_handle_<s>` on HIP/Metal). There is no Python AST and no translator flattening: the
+  SOURCE names what the host flatten produces, the Python wrapper maps one `rt.Scene`
+  argument onto them, and the source calls the traversal helper by its fixed name
+  (`__pygpgpu_rt_trace`, `__pygpgpu_rt_trace_hiprt`, `__pygpgpu_rt_trace_metal`). The helper
+  definition is the generated kernels' own text, prepended to `clean_code` with blank-line
+  padding so line numbers hold, and folded into the compile key.
+* **Contract — the stub and the call spell `(..., scene: Scene, ...)`**; the overloads
+  collapse over the readable signature. A partial declaration (missing flattened names) is
+  refused at import naming them.
+* **Contract — triangles are supported; custom `rt.Prim` scenes are refused at the call
+  boundary** (their Python callbacks are compiled only by the generated-kernel path).
+  OpenCL refuses a traversing call by name. Metal's handwritten path compiles the helper
+  but is hardware-unverified.
+* Existing handwritten kernels (no flattened scene names) are untouched: the same
+  declarations, the same compile keys, the same behaviour.
+
+### 12.3 Resident `gnp` geometry, zero-copy
+
+* **Decision — the resident-buffer path is narrow and explicit** (`rt/device_geometry.py`):
+  one triangle instance at the exact identity transform, an adopted contiguous float32
+  `gnp` vertex array whose binding on `(backend, device)` is current (the array was copied
+  there and nothing changed since, nothing queued). Everything else -- moved/mirrored or
+  multiple instances, indexed geometry's soup gather, non-contiguous views, an array not
+  resident on this device or resident elsewhere or stale after a host edit -- falls back to
+  the existing host flatten.
+* **Contract — HIP RT and OptiX build their structures on the array's own device
+  buffer**: no `_ensure_host_bytes()`, no re-upload. The binding/entry keeps the buffer
+  object alive and never frees it. The oracle keeps reading the newest bytes (explicit
+  `as_host_array`), and a gnp epoch move triggers the existing rebuild/refit.
+* **Limit** — CUDA's linear traversal receives the flattened triangle array through the
+  ordinary launch path (which reads the host view when resident detection is skipped);
+  the zero-copy build applies to HIP RT and OptiX.
+* **Non-goals unchanged:** sphere extensions, curves, motion blur, vertex normals,
+  multi-level scenes, per-geometry shading dispatch, ray masks/`trace_ids`, the removed
+  `rt.trace_optix`/`rt.trace_linear` host batch API, the USD adapter.

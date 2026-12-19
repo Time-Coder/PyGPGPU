@@ -1,14 +1,59 @@
 """Custom ray-tracing primitives: rt.Prim subclasses, duck typing, PrimHit and dirty rebuilds.
 
-The scene below mixes the built-in Sphere with a custom Box primitive. It traces the same
-rays through the Python kernel path and the host oracle, mutates the Box, calls update(),
-and verifies that the next launch rebuilds the packed geometry and clears the dirty flag.
+The scene below mixes two renderer-defined primitives, a Sphere and a Box. It traces the
+same rays through the Python kernel path and the host oracle, mutates the Box, calls
+update(), and verifies that the next launch rebuilds the packed geometry and clears the
+dirty flag.
 """
 from __future__ import annotations
 
 import numpy as np
 
 from pygpgpu import float3, kernel, rt, trace, trace_any
+
+
+class Sphere(rt.Prim):
+    """An analytic sphere implementing the custom Prim contract."""
+
+    def __init__(self, center, radius):
+        self.center = np.asarray(center, dtype=np.float32)
+        self.radius = float(radius)
+        self.dirty = True
+
+    def bounds(self):
+        return self.center - self.radius, self.center + self.radius
+
+    def intersect(self, ray):
+        ox = ray.origin[0] - self.center[0]
+        oy = ray.origin[1] - self.center[1]
+        oz = ray.origin[2] - self.center[2]
+        dx = ray.direction[0]
+        dy = ray.direction[1]
+        dz = ray.direction[2]
+        a = dx * dx + dy * dy + dz * dz
+        if a <= 0.0:
+            return None
+        b = ox * dx + oy * dy + oz * dz
+        c = ox * ox + oy * oy + oz * oz - self.radius * self.radius
+        disc = b * b - a * c
+        if disc < 0.0:
+            return None
+        root = np.sqrt(disc)
+        t0 = (-b - root) / a
+        t1 = (-b + root) / a
+        if t0 >= ray.tmin and t0 <= ray.tmax:
+            t = t0
+        elif t1 >= ray.tmin and t1 <= ray.tmax:
+            t = t1
+        else:
+            return None
+        nx = (ox + dx * t) / self.radius
+        ny = (oy + dy * t) / self.radius
+        nz = (oz + dz * t) / self.radius
+        return rt.PrimHit(t=t, normal=(nx, ny, nz), uv=(0.5, 0.5))
+
+    def any_hit(self, ray):
+        return self.intersect(ray) is not None
 
 
 class Box(rt.Prim):
@@ -70,7 +115,7 @@ def shoot(out, scene, origins, directions):
 
 
 def main():
-    sphere = rt.Sphere([-2.0, 0.0, 0.0], 1.0)
+    sphere = Sphere([-2.0, 0.0, 0.0], 1.0)
     box = Box([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])
     scene = rt.Scene([
         rt.Instance(sphere, id=10),

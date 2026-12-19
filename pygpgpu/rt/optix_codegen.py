@@ -264,6 +264,7 @@ def traced_program_source(header_lines: Sequence[str], helper_pieces: Sequence[s
     parts: List[str] = [
         "#include <optix.h>",
         "#ifndef COMPLEX_UNUSED\n#define COMPLEX_UNUSED\n#endif",
+        "#ifndef RANDOM_UNUSED\n#define RANDOM_UNUSED\n#endif",
         scene_trace_helper_source() if any_prims else trace_helper_source(),
     ]
     parts.extend(part for part in header_lines if part)

@@ -198,3 +198,26 @@ def test_ray_with_a_time_window_byte_layout():
     assert restored.direction.tolist() == [0.0, 0.0, -1.0]
     assert restored.tmin == pytest.approx(0.25)
     assert restored.tmax == pytest.approx(9.0)
+
+
+@kernel
+def mutate_ray_fields(out, ray):
+    current = ray
+    current.tmin = 0.01
+    current.tmax = 9.0
+    current.origin = float3(2.0, 0.0, 0.0)
+    current.direction = float3(0.0, 0.0, -1.0)
+    out[0] = current.origin[0]
+    out[1] = current.tmin
+    out[2] = current.tmax
+
+
+def test_ray_field_mutation_reuses_the_record(backend, runner):
+    if backend == "opencl":
+        pytest.skip("OpenCL does not accept an rt.Ray host record here")
+    ray = rt.Ray([0.0, 1.0, 3.0], [0.0, 0.0, -1.0])
+    out = np.zeros(3, np.float32)
+    runner(mutate_ray_fields, out, ray)
+    assert out.tolist() == pytest.approx([2.0, 0.01, 9.0])
+    assert ray.origin.tolist() == pytest.approx([2.0, 0.0, 0.0])
+    assert ray.direction.tolist() == pytest.approx([0.0, 0.0, -1.0])

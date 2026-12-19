@@ -59,12 +59,12 @@ class _RtTraceMixin:
         ``scene.trace(ray)`` accepts a single :class:`rt.Ray` value.
         """
         func = node.func
-        if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+        if not isinstance(func, ast.Attribute):
             return None
         name = func.attr
         if name not in TRACE_BUILTINS:
             return None
-        scene = self._scene_parameter_name(func.value.id)
+        scene = self._scene_expression_name(func.value)
         if scene is None:
             return None
         names = ("origin", "direction", "tmin", "tmax")
@@ -364,10 +364,30 @@ class _RtTraceMixin:
         The name is what those four parameters were built from, so it is answered as a string
         the emitter reads -- not as a typed device value.
         """
-        if not isinstance(value, ast.Name):
+        name = self._scene_expression_name(value)
+        if name is None:
             self._error(
                 "gpu.trace()'s scene must be a kernel parameter named directly", node)
-        return value.id, "scene"
+        return name, "scene"
+
+    def _scene_expression_name(self, value: ast.expr) -> Optional[str]:
+        """Resolve a bare scene parameter or a nested ``rt.Scene`` object member."""
+        if isinstance(value, ast.Name):
+            return self._scene_parameter_name(value.id)
+        if not isinstance(value, ast.Attribute):
+            return None
+        parts: List[str] = []
+        cursor: ast.expr = value
+        while isinstance(cursor, ast.Attribute):
+            parts.append(cursor.attr)
+            cursor = cursor.value
+        if not isinstance(cursor, ast.Name):
+            return None
+        path = cursor.id + "." + ".".join(reversed(parts))
+        alias = self.object_scene_members.get(path)
+        if alias is not None and self._scene_parameter_name(alias) is not None:
+            return alias
+        return None
 
     def _ray_components(self, value: Translated, role: str, name: str,
                         node: ast.Call) -> Tuple[str, str, str]:

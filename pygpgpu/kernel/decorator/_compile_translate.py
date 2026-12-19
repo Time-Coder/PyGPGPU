@@ -93,6 +93,7 @@ class _CompileTranslateMixin:
             type_map=self._type_map,
             argument_values=list(args),
             object_array_members=(getattr(self, "_object_array_members", None) or {}),
+            object_scene_members=(getattr(self, "_object_scene_members", None) or {}),
             argument_names=(list(argument_names) if argument_names else None),
             rt_prim_manifests=prim_manifests,
             rt_prim_definitions=shared_prim_definitions,
@@ -104,10 +105,11 @@ class _CompileTranslateMixin:
         if self._domain:
             self._apply_declared_domain(plan.translator)
         plan.translator.translate()
+        traced: bool = any(getattr(candidate, "uses_trace", False)
+                           for candidate in [plan.translator] + list(
+                               getattr(plan.translator, "phase_translators", ()) or ()))
         if backend == "hip":
-            translators = [plan.translator] + list(
-                getattr(plan.translator, "phase_translators", ()) or ())
-            if any(getattr(candidate, "uses_trace", False) for candidate in translators):
+            if traced:
                 from ...rt import hiprt
 
                 usable, reason = hiprt.available(
@@ -117,9 +119,7 @@ class _CompileTranslateMixin:
                         f"gpu.trace() has no hip implementation here: HIP RT is "
                         f"unavailable ({reason})")
         if backend == "metal":
-            translators = [plan.translator] + list(
-                getattr(plan.translator, "phase_translators", ()) or ())
-            if any(getattr(candidate, "uses_trace", False) for candidate in translators):
+            if traced:
                 from ...rt import metal_scene
 
                 usable, reason = metal_scene.available()
@@ -127,6 +127,14 @@ class _CompileTranslateMixin:
                     raise SyntaxError(
                         f"gpu.trace() has no metal implementation here: Metal Ray "
                         f"Tracing is unavailable ({reason})")
+        if traced and backend == "opencl":
+            # OpenCL has no ray traversal: the refusal names the spec's
+            # cross-backend rule (a backend without an implementation refuses
+            # by name, never silently).
+            raise SyntaxError(
+                "gpu.trace() has no opencl implementation: the OpenCL kernel language "
+                "this package targets has no ray-tracing API; trace on CUDA, HIP or "
+                "Metal, or run the python backend for the serial oracle")
         # The name has to cover what the translator actually declares. `sig` is built from
         # the *argument types* the caller passed, which do not include the extent parameters
         # derived from the body, the outer-scope values or the shared buffers -- so a body
@@ -152,6 +160,21 @@ class _CompileTranslateMixin:
         self._lower_optix_trace(plan, args, arg_types, self_types, owner, backend,
                                 argument_names, self_struct_members, self_struct_type,
                                 prim_manifests)
+
+    def _traced_scenes(self, translator: object) -> List[object]:
+        """The SCENE parameters one compiled entry's trace calls name.
+
+        The generated sources carry each traced scene's manifest, keyed by the
+        scene's kernel parameter name; a body with a trace call but no manifest
+        (a triangle scene, or one whose manifest the caller did not pass)
+        answers an empty list, which is still a traced body.
+        """
+        return list(self._rt_prim_manifests_for(translator))
+
+    @staticmethod
+    def _rt_prim_manifests_for(translator: object) -> Dict[str, object]:
+        manifests: object = getattr(translator, "rt_prim_manifests", None)
+        return dict(manifests) if isinstance(manifests, dict) else {}
 
     def _lower_optix_trace(self, plan:object, args:List[object], arg_types:List[object],
                            self_types:List[object], owner:Optional[type], backend:str,
@@ -211,6 +234,7 @@ class _CompileTranslateMixin:
             type_map=self._type_map, argument_values=list(args),
             object_array_members=(getattr(self, "_object_array_members", None) or {}),
             argument_names=(list(argument_names) if argument_names else None),
+            object_scene_members=(getattr(self, "_object_scene_members", None) or {}),
             optix=True, optix_scene_names=scene_names,
             rt_prim_manifests=dict(rt_prim_manifests or {}),
             rt_prim_definitions=optix_shared_defs, rt_prim_cache=optix_shared_cache,
@@ -310,6 +334,14 @@ class _CompileTranslateMixin:
                  or entry.get("optix_callable"))]
         plan.optix_helper_pieces.extend(
             piece for piece in optix_shared_defs if piece not in plan.optix_helper_pieces)
+        # Foreign helper files included by the generated source carry the linear
+        # primitive-traversal calls emitted by the ordinary translation. Their shared
+        # definitions live on the main translator, not on the OptiX one, so carry them
+        # into the raygen program as well; otherwise those includes name an undefined
+        # ``_rt_prim_trace_scene_*`` helper at pipeline link time.
+        plan.optix_helper_pieces.extend(
+            piece for piece in translator.rt_prim_definitions
+            if piece and piece not in plan.optix_helper_pieces)
         for dtype in optix_shared_structs:
             if dtype not in translator.rt_prim_structs:
                 translator.rt_prim_structs.append(dtype)
@@ -317,4 +349,3 @@ class _CompileTranslateMixin:
             if helper_source not in translator.device_helpers:
                 translator.device_helpers.append(helper_source)
         plan.optix_enabled = True
-
