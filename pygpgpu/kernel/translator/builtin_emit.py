@@ -147,6 +147,8 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         if name == "barrier":
             if args:
                 self._error("gpu.barrier() takes no arguments", node)
+            if getattr(self, "_hls_syntax", False):
+                self._hls_refuse("gpu.barrier()", node)
             self.uses_barrier = True
             if self._metal_syntax:
                 # The Metal barrier spins on a device counter (see
@@ -159,6 +161,8 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
             return emit_barrier(self.backend), "void"
 
         if name in ATOMIC_BUILTINS:
+            if getattr(self, "_hls_syntax", False):
+                self._hls_refuse(f"gpu.{name}()", node)
             # Every atomic is (array, index, value) except atomic_cas, which also takes the
             # value to compare against: (array, index, compare, value).
             expected:int = 4 if name == "atomic_cas" else 3
@@ -235,13 +239,13 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         kernel. On OpenCL the call is refused *by name* -- "undeclared identifier" from the
         compiler would not say which of the two the user should reach for.
         """
-        if self.launch_backend == "opencl":
+        if self.launch_backend == "opencl" or getattr(self, "_hls_syntax", False):
             self._error(
-                f"gpu.{name}() is a CUDA device intrinsic that the OpenCL backend has no "
-                f"counterpart for: the OpenCL kernel language has no such function, so "
-                f"this kernel cannot run there. Either specialize the kernel for CUDA or "
-                f"HIP, or use one of the functions the shared vocabulary lists "
-                f"(see pygpgpu.kernel.builtins)", node)
+                f"gpu.{name}() is a CUDA device intrinsic that the {self.launch_backend} "
+                f"backend has no counterpart for: the {self.launch_backend} kernel language "
+                f"has no such function, so this kernel cannot run there. Either specialize "
+                f"the kernel for CUDA or HIP, or use one of the functions the shared "
+                f"vocabulary lists (see pygpgpu.kernel.builtins)", node)
 
         # A backend whose tables carry no spelling for this name has no counterpart
         # for it -- Metal's vocabulary is its own, and it has neither the `__expf`
@@ -342,12 +346,13 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
             if not self._opencl_syntax:
                 # CUDA/HIP: one overloaded device function, the argument expression
                 # exactly once -- not a per-component expansion of it.
+                backend_key:str = "cuda" if getattr(self, "_hls_syntax", False) else self.launch_backend
                 if name in SHARED_MATH_TEMPLATES:
                     return self._vector_device_call(
-                        name, "template", SHARED_MATH_TEMPLATES[name][self.launch_backend],
+                        name, "template", SHARED_MATH_TEMPLATES[name][backend_key],
                         args, vec_t, vec_t)
                 return self._vector_device_call(
-                    name, "call", SHARED_MATH_BUILTINS[name][self.launch_backend],
+                    name, "call", SHARED_MATH_BUILTINS[name][backend_key],
                     args, vec_t, vec_t)
             # The component-wise ones: expand per component and rebuild the vector.
             components:List[str] = _vec_field_names(_vec_registry()[vec_t])
@@ -364,10 +369,15 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
 
     def _shared_math_call(self, name:str, arg_codes:List[str],
                           node:ast.Call)->str:
-        """One call to a shared math function, in the spelling this backend uses."""
+        """One call to a shared math function, in the spelling this backend uses.
+
+        HLS C++ (the fpga backend) shares CUDA's scalar spellings here (`fminf`, `sqrtf`),
+        so its table key is `cuda` rather than the backend's own name.
+        """
         table:Dict[str, str] = (SHARED_MATH_TEMPLATES[name] if name in SHARED_MATH_TEMPLATES
                                 else SHARED_MATH_BUILTINS[name])
-        if self.launch_backend not in table:
+        backend_key:str = "cuda" if getattr(self, "_hls_syntax", False) else self.launch_backend
+        if backend_key not in table:
             # The tables are keyed by backend precisely so a missing spelling cannot
             # be guessed: each one names the callee or the expression that backend
             # actually has. Say which backend and which function, instead of letting
@@ -379,9 +389,9 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         if name in SHARED_MATH_TEMPLATES:
             # The backends spell this one differently, so the template says which
             # spelling this backend uses.
-            template:str = SHARED_MATH_TEMPLATES[name][self.launch_backend]
+            template:str = SHARED_MATH_TEMPLATES[name][backend_key]
             return template.format(code=arg_codes[0])
-        device_name:str = SHARED_MATH_BUILTINS[name][self.launch_backend]
+        device_name:str = SHARED_MATH_BUILTINS[name][backend_key]
         return f"{device_name}({', '.join(arg_codes)})"
 
 

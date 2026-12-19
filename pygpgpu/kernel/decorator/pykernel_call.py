@@ -286,6 +286,10 @@ class _PykernelCallMixin:
             # running when it returns, and a pooled context may have several in flight at
             # once, so the context's own wait for them is what a pass boundary needs.
             device_obj.default_context.sync()
+        elif backend == "fpga":
+            # Each launch blocks until the circuit finishes its work loop, so there is
+            # no queued work to wait for; the context's sync is the no-op that says so.
+            device_obj.default_context.sync()
 
 
     def _invoke_python(self, instance:object, args:Tuple[object, ...],

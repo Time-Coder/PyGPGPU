@@ -241,6 +241,13 @@ class _AugassignMixin:
                       and not self._augassign_is_race_free(node.target))
                      or (outer is not None and bool(outer["writable"]))
                      or carried)
+        if getattr(self, "_hls_syntax", False) and racy:
+            # An HLS kernel runs the whole domain as one serial loop: every work item
+            # follows program order, so a "shared" location is just a variable and the
+            # plain read-modify-write of python is the answer. No atomic is emitted
+            # (and none is needed) -- this is the one place the race analysis exists
+            # for, and there is no race on a single thread.
+            racy = False
         if racy:
             atomic_name:Optional[str] = self.ATOMIC_ASSIGN_OPS.get(op_name)
             if atomic_name is None:

@@ -90,6 +90,24 @@ def dim_component(dim:int)->str:
 def emit_index(name:str, dim:int, backend:str)->str:
     opencl_name, cuda_template = INDEX_BUILTINS[name]
     component:str = dim_component(dim)
+    if backend == "fpga":
+        # An HLS kernel has no hardware work-item id: the wrapper loop's counter `_wi`
+        # is the only position there is. `get_global_id(0)` reads it; the other axes
+        # are flat-averaged away to 0 (the loop there is 1-D), and the size/group
+        # queries have no meaning -- refused rather than guessed.
+        if name in ("get_global_id", "global_id"):
+            return "_wi" if dim == 0 else "0"
+        if name in ("get_global_size", "get_local_id", "get_local_size",
+                    "get_group_id", "get_num_groups"):
+            raise SyntaxError(
+                f"{name}() is a work-item grid query; the fpga backend is a single "
+                f"serial loop over the magic-loop domain and has no thread grid "
+                f"(get_global_id(0) answers the loop index)")
+        if name == "get_work_dim":
+            return "1"
+        if name == "get_global_offset":
+            return "0"
+        return "0"
     if backend in ("opencl", "metal"):
         # Metal shares OpenCL's spelling: its generated prelude defines these as macros
         # over the attribute-decorated kernel parameters (see kernel/metal_codegen.py),

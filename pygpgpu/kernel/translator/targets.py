@@ -9,6 +9,7 @@ from .notation import (
     OuterVarEntry,
     Translated,
     WORK_GROUP_VALUES,
+    device_name,
 )
 from .vectors import (
     _C_FIELD_TYPES,
@@ -50,6 +51,10 @@ class _TargetsMixin:
             t:DeviceType = self._lookup(target.id)
             if t is None:
                 self._error(f"variable '{target.id}' used before assignment", target)
+            if isinstance(t, tuple) and len(t) == 2 and t[0] == "carried":
+                # The carried slot is a one-element buffer (`T*`): a store goes through
+                # `name[0]`, the read side's own spelling.
+                return f"{device_name(target.id)}[0]", t
             if is_ptr(t):
                 self._error(f"cannot assign to array parameter '{target.id}'", target)
             return target.id, t

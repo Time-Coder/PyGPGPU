@@ -3,8 +3,9 @@
 The `@kernel` brackets and these two helpers all accept the same
 "backend:device" syntax:
 - `list_devices()` lists every usable "backend:device" string (in default
-  backend order, backends missing at runtime are skipped); the numbering
-  matches the order pure-numeric selectors see;
+  backend order, backends missing at runtime are skipped); the entries name
+  the device by a compact short name (`cuda:rtx4070laptop`, `opencl:cpu`, ...),
+  with `:<ordinal>` appended when two devices of one backend share it;
 - `get_device(sel)` returns the matching Device object (each backend's existing
   Device class; no new class is introduced);
 - the device part inside brackets accepts three forms: a numeric index / a

@@ -252,6 +252,37 @@ def test_merge_source_refreshes_a_changed_definition():
     assert source_paths.merge_source(merged, after) == merged
 
 
+def test_an_hls_piece_with_helper_and_top_is_idempotent():
+    """The fpga backend renders one HLS kernel as two definitions in one piece (the static
+    `_wi` helper and the `extern "C"` top separated by a blank line). Re-appending it must
+    not duplicate the top (the first append leaves the file split on that blank line)."""
+    with tempfile.TemporaryDirectory() as directory:
+        path: str = str(pathlib.Path(directory) / "mod.cpp")
+        source_python: str = str(pathlib.Path(directory) / "mod.py")
+        pathlib.Path(source_python).write_text("# v1\n", encoding="utf-8")
+        digest: str = source_paths.python_source_digest(source_python)
+        piece: str = (
+            "static void vecadd_aa_wi(float* a, float* b, float* out, int n, const int _wi)\n"
+            "{\n"
+            "    out[_wi] = (a[_wi] + b[_wi]);\n"
+            "}\n"
+            "\n"
+            'extern "C" void vecadd_aa(float* a, float* b, float* out, int n)\n'
+            "{\n"
+            "for (int _wi = 0; _wi < (n); ++_wi)\n"
+            "{\n"
+            "    vecadd_aa_wi(a, b, out, n, _wi);\n"
+            "}\n"
+            "}\n")
+        source_paths.append_source(path, [], [piece], source_python, source_digest=digest)
+        once: str = pathlib.Path(path).read_text(encoding="utf-8")
+        source_paths.append_source(path, [], [piece], source_python, source_digest=digest)
+        twice: str = pathlib.Path(path).read_text(encoding="utf-8")
+        assert once == twice, twice
+        assert twice.count('extern "C" void vecadd_aa(') == 1, twice
+        assert twice.count("static void vecadd_aa_wi(") == 1, twice
+
+
 # ---------------------------------------------------------------------------
 # The name covers the declaration
 # ---------------------------------------------------------------------------

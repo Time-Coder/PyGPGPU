@@ -61,8 +61,10 @@ from .devices import (
     _parse_selector,
     _probe_backend,
     _resolve_device,
-    available_devices,
     get_device,
+)
+from .device_listing import (
+    available_devices,
     list_devices,
 )
 from .type_map import (

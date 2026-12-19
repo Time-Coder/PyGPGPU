@@ -14,6 +14,7 @@ from typing import (
 from .device_select import (
     _device_match_keys,
     _parse_selector,
+    short_device_name,
 )
 
 # The order every backend is tried in when nothing better names one: the driver runtimes
@@ -239,6 +240,9 @@ def _graph_target(kernel_entries:Optional[DefaultDeviceEntries]=None
 
 def _backend_devices(backend:str)->List[object]:
     """Enumerate the backend's device list (order = numbering used by plain-numeric selectors); raises when the runtime is missing."""
+    if backend == "fpga":
+        from ...fpga.oop.devices import Devices
+        return list(Devices)
     if backend == "opencl":
         from ...opencl.oop.platforms import Platforms
         return [d for platform in Platforms for d in platform.devices]
@@ -266,6 +270,18 @@ def _probe_backend(backend:str)->Optional[str]:
     enumerate its devices. The variable is set only by this repository's own workflow;
     no user machine and no dev Mac ever sets it, so this changes nothing elsewhere.
     """
+    if backend == "fpga":
+        # FPGA is opt-in: it is not in DEFAULT_BACKEND_ORDER, so it is only probed
+        # when a selector names it -- the probe here is for a bracket/selector
+        # resolution, the same "is this backend usable on this machine" question
+        # the GPU backends answer.
+        try:
+            if _backend_devices("fpga"):
+                return "fpga"
+            _probe_failure_of["fpga"] = "no FPGA devices"
+        except Exception as failure:
+            _probe_failure_of["fpga"] = f"{type(failure).__name__}: {failure}"
+        return None
     if (backend == "metal"
             and os.environ.get("PYGPGPU_RUNNER_PARAVIRTUAL", "") == "1"):
         _probe_failure_of[backend] = "quarantined by PYGPGPU_RUNNER_PARAVIRTUAL"
@@ -351,6 +367,9 @@ def _resolve_device(backend:str, device_sel:Optional[str])->Tuple[object, str]:
             # fell back to the probe's never-raise answer, so the useful error is the
             # whole machine's, not this one backend's.
             raise RuntimeError(_no_runtime_message())
+        if backend == "fpga":
+            from ...fpga.oop.devices import no_vitis_message
+            raise RuntimeError(no_vitis_message())
         raise RuntimeError(f"no {backend} devices found")
 
     if device_sel is None or device_sel.strip() == "":
@@ -376,6 +395,16 @@ def _resolve_device(backend:str, device_sel:Optional[str])->Tuple[object, str]:
         return devices[i], devices[i].name
 
     matches:List[object] = [d for d in devices if _device_match_keys(sel, d)]
+    low_sel:str = sel.lower()
+    exact:List[object] = [
+        d for d in matches
+        if (str(getattr(d, "name", "")).lower() == low_sel
+            or short_device_name(str(getattr(d, "name", "") or "")) == low_sel)]
+    if exact:
+        # An exact device name (or its short list spelling) wins over a substring hit:
+        # `fpga:xc7z020` names that device, not the first part whose name merely
+        # contains it (`xc7z020i`).
+        matches = exact
     if not matches:
         # A misspelled BACKEND reaches here as a device name, because a bare device name is
         # a documented spelling (`k["opencl:gfx1036"]`, `k["gfx1036"]`) and the selector
@@ -393,28 +422,6 @@ def _resolve_device(backend:str, device_sel:Optional[str])->Tuple[object, str]:
     if index >= len(matches):
         raise ValueError(f"device match index {index} out of range for '{sel}' ({len(matches)} matches)")
     return matches[index], matches[index].name
-
-
-def list_devices()->List[str]:
-    """List all available "backend:device" selector strings, ordered by DEFAULT_BACKEND_ORDER.
-
-    Returns a list like ["cuda:0", "hip:0", "opencl:0", "opencl:1", ...]; the numbering
-    matches the device order used by plain-numeric selectors; backends whose runtime is
-    missing are skipped. Results can be passed directly to `get_device()` or kernel brackets.
-    """
-    selectors:List[str] = []
-    for backend in DEFAULT_BACKEND_ORDER:
-        try:
-            devices:List[object] = _backend_devices(backend)
-        except Exception:
-            continue
-        for i in range(len(devices)):
-            selectors.append(f"{backend}:{i}")
-    return selectors
-
-
-# The name this function had before; kept so existing call sites keep working.
-available_devices = list_devices
 
 
 def get_device(selector:str)->object:

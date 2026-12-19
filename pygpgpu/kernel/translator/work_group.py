@@ -38,6 +38,12 @@ class _WorkGroupMixin:
         """
         call:ast.Call = node.value
         builtin:str = self._builtin_call_name(call) or PER_GROUP_BUILTINS[0]
+        if getattr(self, "_hls_syntax", False):
+            self._error(
+                f"{builtin}() has no HLS implementation yet: the FPGA backend translates "
+                f"the whole domain as one serial loop, and an HLS work-group buffer would "
+                f"need a `#pragma HLS ARRAY_*` partition rather than the shared-memory "
+                f"spelling of the GPU backends", call)
         per_group:bool = builtin in PER_GROUP_BUILTINS
         if len(call.args) != 2 or call.keywords:
             self._error(f"{builtin}(shape, dtype) takes exactly 2 arguments", call)

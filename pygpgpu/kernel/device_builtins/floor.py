@@ -105,6 +105,7 @@ PYTHON_FLOOR_QUALIFIERS:Dict[str, str] = {
     "cuda": "__device__ static inline",
     "hip": "__device__ static inline",
     "metal": "static inline",
+    "fpga": "static inline",
 }
 
 

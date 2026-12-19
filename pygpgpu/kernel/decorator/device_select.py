@@ -1,8 +1,10 @@
 # What a selector string means: the backend aliases, the device match, the work-size bracket.
 from __future__ import annotations
 
+import re
 from typing import (
     Dict,
+    List,
     Optional,
     Tuple,
 )
@@ -16,6 +18,9 @@ _BACKEND_ALIASES:Dict[str, str] = {
     "cuda": "cuda", "cu": "cuda",
     "hip": "hip", "rocm": "hip", "amd": "hip",
     "metal": "metal", "mtl": "metal",
+    # The FPGA backend: HLS C++ compiled by the Vitis toolchain. A device is one of
+    # the platforms the local Vitis installation supports (`fpga:vek280_base`, ...).
+    "fpga": "fpga",
     # The pure-python backend: no translation, no device, serial execution on the host.
     "python": "python", "py": "python", "host": "python",
 }
@@ -120,7 +125,9 @@ def _device_match_keys(sel:str, device:object)->bool:
 
     A selector matches by substring against the device's name, vendor and arch, plus a
     small table of vendor aliases so a short, commonly written vendor name works even
-    when the driver reports the full company name.
+    when the driver reports the full company name. The selector also matches the compact
+    short name (`short_device_name`: `rtx4070laptop`), which is what `list_devices()`
+    spells, so a listed entry can be passed back as a bracket selector.
     """
     low:str = sel.lower()
     vendor:str = (getattr(device, "vendor", "") or "").lower()
@@ -128,6 +135,35 @@ def _device_match_keys(sel:str, device:object)->bool:
 
     if low in device.name.lower() or low in vendor or low in arch:
         return True
+    slug:str = short_device_name(str(getattr(device, "name", "") or ""))
+    if slug and low in slug:
+        return True
 
     alias:Optional[str] = _VENDOR_ALIASES.get(low)
     return alias is not None and alias in vendor
+
+
+# Words that name the vendor or the device class rather than the model. Dropping them
+# turns a driver's verbose device name into a short, recognizable selector.
+_NAME_STOP_WORDS:frozenset = frozenset({
+    "nvidia", "amd", "intel", "apple", "qualcomm", "arm", "advanced", "micro",
+    "devices", "inc", "corporation", "corp", "technologies", "technology", "ltd",
+    "geforce", "gpu", "graphics", "graphic",
+})
+
+
+def short_device_name(name:str)->str:
+    """A compact lowercase spelling of a device name, used in `list_devices()` selectors.
+
+    `NVIDIA GeForce RTX 4070 Laptop GPU` -> `rtx4070laptop`, `AMD Radeon(TM) 610M` ->
+    `radeon610m`. The transformation: lowercase, drop trademark marks, split on
+    non-alphanumeric characters, drop vendor/class stop words (`nvidia`, `geforce`,
+    `gpu`, ...), and join the remaining tokens. A name whose tokens are all stop words
+    (or that has none) falls back to the raw token join, and finally to the name itself.
+    """
+    text:str = re.sub(r"\((?:tm|r|c)\)", " ", name.lower())
+    tokens:List[str] = re.findall(r"[a-z0-9_]+", text)
+    if not tokens:
+        return re.sub(r"\s+", "", name.lower())
+    kept:List[str] = [token for token in tokens if token not in _NAME_STOP_WORDS]
+    return "".join(kept or tokens)

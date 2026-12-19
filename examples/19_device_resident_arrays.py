@@ -30,8 +30,9 @@ print("device-resident arrays: pygpgpu.numpy")
 print("devices:", ", ".join(list_devices()))
 
 n = 1024
-backend = "cuda" if "cuda:0" in list_devices() else (
-    "hip" if "hip:0" in list_devices() else "opencl")
+_available = list_devices()
+backend = ("cuda" if any(s.startswith("cuda:") for s in _available) else
+           "hip" if any(s.startswith("hip:") for s in _available) else "opencl")
 
 # ---------------------------------------------------------------- 1. construction
 title("1. Constructing a device-resident array")
@@ -98,8 +99,9 @@ print("view and parent still agree:", float(grid[0, 1]) == float(col[0]))
 # ---------------------------------------------------------------- 5. cross-device
 title("5. Copying between devices stages through the host")
 
-others = [name for name in ("cuda:0", "hip:0", "opencl:0")
-          if name in list_devices() and name.split(":")[0] != backend]
+others = [selector for selector in list_devices()
+          if selector.split(":")[0] in ("cuda", "hip", "opencl")
+          and selector.split(":")[0] != backend]
 if others:
     other = others[0]
     # The newest content is what gets moved, so a chain of writes on several devices

@@ -8,10 +8,12 @@ from typing import Dict, List, Optional, Tuple
 
 
 # The extension a generated source needs, per backend.
-EXTENSIONS: Dict[str, str] = {"opencl": "cl", "cuda": "cu", "hip": "hip", "metal": "metal"}
+EXTENSIONS: Dict[str, str] = {"opencl": "cl", "cuda": "cu", "hip": "hip", "metal": "metal",
+                              "fpga": "cpp"}
 # The cache folder a backend writes into.
 CACHE_FOLDERS: Dict[str, str] = {"opencl": "__clcache__", "cuda": "__cucache__",
-                                 "hip": "__hipcache__", "metal": "__metalcache__"}
+                                 "hip": "__hipcache__", "metal": "__metalcache__",
+                                 "fpga": "__fpgacache__"}
 
 
 # The directory name for a python file from the standard library, and for one from an

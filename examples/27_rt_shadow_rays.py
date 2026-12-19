@@ -121,7 +121,7 @@ def main() -> None:
     reference = _render_frame("python")
     print(_frame(reference))
 
-    if "cuda:0" not in list_devices():
+    if not any(selector.startswith("cuda:") for selector in list_devices()):
         print("\nno cuda device; the interpreter frame is above.")
         return
     on_rt_cores = _render_frame("cuda")

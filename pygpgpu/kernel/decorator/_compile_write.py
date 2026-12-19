@@ -226,6 +226,16 @@ class _CompileWriteMixin:
         plan.quaternion_needs.update(plan.member_quaternion_needs)
         for entry in plan.device_cache.values():
             plan.quaternion_needs.update(entry.get("quaternion_needs") or ())
+        # The HLS dialect header: the shared generated source spells the toolchain-specific
+        # parts (the top function, the interface and pipeline directives) as macros, and the
+        # toolchain's header defines them. It is installed under the cache's
+        # include/<toolchain>/ folder; the include line is spelled per generated file below,
+        # relative to that file's own directory.
+        plan.dialect_header_path:str = ""
+        if getattr(plan.translator, "_hls_syntax", False):
+            from ...fpga.toolchains import install_dialect_header
+
+            plan.dialect_header_path = install_dialect_header(self._cache_dir(backend))
         plan.include_lines:str = ""
         if plan.quaternion_needs:
             from .. import quaternion as quaternion_header
@@ -365,6 +375,12 @@ class _CompileWriteMixin:
         # all of them in one file. The header comes first because C needs a type before the
         # function that names it, and a callee before its caller.
         plan.own_header:List[str] = []
+        if plan.dialect_header_path:
+            # The dialect header comes first: every generated definition below spells the
+            # toolchain-specific parts as its macros, and the include is relative to this
+            # file's own directory.
+            plan.own_header.append(source_paths.include_line(plan.own_path,
+                                                             plan.dialect_header_path))
         if backend == "metal":
             # Metal's prelude: the `#include <metal_stdlib>` and the macros that give the
             # shared body its OpenCL index spellings (see kernel/metal_codegen.py). It
@@ -401,6 +417,10 @@ class _CompileWriteMixin:
             # would put every declaration in every file, which is a cycle of includes and a
             # duplicate definition in the one file two modules share.
             plan.foreign_header:List[str] = []
+            if plan.dialect_header_path:
+                # Spelled from THIS file's directory, like the helper include below.
+                plan.foreign_header.append(source_paths.include_line(
+                    plan.path, plan.dialect_header_path))
             # This file's own declarations: what ITS entries call, spelled against the
             # whole compilation's callee set (a helper defined in the kernel's file sits
             # behind this file's include, and C refuses a call it has not seen declared).

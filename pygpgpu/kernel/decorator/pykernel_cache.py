@@ -51,6 +51,11 @@ class _PykernelCacheMixin:
             program:object = MetalProgram(source_path, device=device_obj)
             return program.kernels[c_name]
 
+        if backend == "fpga":
+            from ...fpga.oop.program import Program as FpgaProgram
+            program:object = FpgaProgram(source_path, device_obj)
+            return program.kernels[c_name]
+
         from ...cuda.oop.program import Program as CUProgram
 
         device_obj.default_context.make_current()

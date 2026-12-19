@@ -230,6 +230,11 @@ class _ImagesMixin:
         for a sampled image (the access that allows `sample()` with a filter),
         `write` for a stored one.
         """
+        if getattr(self, "_hls_syntax", False):
+            self._error(
+                "an Image parameter is not supported on the fpga backend: HLS C++ has "
+                "no image type to declare and no sampler call to emit. Read the image's "
+                "array on the host (img.data) and pass that array instead", None)
         if self.backend == "metal":
             return self._metal_texture_type(name, image_t)
         if self._opencl_syntax:

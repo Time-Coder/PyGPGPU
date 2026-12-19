@@ -62,7 +62,8 @@ def guard_macro(path: str) -> str:
 
 #: The cache folder a generated file sits in, as a marker. A generated source always lives
 #: below one of these, so everything after it is the file's path inside the cache tree.
-_CACHE_MARKERS: tuple = ("__cucache__/", "__clcache__/", "__hipcache__/", "__metalcache__/")
+_CACHE_MARKERS: tuple = ("__cucache__/", "__clcache__/", "__hipcache__/", "__metalcache__/",
+                         "__fpgacache__/")
 
 
 def _tree_relative_path(path: str) -> str:
@@ -153,6 +154,14 @@ def _is_fixed_header_include(line: str) -> bool:
     """True for the `#include` of a header this package installs into the cache.
 
     Those live in the cache's `include/` folder (see `complex.include_line` /
-    `quaternion.include_line`), which is what the quoted path names.
+    `quaternion.include_line`), which is what the quoted path names. The HLS dialect
+    header (`include/<toolchain>/hls_dialect.h`) is one of them; a generated source in a
+    module subdirectory reaches it through `../include/...`, and that spelling is fixed
+    too -- the header has to precede the definitions that spell its macros.
     """
-    return line.lstrip().startswith(f'#include "{INCLUDE_FOLDER}/')
+    stripped: str = line.lstrip()
+    if stripped.startswith(f'#include "{INCLUDE_FOLDER}/'):
+        return True
+    if stripped.startswith('#include "') and stripped.endswith('/hls_dialect.h"'):
+        return True
+    return False

@@ -12,9 +12,10 @@ from .predicates import (
     is_image,
     is_ptr,
 )
+from .hls_render import _HlsRenderMixin
 
 
-class _RenderMixin:
+class _RenderMixin(_HlsRenderMixin):
     # The Metal render flags, class-level defaults so a translator that never
     # touched a barrier or a 64-bit atomic answers False without init work (see
     # `metal_codegen.barrier` and `atomics._emit_metal_cas_loop` for what each
@@ -434,6 +435,8 @@ class _RenderMixin:
         return f"{prefix}\n{body}" if body else prefix
 
     def render_kernel(self, c_name:str)->str:
+        if self._hls_syntax:
+            return self._render_hls_kernel(c_name)
         params:List[str] = self.parameter_declarations()
 
         if self._metal_syntax:

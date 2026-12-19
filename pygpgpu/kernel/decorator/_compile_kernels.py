@@ -71,7 +71,14 @@ class _CompileKernelsMixin:
                 # Rewriting the generated files here would discard the sibling kernels
                 # other compiles of this module accumulated, so a KeyError reports as it is.
                 raise
-            except Exception:
+            except Exception as failure:
+                # A backend whose compiler reports a *source* error (Vitis HLS: HlsCompileError)
+                # is telling us the generated text is wrong, not damaged: the heal path below
+                # re-renders the same text and would fail the same way, paying a second
+                # synthesis for nothing. Only a build error that might be stale-file damage
+                # takes the rewrite-and-retry path.
+                if type(failure).__name__ == "HlsCompileError":
+                    raise
                 # A file can be damaged in ways the digest sidecar cannot see: text from a
                 # previous package version whose generated shape changed (the forward-
                 # declaration block did not exist before the owner-identity fix), a crashed

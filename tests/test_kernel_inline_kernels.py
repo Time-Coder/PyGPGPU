@@ -263,7 +263,7 @@ def _double_child(a:np.ndarray, out:np.ndarray)->None:
 
 def _require_cuda()->None:
     """Skip unless this machine has CUDA: a device-side launch needs dynamic parallelism."""
-    if "cuda:0" not in pygpgpu.list_devices():
+    if not any(selector.startswith("cuda:") for selector in pygpgpu.list_devices()):
         pytest.skip("a device-side launch needs CUDA's dynamic parallelism")
 
 

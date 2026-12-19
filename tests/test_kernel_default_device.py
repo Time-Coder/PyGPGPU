@@ -270,11 +270,33 @@ def test_a_bracketless_call_lands_on_the_named_device():
 
 @pytest.mark.skipif(not DEVICE_BACKENDS, reason="needs a device backend")
 def test_a_bare_device_name_selects_the_backend_that_owns_it():
-    selector = devices.list_devices()[0]
+    from pygpgpu.kernel.decorator import device_listing
+
+    selector = device_listing.list_devices()[0]
     add = _add_on(selector)
 
     _run_add(add)
     assert add.backend == selector.split(":", 1)[0]
+
+
+def test_a_list_entry_names_the_device_and_disambiguates_duplicates(monkeypatch):
+    """`list_devices()` spells each entry `backend:<short name>`; two devices of one
+    backend sharing a short name carry the ordinal the selector parser already reads."""
+
+    class _Fake:
+        def __init__(self, name):
+            self.name = name
+
+    from pygpgpu.kernel.decorator import device_listing
+
+    monkeypatch.setattr(device_listing, "DEFAULT_BACKEND_ORDER", ("cuda",))
+    monkeypatch.setattr(device_listing, "_backend_devices", lambda backend: (
+        [_Fake("NVIDIA GeForce RTX 4070 Laptop GPU"),
+         _Fake("NVIDIA GeForce RTX 4070 Laptop GPU"),
+         _Fake("AMD Radeon(TM) 610M")]
+        if backend == "cuda" else []))
+    entries = device_listing.list_devices()
+    assert entries == ["cuda:rtx4070laptop:0", "cuda:rtx4070laptop:1", "cuda:radeon610m"]
 
 
 @pytest.mark.skipif(len(DEVICE_BACKENDS) < 2, reason="needs two device backends")

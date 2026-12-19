@@ -70,6 +70,10 @@ class _EmitMixin:
         """
         if self._optix_syntax:
             return "(int)optixGetLaunchIndex().x"
+        if self._hls_syntax:
+            # An HLS kernel has no hardware work-item id: the chip function loops over
+            # the whole domain serially, and the loop counter is the only index there is.
+            return "_wi"
         if self._opencl_syntax:
             return "get_global_id(0)"
         return "(int)(blockIdx.x * blockDim.x + threadIdx.x)"

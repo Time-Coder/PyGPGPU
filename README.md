@@ -108,9 +108,41 @@ Python >= 3.7. Bring your own GPU runtime — any one of them is enough:
 | CUDA | NVIDIA driver (includes NVRTC) | The CUDA Toolkit is not required for kernels; `cuda_libraries` (gemm, fft, ...) does need it — its cuBLAS/cuFFT/... DLLs ship with the toolkit |
 | HIP | AMD HIP SDK | Compiles through the SDK's clang; point `PYGPGPU_HIP_INCLUDES` at extra include dirs if needed |
 | Metal | macOS on a real Apple GPU | Compiles through the framework's own runtime; a Mac VM has no Metal device |
+| FPGA (fpga) | Vitis installed (source `settings64.sh`/`.bat` or set `XILINX_VITIS`) | Opt-in, not probed: `k["fpga"]`/`k["fpga:<platform or part>"]` (e.g. `fpga:xc7a200t`, `fpga:xc7z020`); HLS C++ via `v++ --compile --mode hls`; a connected FPGA card is needed to program/run. C synthesis itself needs no license; the supported parts follow the installed Vivado license tier (Versal parts need a paid tier, 7-series/Zynq-7000 are in the free BASIC tier). Devices are the platforms whose board part is installed (`<Vitis>/data/installed.devices`) plus the installed devices themselves as part-level targets |
 | Python | nothing | Selected explicitly with `k["python"]`, never probed |
 
 Without an explicit backend, `@kernel` probes **cuda -> hip -> metal -> opencl** and takes the first that enumerates a device — except on **macOS**, where **metal** leads (`metal -> cuda -> hip -> opencl`): Apple machines ship no CUDA or HIP runtime, and macOS's OpenCL is deprecated, so the native backend is what a Mac should find first.
+
+### FPGA on a Zynq-7020 board
+
+`@kernel` compiled for the fpga backend is HLS C++ with two AXI-Lite bundles (`control`: `ap_start`/`ap_done` + scalars; `control_r`: the `m_axi` pointer base addresses) and one `m_axi` port per array. On a **Zynq-7020** board the kernel runs in the PL and the board's ARM (PS) runs Linux, so the host reaches it over **Ethernet**.
+
+**Connect the device to the board once** (the address and the deployment settings; nothing has to be running on the board yet):
+
+```python
+from pygpgpu import get_device
+
+device = get_device("fpga:xc7z020")
+device.connect("root@192.168.1.50:9000",
+               board_part="digilentinc.com:zybo-z7-20:part0:1.1",
+               ddr_base=0x10000000, ddr_size=0x01000000)   # a DDR range Linux does not use
+```
+
+`kind` names the transport (`pygpgpu.fpga.Kind`, e.g. `Kind.LINUX_AGENT`, the default) and `build_tcl` the Vivado script that packages a kernel into the bitstream (default: the Zynq-7020 template). The board model stays out of both: `board_part`, the DDR range and the address are `connect()` arguments.
+
+**Then just call the kernel.** The first call does the rest -- everything that depends on the kernel:
+
+```python
+k["fpga:xc7z020"](a, b, out)
+```
+
+It synthesizes the `.xo` (Vitis HLS); sees the board agent is absent or stale and copies the stdlib-only agent files over SSH (`python3 -V` is checked); runs `pygpgpu/fpga/zynq/build_bitstream.tcl` in Vivado (PS + HLS IP + `m_axi` -> `S_AXI_HP0`, so the kernel reads/writes DDR directly); flashes the `.bit` over JTAG with `xsdb`; copies the kernel's register map to the board; restarts the agent with the kernel's AXI-Lite bases; and launches: arrays and scalars go over TCP, write-back arrays come home. Needs `vivado`/`xsdb` (next to the Vitis root or on PATH, or pass `vivado=`/`xsdb=`), `ssh`/`scp`, and a board that already runs a Zynq Linux image (SD card).
+
+**Checking whether a board is deployed.** `device.deploy_status()` probes the connected address (the agent's `hello`, short timeout) and answers a `DeployStatus`: `reachable`, `agent_current` (the agent's digest `agent_version` equals this checkout's `agent_fingerprint()`), `kernels` (what the board serves), `address`, and `deployed` (`reachable` and current). The same digest gates the push: an agent already reporting it is left alone, and a bitstream built earlier for the same `.xo` and part is reused (a marker beside the `.bit`), so a re-flash after a reboot costs no Vivado run. `device.deploy(address, ...)` is the same as `connect(...)` plus pushing the agent right away (`force=True` re-copies even when current).
+
+Already running a bitstream and agent by hand? `device.connect("192.168.1.50:9000")` (no settings) is enough; `device.disconnect()` drops the connection. A device with no connection (and no XRT card) raises `NoFpgaDeviceError` after the compile succeeded.
+
+The board-side agent is `python3 -m pygpgpu.fpga.zynq.agent_main --control <base> --control-r <base> --ddr <scratch base> --ddr-size <size> --map-dir <dir> --port 9000` (what the first kernel call starts over SSH). JTAG only loads the bitstream; data and parameters travel over TCP to the agent, which owns the AXI-Lite registers and the DDR scratch. `build_bitstream.tcl` is a template: pin/speed settings come from the board files of your board.
 
 ## What importing pygpgpu changes
 

@@ -260,10 +260,14 @@ def test_to_host_takes_no_device_choice():
 # ---------- cross-device ----------
 
 def _second_backend(backend: str):
-    """A backend other than this one that has a device, as a ``backend:0`` selector."""
+    """A backend other than this one that has a device, as its `list_devices()` selector."""
+    selectors = pygpgpu.list_devices()
     for name in ("cuda", "hip", "opencl"):
-        if name != backend and pygpgpu.list_devices().count(f"{name}:0"):
-            return f"{name}:0"
+        if name != backend:
+            owned = [selector for selector in selectors
+                     if selector.split(":", 1)[0] == name]
+            if owned:
+                return owned[0]
     return None
 
 

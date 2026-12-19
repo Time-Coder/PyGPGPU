@@ -77,6 +77,12 @@ class _PrintEmitMixin(_PrintRecordMixin, _PrintFStringMixin, _PrintPercentFormat
                 "generated printf call sites makes the driver drop the device on this "
                 "runtime. Run the kernel with the opencl or cuda backend to see its output, "
                 "or write results into an array and inspect them on the host", call)
+        if getattr(self, "_hls_syntax", False):
+            self._error(
+                "print() is not supported on the fpga backend: HLS C++ has no device "
+                "printf the XRT runtime would surface. Write results into an array and "
+                "inspect them on the host, or run the kernel with the opencl or cuda "
+                "backend to see its output", call)
         # sep/end are fixed text, so both can be folded into the format string. file and
         # flush are not translated: there is only one device output stream.
         separator, terminator = self._print_sep_end(call)

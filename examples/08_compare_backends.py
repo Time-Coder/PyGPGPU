@@ -15,16 +15,16 @@ Run:
     python examples/08_compare_backends.py
 
 Typical output shape:
-    cuda:0   NVIDIA ...     12.3 ms
-    hip:0    AMD Radeon ... 18.7 ms
-    opencl:0 NVIDIA ...     14.1 ms
-    opencl:1 AMD gfx1036 ... 22.4 ms
+    cuda:rtx4070laptop    NVIDIA ...     12.3 ms
+    hip:radeon610m       AMD Radeon ... 18.7 ms
+    opencl:rtx4070laptop NVIDIA ...     14.1 ms
+    opencl:gfx1036       gfx1036 ...    22.4 ms
 (A missing backend simply leaves out its rows.)
 """
 import time
 import numpy as np
 
-from pygpgpu import kernel, list_devices, get_device
+from pygpgpu import DEFAULT_BACKEND_ORDER, kernel, list_devices, get_device
 
 N = 4 * 1024 * 1024          # data size
 REPEATS = 8                  # repeats per device (median is taken)
@@ -38,7 +38,8 @@ def saxpy(x: np.ndarray, y: np.ndarray, out: np.ndarray, alpha: float):
 
 
 def main():
-    sel = list_devices()
+    sel = [selector for selector in list_devices()
+           if selector.split(":", 1)[0] in DEFAULT_BACKEND_ORDER]
     if not sel:
         print("This machine has no usable GPU backend.")
         return

@@ -108,9 +108,41 @@ Python >= 3.7。GPU 运行时按需自备——任一即可:
 | CUDA | NVIDIA 驱动(含 NVRTC) | 跑 kernel 不需要 CUDA Toolkit;但 `cuda_libraries`(gemm、fft 等)需要 —— 它绑定的 cuBLAS/cuFFT 等 DLL 随 Toolkit 安装 |
 | HIP | AMD HIP SDK | 编译走 SDK 自带的 clang; 头文件不在默认路径时用 `PYGPGPU_HIP_INCLUDES` 指定 |
 | Metal | 真实 Apple GPU 上的 macOS | 走框架自带的运行期编译器; Mac 虚拟机没有 Metal 设备 |
+| FPGA (fpga) | 安装 Vitis（source `settings64.sh`/`.bat` 或设置 `XILINX_VITIS`） | 需显式选择，不参与自动探测：`k["fpga"]` / `k["fpga:<platform>"]`；经 `v++ --compile --mode hls` 综合 HLS C++；烧写/运行需要连接 FPGA 板卡。C 综合本身不需要 license；可综合的器件取决于已安装的 Vivado license 档位（Versal 器件需付费档，7 系列/Zynq-7000 属免费 BASIC 档）设备包括板卡器件已安装（`<Vitis>/data/installed.devices`）的平台，以及已安装的器件本身（part 级目标，如 `fpga:xc7a200t`、`fpga:xc7z020`） |
 | Python | 无 | 用 `k["python"]` 显式选择, 不参与自动探测 |
 
 `@kernel` 未指定后端时, 按 **cuda -> hip -> metal -> opencl** 顺序探测, 取第一个枚举到设备的后端 —— **macOS 上例外**: Metal 排在最前 (`metal -> cuda -> hip -> opencl`)。Apple 机器没有 CUDA/HIP 运行时, macOS 自带的 OpenCL 又已废弃, 所以原生后端才是 Mac 应该最先找到的。
+
+### Zynq-7020 板上的 FPGA
+
+fpga 后端编译出来的 `@kernel` 是 HLS C++：两个 AXI-Lite bundle（`control`：`ap_start`/`ap_done` + 标量；`control_r`：`m_axi` 指针的基址寄存器）和每个数组一个 `m_axi` 端口。在 **Zynq-7020** 板上，kernel 跑在 PL 里，板上的 ARM（PS）跑 Linux，所以主机通过**以太网**与它通信。
+
+**把设备连到板子一次**（地址 + 部署设置；此时板上还不需要有 agent 在跑）：
+
+```python
+from pygpgpu import get_device
+
+device = get_device("fpga:xc7z020")
+device.connect("root@192.168.1.50:9000",
+               board_part="digilentinc.com:zybo-z7-20:part0:1.1",
+               ddr_base=0x10000000, ddr_size=0x01000000)   # Linux 不用的 DDR 区域
+```
+
+`kind` 名名连接方式（`pygpgpu.fpga.Kind`，例如默认的 `Kind.LINUX_AGENT`），`build_tcl` 是把 kernel 打包成 bitstream 的 Vivado 脚本（默认用 Zynq-7020 模板）。两者都不包含板子型号：`board_part`、DDR 区间与地址是 `connect()` 的参数。
+
+**然后直接调用 kernel** —— 第一次调用做完余下的一切（与 kernel 相关的部分）：
+
+```python
+k["fpga:xc7z020"](a, b, out)
+```
+
+调用会先综合出 `.xo`（Vitis HLS）；发现板上 agent 不在或不是当前版本，就经 SSH 拷贝纯标准库的 agent 文件（会检查 `python3 -V`）；在 Vivado 里跑 `pygpgpu/fpga/zynq/build_bitstream.tcl`（PS + HLS IP + `m_axi` -> `S_AXI_HP0`，kernel 直接读写 DDR）；用 `xsdb` 经 JTAG 烧 `.bit`；把该 kernel 的寄存器映射拷到板子；用新的 AXI-Lite 基址重启 agent；然后 launch：数组和标量走 TCP，写出数组读回。需要 `vivado`/`xsdb`（在 Vitis 根目录旁或在 PATH 里，也可传 `vivado=`/`xsdb=`）、`ssh`/`scp`，以及一块已跑 Zynq Linux 镜像的板子（SD 卡启动）。
+
+**检测是否已部署**：`device.deploy_status()` 探测已连地址（agent 的 `hello`，短超时），返回 `DeployStatus`：`reachable`、`agent_current`（agent 的摘要 `agent_version` 等于本 checkout 的 `agent_fingerprint()`）、`kernels`（板上服务的 kernel 列表）、`address`，以及 `deployed`（可达且 agent 为当前版本）。同一摘要也决定是否拷贝：agent 已是当前版本就不重复推；同一 `.xo` 与器件此前构建过 bitstream（`.bit` 旁有标记）就复用，只需重新烧写，无需再跑 Vivado。`device.deploy(address, ...)` 等价于 `connect(...)` 并立即推 agent（`force=True` 强制重推）。
+
+已经手动跑着 bitstream 和 agent？只 `device.connect("192.168.1.50:9000")`（不带设置）即可；`device.disconnect()` 断开连接。未连接的设备（且没有 XRT 卡）在编译成功后抛 `NoFpgaDeviceError`。
+
+板端 agent 是 `python3 -m pygpgpu.fpga.zynq.agent_main --control <base> --control-r <base> --ddr <scratch base> --ddr-size <size> --map-dir <dir> --port 9000`（第一次 kernel 调用经 SSH 启动的就是它）。JTAG 只负责加载 bitstream；数据与参数经 TCP 发给 agent，由 agent 负责 AXI-Lite 寄存器与 DDR scratch。`build_bitstream.tcl` 是模板：引脚/速率等约束来自你自己板子的 board files。
 
 ## 导入 pygpgpu 会改变什么
 

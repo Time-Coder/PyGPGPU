@@ -76,6 +76,29 @@ def _definition_identity(code: str) -> Optional[str]:
 
 
 
+def _rendered_definitions(piece: str) -> List[str]:
+    """The definitions one rendered piece carries.
+
+    Usually one: a body's blank lines are its own. A backend may render several
+    definitions in one piece separated by blank lines -- the fpga backend's HLS kernel
+    is a static work-item helper followed by the top function -- and each of those has a
+    signature line of its own. A piece whose blank-line split yields more than one
+    identity-bearing part is split so each definition merges against its own group in
+    the file; a piece with one identity stays whole (its blank lines are body).
+    """
+    parts: List[str] = piece.split("\n\n")
+    identities: List[Optional[str]] = [_definition_identity(part) for part in parts]
+    if sum(1 for identity in identities if identity is not None) <= 1:
+        return [piece]
+    grouped: List[str] = []
+    for part, identity in zip(parts, identities):
+        if identity is None and grouped:
+            grouped[-1] = grouped[-1] + "\n\n" + part
+        else:
+            grouped.append(part)
+    return grouped
+
+
 def _merge_definitions(existing: List[str], definitions: List[str]) -> Tuple[List[str], bool]:
     """`existing` with `definitions` applied: a changed definition replaces the one held.
 
@@ -117,7 +140,9 @@ def _merge_definitions(existing: List[str], definitions: List[str]) -> Tuple[Lis
     changed: bool = False
     added: List[str] = []
     added_identities: set = set()
-    for piece in definitions:
+    rendered: List[str] = [part for piece in definitions
+                           for part in _rendered_definitions(piece)]
+    for piece in rendered:
         cleaned: str = piece.strip("\n")
         if not cleaned:
             continue

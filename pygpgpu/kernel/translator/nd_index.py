@@ -236,6 +236,10 @@ class _NdIndexMixin:
         self._uses_index_builtins = True
         if self._optix_syntax:
             return self._work_item_id() if axis == 0 else "0"
+        if self._hls_syntax:
+            # Flat work-item position only: the HLS wrapper's loop counter is the thing
+            # a launch's ids mean there.
+            return self._work_item_id() if axis == 0 else "0"
         if self._opencl_syntax:
             # Metal shares this spelling: its prelude defines `get_global_id(dim)` as a
             # macro over the attribute-decorated kernel parameters (see metal_codegen).
@@ -307,6 +311,9 @@ class _NdIndexMixin:
         """
         if self._optix_syntax:
             # An OptiX launch is one flat width: its launch index is already the position.
+            return self._work_item_id()
+        if self._hls_syntax:
+            # The HLS wrapper's loop counter already IS the flat work-item position.
             return self._work_item_id()
         if self._opencl_syntax:
             sizes:List[str] = [f"get_global_size({d})" for d in range(3)]

@@ -378,6 +378,10 @@ class _ReturnsMixin:
         """
         if self._metal_syntax:
             return "device "
+        if self._hls_syntax:
+            # HLS C++ is plain C++: a pointer parameter has no address-space qualifier
+            # (the `m_axi` interface is declared with a pragma, not a type keyword).
+            return ""
         if self._opencl_syntax:
             return "__global "
         return ""
