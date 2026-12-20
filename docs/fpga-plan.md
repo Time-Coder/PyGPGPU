@@ -417,7 +417,7 @@ ys = Stream(np.float32, direction="out", capacity=4, depth=16)
 @kernel
 def stream_scale(xs, ys, k):
     for x in xs:
-        ys.write(x * k)
+        ys.put(x * k)
 
 future = stream_scale["fpga:alveo"].launch(xs, ys, np.float32(2.0))
 for block in read_blocks("frames.bin"):     # any loop, any thread, any source
@@ -474,7 +474,7 @@ future.result()
   (`last`). Cancelling the future stops the feeder at the next chunk boundary, closes the
   output queues and joins the threads.
 * Python oracle: the same `Stream` objects. The oracle body runs in the launch worker
-  thread; `for x in xs:` reads tokens from the queue until `close()`/`count`, `ys.write`
+  thread; `for x in xs:` gets tokens from the queue until `close()`/`count`, `ys.put`
   puts chunks. `.launch()` works identically with no device.
 
 **Kernel-side token loop.** A stream kernel has no magic loop over an array's shape;
@@ -494,9 +494,12 @@ future.result()
   error from the drain/feeder side).
 * Cross-token state is an ordinary local declared before the loop and updated inside it
   (IIR filters, accumulators); it lives in the sequential loop, not in a shared slot.
-* Explicit `xs.read()` / `ys.write(v)` / `xs.empty()` / `ys.full()` are the stream
-  builtins (`translator/stream.py`); anything else on a stream (subscript, `len`, shape,
-  passing it to a helper expecting an array) refuses by name.
+* Explicit `xs.get()` / `ys.put(v)` / `xs.empty()` / `ys.full()` are the stream builtins
+  (`translator/stream.py`), matching the host-side queue's `put`/`get` spelling. The
+  translator lowers them to `hls::stream`'s own `read()` / `write()` in the generated
+  C++ (`xs.get()` -> `xs.read()`, `ys.put(v)` -> `ys.write(v)`); `empty()`/`full()` map
+  onto `hls::stream`'s `empty()`/`full()`. Anything else on a stream (subscript, `len`,
+  shape, passing it to a helper expecting an array) refuses by name.
 * Direction is checked at translation: `in` streams are read-only in the body, `out`
   streams write-only.
 
