@@ -1181,44 +1181,48 @@ the obvious lab-network gap without changing the default single-machine flow.
 
 ---
 
-## 12. Usage-affecting decisions awaiting confirmation
+## 12. Usage-affecting decisions
 
-The following change what a user writes or what an existing spelling means; they are
-listed here and are not implemented until confirmed:
+The following change what a user writes or what an existing spelling means. Confirmed
+items are settled design; pending items are not implemented until confirmed.
+
+**Confirmed:**
+
+* **Compile options on `PyKernel.compile` (A1).** `compile(arg_types, *, unroll="auto",
+  pipeline_ii=1, clock_period_ns=None)`; the options are part of the specialization
+  identity, fpga-only, no `@kernel(hls=...)` keyword and no `HlsOptions` object.
+* **`handle.export(directory)` (E6).** New method on the handle
+  `k["fpga:..."].compile(...)` returns (fpga only; the bare kernel object has no types
+  to export), exporting that specialization's sources, dialect header, `kernel.cfg`,
+  the `.xo`, the Vivado TCL and the device settings (`settings.json`).
+* **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** The method is
+  `k["fpga:..."].compile(arg_types, *, unroll=..., pipeline_ii=..., clock_period_ns=...)`
+  (the device comes from the selector bracket, as on a call; a bare `k.compile(...)`
+  uses the kernel's default device; `arg_types` is one tuple/list/dict of every
+  parameter's type, using `np.ndarray[...]` annotations, scalar types and example values;
+  no `Array` wrapper) and registers a specialization in the device's compiled set. Any
+  fpga call on that device then deploys all compiled-but-not-deployed specializations
+  (plus the called one, compiled if needed) in one Vivado run.
+* **Host-side simulation spelling (E5): `k["fpga:sim"]`.** A reserved pseudo-device of
+  the fpga backend (`k["fpga:sim"]`, `.launch()`, `.compile()`,
+  `get_device("fpga:sim")`), excluded from `list_devices()`/`fpga_platforms()`; runs the
+  generated C++ through a host-compiled shared library, no Vitis/license/board; options
+  apply except `clock_period_ns` (ignored).
+
+**Pending:**
 
 1. **Bracket and `domain=` on fpga (D2).** A bracket `k[(blocks, threads)]` becomes the
    work-item count for gid-style kernels (it is ignored today), and `@kernel(domain=...)`
    iterates the declared domain (today it runs once). Existing code that relied on either
    being a no-op changes behaviour; the alternative is to refuse both on fpga.
-2. **Compile options on `PyKernel.compile` (A1).** `compile(arg_types, *,
-   unroll="auto", pipeline_ii=1, clock_period_ns=None)`; the options are part of the
-   specialization identity, fpga-only, no `@kernel(hls=...)` keyword and no
-   `HlsOptions` object.
-3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
+2. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
-4. **`handle.export(directory)` (E6).** New method on the handle
-   `k["fpga:..."].compile(...)` returns (fpga only; the bare kernel object has no types
-   to export), exporting that specialization's sources, dialect header, `kernel.cfg`,
-   the `.xo`, the Vivado TCL and the device settings (`settings.json`).
-5. **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** New method
-   `k["fpga:..."].compile(arg_types, *, unroll=..., pipeline_ii=..., clock_period_ns=...)`
-   (the device comes from the selector bracket, as on a call; a bare `k.compile(...)`
-   uses the kernel's default device; `arg_types` is one tuple/list/dict of every
-   parameter's type) registers a
-   specialization in the device's compiled set; any fpga call on that device then
-   deploys all compiled-but-not-deployed specializations (plus the called one, compiled
-   if needed) in one Vivado run. The user-facing details to confirm: the type-spec
-   spelling (`np.ndarray[...]` annotations, scalar types and example values; no `Array`
-   wrapper) and the read-only `device.compiled`/`device.deployed` plus
-   `device.deploy_pending()`/`device.forget(name)` helpers. Changes how many Vivado runs
-   a session pays for; see E3.
-6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
+3. **E3 helper entries.** Whether to expose read-only `device.compiled` /
+   `device.deployed`, `device.deploy_pending()` (explicit flush) and
+   `device.forget(name)` (drop a specialization from the set); the core compile/deploy
+   rule does not depend on them.
+4. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
-7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
+5. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
    platforms instead of the current `LINUX_AGENT` fallback.
-8. **Host-side simulation spelling (E5) -- confirmed: `k["fpga:sim"]`.** A reserved
-   pseudo-device of the fpga backend (`k["fpga:sim"]`, `.launch()`, `.compile()`,
-   `get_device("fpga:sim")`), excluded from `list_devices()`/`fpga_platforms()`; runs the
-   generated C++ through a host-compiled shared library, no Vitis/license/board; options
-   apply except `clock_period_ns` (ignored).
-9. **Agent token (E7).** Optional `connect(..., token=...)` and agent `--token`.
+6. **Agent token (E7).** Optional `connect(..., token=...)` and agent `--token`.
