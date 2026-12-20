@@ -1,0 +1,555 @@
+# FPGA backend: performance, fixed-point and streaming (design plan)
+
+**Status:** design only; nothing in this document is implemented yet. The landed FPGA
+backend (opt-in `fpga` backend, Vitis HLS compile, Zynq Linux-agent transport, dialect
+macros) is described in `pygpgpu/fpga/` and pinned by `tests/test_fpga_backend/`. This
+file records the next three tracks -- performance, fixed-point, streaming -- and the
+contract they share.
+
+The project's chosen trade-off is **ease of use first, freedom second**: a user writes one
+Python body, picks a device, and calls it. Every item below must keep that path unchanged
+when the user says nothing; new capabilities arrive as defaults that are safe, or as
+opt-in arguments on `@kernel` / a small type descriptor, never as required HLS knowledge.
+
+Non-goals for this round: plugin architecture (discussed and deferred until real-board
+validation is done), RTL/dataflow freedom exposed to the user (no hand-written HLS
+directives or custom top-levels), and local simulation (`csim`/`cosim`).
+
+---
+
+## 1. Where the backend stands today
+
+Facts from the current tree that the three tracks build on:
+
+* **Generated HLS source** (`pygpgpu/kernel/translator/hls_render.py`): one static
+  work-item helper `static void <c_name>_wi(..., const int _wi)` holding the translated
+  body, and a top function declared through the dialect macros:
+
+  ```cpp
+  HLS_KERNEL_TOP(vecadd_bdfec016)(float* a, float* b, float* out, int _out_shape0)
+  {
+  HLS_IF_M_AXI(a, gmem0)
+  HLS_IF_M_AXI(b, gmem1)
+  HLS_IF_M_AXI(out, gmem2)
+  HLS_IF_AXILITE(_out_shape0)
+  HLS_IF_AXILITE_RETURN()
+  for (int _wi = 0; _wi < (_out_shape0); ++_wi)
+  {
+  HLS_PIPELINE(1)
+      vecadd_bdfec016_wi(a, b, out, _out_shape0, _wi);
+  }
+  }
+  ```
+
+* **Dialect header** (`pygpgpu/fpga/dialect/vitis/hls_dialect.h`, installed at
+  `__fpgacache__/pykernels/include/<toolchain>/hls_dialect.h`): defines `HLS_KERNEL_TOP`,
+  `HLS_IF_M_AXI`, `HLS_IF_AXILITE`, `HLS_IF_AXILITE_RETURN`, `HLS_PIPELINE` with
+  `_Pragma` + stringification. The generated source is toolchain-neutral; the dialect
+  header is the only place Vitis spelling lives.
+
+* **Multi-pass bodies**: a body with several top-level magic loops is split into phases
+  (`translator/phases.py:magic_loop_phases`), each phase renders its own kernel, and the
+  launcher runs them in order. Between passes the arrays stay on the device only when
+  the deferred-read-back policy allows it (`decorator/_phase_readback.py`); on the Zynq
+  transport every launch currently ships the argument payload over TCP and the agent
+  copies it into a contiguous DDR scratch region (`fpga/zynq/host.py:ZynqClient.launch`,
+  `fpga/zynq/agent.py:Board.run`).
+
+* **Types**: `translator/type_map.py` maps numpy dtypes to the scalar names
+  (`char`..`ulong`, `float`, `double`, `half`, `c64`/`c128`); `@kernel(int=..., float=...)`
+  and `config.type_map` override the widths of python `int`/`float` only. `infer_ctype`
+  reads the runtime value (and `type_map`) to choose a parameter's device type.
+
+* **Transport**: `fpga/zynq/` implements the `LINUX_AGENT` kind (SSH-pushed agent, TCP
+  protocol, `/dev/mem` MMIO, AXI-Lite register map read from the `.xo`'s `hw.h`). The
+  board's PL is built by `zynq/build_bitstream.tcl` from the kernel `.xo`; the PS runs
+  Linux. `XRT`, `PCIE_DMA`, `SOFTCORE_AGENT`, `JTAG_BRIDGE` are enum placeholders only.
+
+* **Python oracle**: the `python` backend executes the body as written; every feature
+  below that changes device semantics must have an oracle answer that matches, or the
+  feature refuses on the python backend with its reason.
+
+---
+
+## 2. Track A -- performance
+
+The goal is higher throughput and lower launch cost without changing what a kernel body
+means. All of Track A is transparent to a user who writes an ordinary kernel.
+
+### A1. Automatic unrolling and pipelining of the work loop
+
+Today the top function runs the helper once per `_wi` with `HLS_PIPELINE(1)`. The loop is
+pipelined at II=1, but the loop body carries one work item per iteration, so the
+scheduler cannot overlap independent items and the circuit is smaller but slower than it
+needs to be.
+
+**Design.** The renderer computes an unroll factor `U` for the work loop and emits an
+outer loop over `ceil(bound / U)` iterations calling the helper `U` times, or emits
+`HLS_UNROLL(U)` inside the loop and lets Vitis unroll it. Preferred emission: explicit
+unrolled helper calls with a per-call guard, because it keeps the `_wi` argument exact
+and does not depend on the compiler's loop-unroll heuristics:
+
+```cpp
+HLS_UNROLL()
+for (int _wi = 0; _wi < (bound); ++_wi)
+{
+HLS_PIPELINE(1)
+    helper(..., _wi);
+}
+```
+
+The dialect macro `HLS_UNROLL(factor)` expands to `#pragma HLS UNROLL factor=<n>` on
+Vitis; `HLS_PIPELINE(1)` stays on the inner loop. A helper that holds a per-item `return;`
+guard remains correct under unrolling because the guard exits only that call.
+
+**Legality analysis.** Unrolling `U` work items in one loop iteration is legal only when
+items are independent. The translator already carries the facts:
+
+* a *carried scalar* (`translator/carried.py`, `augassign.py`'s `racy` predicate) is
+  shared by the whole launch; its updates are serialized by program order in the HLS
+  loop, and unrolling would interleave `U` updates to the same slot in one cycle. If the
+  body has any carried scalar, `U = 1` (keep the serial loop);
+* a racy store (`arr[i] = arr[i + 1]`, cross-element reads refused by `_refuse_cross_
+  element_read`) or a data-dependent index (`bins[image[i]] += 1`) forces `U = 1`;
+* the plain element-wise body (`out[i] = f(a[i])`, `out[i] = a[i] * factor`) is
+  independent; `U` defaults to the largest power of two up to a cap (8) that divides
+  the bound or is handled by the guard;
+* `U` is part of the kernel's cache signature and C name hash, because it changes the
+  generated loop.
+
+**User override.** `@kernel(hls=HlsOptions(unroll=U, pipeline_ii=N))` (new optional
+keyword on the decorator; a small options object in `pygpgpu/fpga/options.py`, not a new
+backend concept). `unroll=1` restores the current serial loop; `unroll="auto"` is the
+default. `pipeline_ii` maps to `HLS_PIPELINE(II)` and defaults to `1`. Passing
+`hls=` to a non-fpga backend is refused at decoration (the options have no meaning on
+CUDA/OpenCL/Metal).
+
+**Risk.** Unrolling increases area; the default cap (8) and the auto legality check keep
+the common case safe. A report of the chosen `U` is printed under `print_info` and
+recorded in the compile meta.
+
+### A2. Memory access widening and burst
+
+A work item that reads `a[i]` element by element issues one narrow AXI read per element.
+Two changes, both generated from the access pattern the translator already sees:
+
+* **Contiguous-vector loads**: when the body reads `U` consecutive elements of the same
+  array (`a[i]`, `a[i+1]`, ...) under an unrolled loop, emit a single wide load when the
+  element type is a scalar and the stride is one (`(a + i)[0..U-1]`), with a scalar tail
+  for the remainder. On Vitis this is `HLS_IF_M_AXI` plus a `HLS_VECTOR_LOAD` macro that
+  expands to a struct/packed load; the dialect header decides the spelling.
+* **AXI burst hints**: the `m_axi` directive gains optional `max_read_burst_length` /
+  `max_write_burst_length` values from the dialect (`HLS_IF_M_AXI_BURST(pname, bname,
+  len)`) when the access is sequential and aligned. The agent/board side already hands
+  the kernel a contiguous DDR region, so bursts are legal; the XRT path will need the
+  same alignment guarantee.
+
+**Detection scope.** The translator knows the index expression of every subscript
+(`translator/subscripts.py`, `nd_index.py`). A pass in the HLS renderer classifies each
+pointer argument as `sequential` (every access is `base + k * stride` with the loop
+variable, or a constant offset from it), `strided`, or `unknown`; only `sequential`
+gets bursts and wide loads. `unknown` keeps today's scalar access.
+
+### A3. Multi-pass fusion (DATAFLOW)
+
+A body with two magic loops is currently two launches: pass 0 writes its output to DDR,
+the host reads it back or keeps it deferred, pass 1 reads it again. On FPGA the two
+passes can live in one synthesized top function with an internal stream/ping-pong
+buffer, removing the host round trip and the DDR traffic.
+
+**Design.** Add an FPGA-only rendering path for a multi-pass body:
+
+* when every phase boundary is *pure* (no host statements in the gap; the same
+  predicate the deferred-read-back scan uses, `_phase_readback.deferred_arrays`), the
+  HLS renderer emits ONE top function containing each phase's work-item helper as a
+  nested region, connected by `HLS_DATAFLOW()`:
+
+  ```cpp
+  HLS_KERNEL_TOP(k_phase)(...) {
+      HLS_IF_...
+      HLS_DATAFLOW()
+      {
+          phase0_region(...);
+          phase1_region(...);
+      }
+  }
+  ```
+
+  `HLS_DATAFLOW()` expands to `#pragma HLS DATAFLOW` on Vitis. Intermediate arrays that
+  only one phase writes and the next reads become ping-pong buffers or `hls::stream`
+  FIFOs (see Track C) instead of kernel parameters; the boundary arrays stay
+  parameters.
+* when a gap carries host statements, or a phase has a carried scalar across the
+  boundary, the current multi-launch behavior is kept (and refused by name if the
+  fusion is requested explicitly).
+* The launch path sees one kernel (`<c_name>_p0` style names disappear for the fused
+  form); `Program.kernels` and the return-slot machinery are unchanged because the
+  fused top keeps the first phase's parameter list plus the merged outputs.
+
+**Risk.** `DATAFLOW` requires the regions to be single-entry/single-exit and to use
+FIFOs or ping-pong buffers; the translator's phase splitter already guarantees each
+phase is a single magic loop. The first milestone restricts fusion to two phases with
+no host gap and no carried scalars, then widens.
+
+### A4. Host transfer and device residency
+
+On Zynq the current launch path is: `ZynqClient.launch` serializes every array's bytes,
+sends them with the launch request, and `Board.run` writes them into the scratch region
+starting at offset 0 on every call. That is simple and correct, and it is the largest
+per-launch cost for arrays that do not change.
+
+**Design.**
+
+* **Device-resident `gnp` arrays for fpga**: teach `pygpgpu/numpy` (the `gnp` binding
+  layer) an fpga binding backed by the board's DDR scratch. The array keeps its epoch;
+  `to_device` uploads only when the epoch moved; a launch that names the array passes
+  its DDR offset instead of its bytes. The board agent protocol gains `alloc`, `write`,
+  `read`, `free` messages (buffer ids + offsets) so the host can allocate a scratch
+  slot once and reuse it. `Runtime.launch` accepts `gnp` arrays the same way the CUDA
+  and OpenCL paths do.
+* **Scratch reuse**: without `gnp`, the agent keeps a free-list of scratch regions keyed
+  by `(kernel, argument index)` so repeated launches of the same kernel reuse the same
+  addresses and the host skips the upload for arguments whose bytes did not change
+  (content digest sent in the descriptor).
+* **Deferred read-back on fpga**: `_phase_readback.deferred_arrays` already keeps
+  intermediate arrays on the device between passes for the GPU backends; wire the fpga
+  runtime into the same path so a multi-pass body does not copy intermediates home.
+
+**Risk.** The protocol change must stay backward compatible with the stdlib-only agent
+on the board: bump the agent fingerprint/version and let the host fall back to the
+one-shot protocol when the board's agent predates the new messages.
+
+### A5. Compile and cache
+
+* The HLS options (`unroll`, `pipeline_ii`, fusion flag) join the source digest and the
+  C name hash (`hls_render._render_hls_kernel` already changes the text; the digest in
+  `HlsCompiler._digest` hashes the source bytes, so the cache invalidates naturally).
+* `v++`'s synthesis report (`--report_level` / `csynth.xml`) is parsed when present and
+  stored beside the artifact as `<stem>.<digest>.report.json` (LUT/FF/BRAM/DSP and the
+  achieved II); `Device` / `Program` can expose it, and `print_info` prints one line.
+  This is the raw material for later auto-tuning; no user-facing API in this round.
+
+---
+
+## 3. Track B -- fixed-point
+
+FPGA arithmetic is dominated by fixed-point; `ap_fixed`/`ap_int` is the Vitis spelling.
+The design keeps the "same body, python oracle" contract by making a fixed-point type a
+small descriptor the user attaches to an array or a scalar, with the host buffer staying
+a plain numpy integer array.
+
+### B1. User-facing type
+
+A new module `pygpgpu/fpga/fixed.py` (re-exported from `pygpgpu.fpga` and, if it proves
+useful, from the top level later):
+
+```python
+from pygpgpu.fpga import Fxp, fxp_array
+
+Q8_8 = Fxp(bits=16, int_bits=8, signed=True, rounding="rnd", saturation="sat")
+
+x = fxp_array(np.zeros(1024, np.float32), Q8_8)   # host-visible float values
+out = fxp_array(np.zeros(1024, np.float32), Q8_8)
+
+@kernel
+def scale(x, out, k):
+    for i in range(out.shape[0]):
+        out[i] = x[i] * k
+```
+
+* `Fxp` is an immutable value object: `bits`, `int_bits` (signed: includes the sign bit;
+  fractional bits = `bits - int_bits`), `signed` (bool), `rounding` in
+  `{"rnd", "rnd_conv", "trn", "trn_zero"}`, `saturation` in
+  `{"sat", "sat_zero", "wrap", "wrap_sm"}`. Defaults: signed, `"rnd"`, `"sat"`.
+  `Fxp(bits, int_bits)` also accepts `frac_bits=` as an alternative spelling.
+* `fxp_array(values, fmt)` returns a numpy-array-like wrapper (`FixedArray`) whose
+  **storage** is the minimal numpy integer dtype that holds `bits` (`int8/16/32/64`,
+  `uint8/16/32/64`), values are quantized with the format's rounding/saturation at
+  construction, and `__array__`/indexing present the real (float64) value to the host.
+  For `bits > 64` (arbitrary `ap_int`), the first milestone refuses with the reason.
+* A plain python scalar passed for a `Fxp` parameter is quantized with the same rule;
+  a plain numpy integer array is **not** auto-promoted to fixed-point -- the caller
+  wraps it in `fxp_array`, so a missing wrap is a type error, not a silent format
+  change.
+* `FixedArray` keeps the underlying integer buffer as its device payload
+  (`tobytes()`), so the transport does not learn a new wire format: a fixed-point array
+  travels as bytes of its storage dtype, exactly like an integer array.
+
+### B2. Device type names and dialect macros
+
+The translator's `DeviceType` is a scalar name or a `("*", base)` pointer. A fixed type
+is a scalar name with a structured spelling that the type helpers parse:
+
+```
+fxp<s|u>:<bits>:<int_bits>:<rounding>:<saturation>
+e.g. "fxp:s:16:8:rnd:sat"
+```
+
+* `translator/type_map.py`: add `is_fixed_type(name)` / `parse_fixed_type(name)` (or a
+  small `FixedSpec` record imported by the translator) and a `device_type_for_fixed(fmt)`
+  builder. `infer_ctype` recognizes a `FixedArray` (and a `Fixed` scalar wrapper) and
+  answers the structured name; a plain array or scalar never produces one.
+* `render._device_type` / `_kernel_scalar_type`: for a fixed name emit the dialect macro
+  `HLS_FIXED(<bits>, <int_bits>, <rounding_macro>, <saturation_macro>)` (or
+  `HLS_UFIXED` for unsigned), where the rounding/saturation spellings are macros the
+  dialect header maps onto Vitis's `AP_RND`, `AP_SAT`, etc. The Vitis dialect header
+  adds `#include "ap_fixed.h"` (or the HLS include path Vitis expects) and:
+
+  ```cpp
+  #define HLS_FIXED(W, I, Q, O)   ap_fixed<W, I, Q, O>
+  #define HLS_UFIXED(W, I, Q, O)  ap_ufixed<W, I, Q, O>
+  #define HLS_FXP_RND AP_RND
+  #define HLS_FXP_SAT AP_SAT
+  ...
+  ```
+
+* `is_ptr` and the rest of the translator keep working because a fixed scalar is still
+  a scalar string; `_zero_for_type`, `_device_type`, casts, struct members, and
+  `kernel_scalar_type` all go through the one render function.
+* Fixed values are **fpga-only**: CUDA/OpenCL/HIP/Metal refuse a `FixedArray` argument
+  by name ("fixed-point is an fpga-backend type; convert to float or int for <backend>"),
+  which keeps the closed scalar set honest on every other backend.
+
+### B3. Translation and arithmetic semantics
+
+* Literals and python `int`/`float` mixed with a fixed operand are converted to the
+  fixed type at the operation site (`(HLS_FIXED(...))(3.14)`), so the result stays in
+  the fixed domain; a fixed operand meeting a plain `float` parameter promotes the
+  plain operand to the fixed type of the fixed side (the parameter's declared type wins
+  for the result).
+* Binary operators `+ - * /`, comparisons, and unary `-` map directly to the C++
+  operators (`ap_fixed` overloads them and applies the format's rounding/saturation on
+  assignment). Compound assignment `x op= v` is a plain store under the HLS serial
+  loop (Track A1 keeps `U = 1` when it targets a shared slot), and assignment truncates
+  through the destination's `Q/O` mode -- exactly `ap_fixed`'s own rule.
+* Math builtins (`sqrt`, `sin`, `cos`, `exp`, `log`, `abs`, `min`, `max`, `floor`,
+  `ceil`, `rint`) use the `hls::` overloads (`hls_math.h`): the dialect header adds
+  `HLS_FIXED_MATH_FUNC(name)` macros or a `using namespace hls;` guarded block, and the
+  translator emits the dialect spelling instead of the float `sqrtf` family when any
+  operand is fixed. Functions with no `ap_fixed` overload (`pow` for non-integer
+  exponents, `erf`, ...) are refused by name with the spelling to use instead.
+* Integer operations on a fixed value (`int(x)`, bit shifts, `& | ^`) are refused with
+  the reason unless the operand is converted to its storage integer first
+  (`x.raw()`); keeping bit operations out of the first milestone avoids committing to a
+  rounding rule for them.
+* The C name hash includes the rendered parameter list (already true), so two kernels
+  with different `Fxp` formats are distinct specializations.
+
+### B4. Host packing and transport
+
+* **Scalar parameters**: `ZynqClient._scalar_bits` learns fixed names (`fxp:s:16:8:...`
+  -> 16 bits) and packs the quantized raw bits into the AXI-Lite register. Vitis HLS
+  maps an `ap_fixed` scalar kernel argument into one 32-bit register when `W <= 32`;
+  `W > 32` scalar arguments are refused in the first milestone with the reason (pass a
+  one-element array instead).
+* **Arrays**: bytes are the storage dtype; `FixedArray` already holds the quantized
+  integers, so `ZynqClient` and `Board.run` need no change. On read-back the wrapper
+  dequantizes (`raw / 2**frac`) for host access; the bytes stay raw in the buffer.
+* **Register map / `argument_layout`**: `HlsCompiler._parse_signature` reads the
+  declared macro spelling (`HLS_FIXED(16, 8, ...)`), so the parser learns to accept a
+  macro type as a scalar declaration with the bits read from the first argument. The
+  `VarInfo.type_str` carries the structured name so the launch can classify the
+  parameter without re-parsing C++.
+* **`Fxp` is part of the kernel's cache identity**: the rendered signature contains the
+  format, and the digest covers the source; nothing else is needed.
+
+### B5. Python oracle
+
+The `python` backend must answer what the device answers, within the format's rules.
+`FixedArray` in the interpreter holds the same quantized integers; a small
+`FixedScalar` value class implements `+ - * /`, comparisons, and the math functions by
+computing in float64 and quantizing with the same `rounding`/`saturation` (this is the
+oracle's definition, and the test suite compares it with the Vitis reference run where
+hardware is available). Array reads return `FixedScalar`; stores quantize. The object
+overhead is acceptable for the oracle's small test sizes; a numpy-vectorized path can
+follow if needed.
+
+### B6. Scope limits (first milestone)
+
+* `bits <= 64`, signed and unsigned, the four rounding and four saturation modes above;
+* scalar parameters `W <= 32`; arrays any width; no fixed-point vectors, struct
+  members, or `c64`-like composite types in the first milestone (each refused by name
+  with its reason);
+* `hls::` math functions limited to the list in B3; everything else refuses by name.
+
+---
+
+## 4. Track C -- streaming
+
+"Streaming" has two distinct meanings in this backend, and they have different costs.
+
+### C1. Host-side chunked execution (no new device model)
+
+A large array that does not fit the board's DDR scratch is processed in tiles: the host
+splits it into chunks, launches the same kernel per chunk with a base offset, and copies
+the output back chunk by chunk. The kernel body is unchanged; the host-side wrapper
+(`k.chunked(...)` or an option on the call) computes chunk sizes from the scratch size
+and the array shapes. This needs only `Board` scratch management (Track A4) and is the
+cheap way to stream data through a Zynq board; it can land before any AXI-Stream work.
+
+### C2. Device-side streams (`hls::stream` / AXI-Stream)
+
+This introduces a new parameter kind and a new execution model; it is the largest
+change of the three tracks and should land after A1-A4 and B.
+
+**User model.** A stream parameter is a small wrapper the host creates:
+
+```python
+from pygpgpu.fpga import Stream
+
+xs = Stream(np.arange(1024, dtype=np.float32), direction="in")
+ys = Stream(np.zeros(1024, np.float32), direction="out")
+
+@kernel
+def stream_scale(xs, ys, k):
+    for x in xs:
+        ys.write(x * k)
+```
+
+* `Stream(array, direction="in"|"out", depth=...)` carries the backing numpy array and
+  the direction; the host packs the bytes for upload (in) or expects them back (out).
+* A stream kernel has no magic loop over an array's shape; `for x in xs:` is a **token
+  loop**: the top function loops `while (!xs.empty())` reading one element and writing
+  the result, with end-of-stream handled by `xs.read()` returning the sentinel /
+  `ap_axis` `last` flag. The body translation reuses the work-item helper, called once
+  per token.
+* `xs.read()`, `ys.write(v)`, and `xs.empty()`/`ys.full()` are the stream builtins
+  (`translator/stream.py`); anything else on a stream (subscript, `len`, passing it to
+  a helper that expects an array) refuses by name.
+
+**Device rendering and dialect macros.** The dialect header gains:
+
+```cpp
+#define HLS_STREAM(T, name, depth) hls::stream<T> name   // depth via pragma
+#define HLS_STREAM_DEPTH(name, depth) _Pragma("HLS STREAM variable=name depth=depth")
+#define HLS_IF_AXIS_STREAM(name) HLS_PRAGMA(HLS INTERFACE axis port=name)
+#define HLS_DATAFLOW() _Pragma("HLS DATAFLOW")
+```
+
+A stream parameter becomes `HLS_STREAM(float, xs, depth)` + `HLS_IF_AXIS_STREAM(xs)`
+(one AXI4-Stream port per stream, `TDATA` = the element type, `TLAST` on the final
+token). `hls::stream` is the internal form; Vitis maps `axis` interfaces onto the
+`hls::stream` parameter directly.
+
+**Internal streams (Track A3).** A fused multi-pass body whose intermediate array is
+written by phase N and read by phase N+1 in order can be lowered to an internal
+`hls::stream<T>` between the two regions with `HLS_DATAFLOW()`, with no host-visible
+stream parameter at all. This is the lowest-risk way to exercise the stream macros
+before exposing external AXI-Stream ports.
+
+**Transport requirements.** External streams need a board-side channel that speaks
+AXI-Stream:
+
+* **XRT (Alveo)**: XRT's OpenCL kernel interface maps `axis` ports to streams on the
+  host side (`xcl::stream` / `cl_stream`); this is the natural first transport for
+  external streams and belongs with the `XRT` kind implementation.
+* **Zynq Linux agent**: the current `build_bitstream.tcl` wires the HLS IP's `m_axi`
+  ports to `S_AXI_HP0`; there is no AXI DMA or stream FIFO in the design. Streaming on
+  Zynq needs a second bitstream template that instantiates an AXI DMA (or a small
+  stream FIFO driven by the PS), a driver/agent path for it, and register-map entries
+  for the DMA. Until then a stream kernel on `LINUX_AGENT` refuses by name with the
+  reason and points at chunked execution (C1) as the supported way to stream large data
+  on Zynq.
+* **JTAG bridge / softcore**: not a stream transport; refuse by name.
+
+**Host protocol.** A stream argument travels as its backing bytes (same as an array)
+with a `stream` descriptor (direction, depth, element bits, last-token count); the
+agent (or XRT) feeds/drains the port. The Zynq agent extension for this is a DMA
+transfer, not a `/dev/mem` copy.
+
+---
+
+## 5. Dialect header contract (v2)
+
+The shared source keeps spelling toolchain-specific parts as macros. The new macros
+needed by this plan, all defined per toolchain in `dialect/<toolchain>/hls_dialect.h`:
+
+| macro | purpose | Vitis spelling |
+| --- | --- | --- |
+| `HLS_UNROLL(factor)` | work-loop unroll (Track A1) | `_Pragma("HLS UNROLL factor=factor")` |
+| `HLS_PIPELINE(ii)` | existing | `_Pragma("HLS PIPELINE II=ii")` |
+| `HLS_DATAFLOW()` | region-level dataflow (A3, C2) | `_Pragma("HLS DATAFLOW")` |
+| `HLS_IF_M_AXI_BURST(p, b, n)` | burst-length hint (A2) | `m_axi ... max_read_burst_length=n` |
+| `HLS_FIXED(W, I, Q, O)` / `HLS_UFIXED(...)` | fixed-point type (B) | `ap_fixed<W,I,Q,O>` / `ap_ufixed<...>` |
+| `HLS_FXP_RND` ... `HLS_FXP_SAT` ... | rounding/overflow spellings (B) | `AP_RND`, `AP_SAT`, ... |
+| `HLS_STREAM(T, name)` / `HLS_STREAM_DEPTH(name, n)` | stream variable (C2) | `hls::stream<T> name` + `HLS STREAM` pragma |
+| `HLS_IF_AXIS_STREAM(name)` | stream port (C2) | `HLS INTERFACE axis port=name` |
+
+The header carries `#define PYGPGPU_HLS_DIALECT_VERSION 2`; `install_dialect_header`
+and `HlsCompiler` check the version the generated source requires against the header's
+and refuse a mismatch by name (the generated source is written for a contract version,
+not for one toolchain's current text). The dialect header text is already folded into
+the artifact digest, so editing a macro invalidates the cached `.xo`.
+
+---
+
+## 6. Refusals and error messages
+
+Every new feature follows the existing rule: refuse by name, with a position when there
+is a source line, and name the spelling that works instead.
+
+* Fixed-point on a non-fpga backend: "fixed-point is an fpga-backend type; convert ...".
+* Fixed scalar wider than 32 bits: "pass a one-element fixed-point array instead".
+* Unsupported `Fxp` width/mode, fixed vectors/struct members: name the limit.
+* Streaming on `LINUX_AGENT`: name the missing DMA path and point at chunked execution.
+* A host gap in a body asked to fuse (A3): name the gap statement.
+* `@kernel(hls=...)` on a non-fpga backend: refuse at decoration.
+* Dialect contract version mismatch: name both versions.
+
+---
+
+## 7. Testing strategy
+
+* **Codegen tests** (`tests/test_fpga_backend/`): unroll emission and legality (carried
+  scalar / racy store force `U = 1`; element-wise body gets `U > 1`), macro emission for
+  every new dialect macro, fixed-type rendering and parsing, stream rendering.
+* **Host C++ syntax check**: the existing `clang++`/`g++ -std=c++14 -fsyntax-only` test
+  extends to every new generated shape; a small fake `ap_fixed.h`/`hls::stream` stub in
+  the test folder lets the host compiler check fixed/stream spelling without Vitis.
+* **Fake `v++`** (as today): options change the digest/artifact path, the artifact
+  carries the chosen `U`, the report JSON is parsed when present.
+* **Transport tests**: the in-memory `Mmio` fake covers scratch reuse, `gnp` bindings and
+  the new agent messages; `XRT` and the Zynq DMA path get fake-driver tests until a real
+  board is available.
+* **Oracle tests**: every fixed-point and stream test runs on the `python` backend too
+  and compares with the generated answer on a real device where one exists.
+* **Real board**: the end-to-end Zynq test (cables connected) remains the acceptance gate;
+  each track adds one kernel that exercises its feature on the board.
+
+---
+
+## 8. Milestones and order
+
+1. **A1 + A2** -- auto unroll with legality analysis, `HLS_UNROLL`, burst hints and wide
+   loads; `@kernel(hls=...)` options. No host or transport change.
+2. **A4** -- `gnp` bindings and scratch reuse for the Zynq agent; deferred read-back
+   wired for fpga. Removes the per-launch copy cost.
+3. **A3** -- two-phase DATAFLOW fusion for pure bodies, using internal streams where
+   possible. Exercises `HLS_DATAFLOW`.
+4. **B** -- `Fxp`/`fxp_array`, fixed-point codegen, host packing, oracle.
+5. **C1** -- host-side chunked execution on the Zynq agent.
+6. **C2** -- external streams: macros and translation first (with internal streams from
+   A3 already proven), then the XRT transport, then the Zynq DMA bitstream template.
+
+Tracks A1/A2 and A4 are independent of fixed-point and can land first; C2 waits for the
+stream contract to be exercised by A3's internal streams, so the first external stream
+transport is not also the first user of the macros.
+
+---
+
+## 9. Risks and open questions
+
+* **Area cost of unrolling**: the auto cap and the carried-scalar legality check are the
+  guard; the synthesis report (A5) will tell whether the cap should be 4 or 8.
+* **`ap_fixed` promotion rules**: C++ expression templates can widen intermediate
+  results; the translator must pin the result type at assignment and at every operation
+  the body relies on, and the oracle must agree bit for bit. A conformance table over
+  the `Fxp` modes is the test to write first.
+* **Streaming on Zynq**: the DMA bitstream template is a substantial board-design piece
+  (AXI DMA + PS driver); the plan keeps it behind `XRT` so streaming has a real target
+  before the Zynq template is attempted.
+* **`gnp` + fpga**: the `gnp` binding layer is per-backend; adding fpga means a new
+  binding class beside CUDA/OpenCL/Metal and must keep the epoch contract intact
+  (`tests/test_gnp_transfers.py` is the existing pin).
+* **Dialect contract versioning**: once a third toolchain (Quartus) is implemented, the
+  version macro becomes a hard ABI check; until then it is a two-toolchain check.
