@@ -392,43 +392,115 @@ cheap way to stream data through a Zynq board; it can land before any AXI-Stream
 This introduces a new parameter kind and a new execution model; it is the largest
 change of the three tracks and should land after A1-A4 and B.
 
-**User model.** A stream parameter is a small wrapper the host creates:
+**What a stream is, and is not.** A device stream is an AXI4-Stream port: a channel that
+carries one element per transfer, with no address and no random access. The kernel reads
+tokens one after another and writes tokens one after another. A static numpy array
+wrapped as a stream is only the *bounded* case: the bytes are already in memory and the
+length is known before launch. True streaming input is data that **arrives while the
+kernel runs** -- produced by a Python generator, a file or socket, a sensor/upstream IP
+in the fabric, or a previous stage -- and is fed into the port chunk by chunk, with the
+kernel consuming each token as it arrives. The design therefore separates the device-side
+port (the kernel parameter) from the host-side source/sink (where the tokens come from
+and where they go).
+
+**Host-side source and sink.**
 
 ```python
-from pygpgpu.fpga import Stream
+from pygpgpu.fpga import StreamInput, StreamOutput
 
-xs = Stream(np.arange(1024, dtype=np.float32), direction="in")
-ys = Stream(np.zeros(1024, np.float32), direction="out")
+def frames(path, chunk=4096):
+    with open(path, "rb") as handle:
+        while True:
+            raw = handle.read(chunk * 4)
+            if not raw:
+                return
+            yield np.frombuffer(raw, dtype=np.float32)
+
+xs = StreamInput(frames("frames.bin"), dtype=np.float32, depth=16)
+ys = StreamOutput(dtype=np.float32, sink=write_to_log)
 
 @kernel
 def stream_scale(xs, ys, k):
     for x in xs:
         ys.write(x * k)
+
+stream_scale["fpga:alveo"](xs, ys, np.float32(2.0))
 ```
 
-* `Stream(array, direction="in"|"out", depth=...)` carries the backing numpy array and
-  the direction; the host packs the bytes for upload (in) or expects them back (out).
-* A stream kernel has no magic loop over an array's shape; `for x in xs:` is a **token
-  loop**: the top function loops `while (!xs.empty())` reading one element and writing
-  the result, with end-of-stream handled by `xs.read()` returning the sentinel /
-  `ap_axis` `last` flag. The body translation reuses the work-item helper, called once
-  per token.
-* `xs.read()`, `ys.write(v)`, and `xs.empty()`/`ys.full()` are the stream builtins
-  (`translator/stream.py`); anything else on a stream (subscript, `len`, passing it to
-  a helper that expects an array) refuses by name.
+* **`StreamInput(source, *, dtype, chunk=..., depth=..., count=None)`** -- the source is
+  one of:
+  * a numpy array (bounded, static; `count` defaults to its length);
+  * a Python iterable/generator of chunks (arrays or raw `bytes`), consumed lazily while
+    the kernel runs: the runtime starts a feeder thread that pulls the next chunk, writes
+    it into the stream, and blocks when the device FIFO is full (backpressure);
+  * a zero-argument callable `produce() -> array | bytes | None` (pull producer; `None`
+    ends the stream).
+  `count` is the total token count when known (array length, or an explicit number);
+  `count=None` means unknown length, signalled to the device by the `last` flag on the
+  final token.
+* **`StreamOutput(dtype=..., *, shape=None, sink=None, depth=..., count=None)`** -- the
+  sink is one of:
+  * `None`: collect the tokens. With a known `count`/`shape` they fill `ys.data` (a numpy
+    array allocated by the wrapper); with unknown length they collect into `ys.chunks`
+    (list of arrays) and `ys.data` is available after the call only if the lengths line
+    up;
+  * a callable `write(chunk)` (or a file-like object with `.write(bytes)`), called from
+    a drain thread as chunks arrive, so a long output never has to sit in memory.
+* **`Stream(array, direction="in"|"out")`** stays as the bounded shorthand:
+  `StreamInput(array)` / `StreamOutput(shape=array.shape, data=array)`.
+* Both wrappers are single-use per launch; the runtime consumes the source and closes
+  the sink when the kernel finishes.
+
+**Launch behavior.**
+
+* Blocking call `k["fpga:..."](xs, ys, k)`: start feeder thread(s) for inputs, launch the
+  kernel, drain output chunks into the sink(s) on a drain thread, join everything, return
+  after the kernel's `ap_done` and the last output chunk is written.
+* Non-blocking `fut = k["fpga:..."].launch(...)`: the same, with feeding/draining running
+  in the background; `fut.result()` waits for the kernel and the drain to finish.
+  Cancelling the future stops the feeder at the next chunk boundary and sends an
+  end-of-stream marker so the kernel can exit.
+* The Python oracle consumes the same `StreamInput`/`StreamOutput` objects serially
+  (`for x in xs:` iterates the source; `ys.write` calls the sink), so the same body is
+  testable without a device.
+
+**Kernel-side token loop.** A stream kernel has no magic loop over an array's shape;
+`for x in xs:` is a **token loop**, translated as a loop in the top function:
+
+* Known `count`: the top gets a hidden `int _xs_count` parameter (like the automatic
+  `_out_shape0` extents) and emits
+  `for (int _t = 0; _t < _xs_count; ++_t) { T x = xs.read(); ... }`; the port is
+  `hls::stream<T>` with `HLS INTERFACE axis`.
+* Unknown length (`count=None`): the port element is an `ap_axis` record carrying the
+  `last` sideband (`HLS_AXIS(T)`), and the loop reads `ap_axis`, unpacks `.data` into the
+  user's `x`, and exits after the token whose `.last` is set:
+  `for (;;) { HLS_AXIS(T) _ax = xs.read(); T x = _ax.data; ...; if (_ax.last) break; }`.
+  The user still writes `for x in xs:` and never sees `ap_axis`.
+* `zip(xs, ys)` reads one token from each input per iteration; all inputs must agree on
+  length (known counts equal, or all unknown with `last` aligned; a mismatch is a runtime
+  error from the drain/feeder side).
+* Cross-token state is an ordinary local declared before the loop and updated inside it
+  (IIR filters, accumulators); it lives in the sequential loop, not in a shared slot.
+* Explicit `xs.read()` / `ys.write(v)` / `xs.empty()` / `ys.full()` are the stream
+  builtins (`translator/stream.py`); anything else on a stream (subscript, `len`, shape,
+  passing it to a helper expecting an array) refuses by name.
+* Direction is checked at translation: `in` streams are read-only in the body, `out`
+  streams write-only.
 
 **Device rendering and dialect macros.** The dialect header gains:
 
 ```cpp
-#define HLS_STREAM(T, name, depth) hls::stream<T> name   // depth via pragma
+#define HLS_STREAM(T, name) hls::stream<T> name
 #define HLS_STREAM_DEPTH(name, depth) _Pragma("HLS STREAM variable=name depth=depth")
+#define HLS_AXIS(T) ap_axis<sizeof(T) * 8, 2, 5, 6>
 #define HLS_IF_AXIS_STREAM(name) HLS_PRAGMA(HLS INTERFACE axis port=name)
 #define HLS_DATAFLOW() _Pragma("HLS DATAFLOW")
 ```
 
-A stream parameter becomes `HLS_STREAM(float, xs, depth)` + `HLS_IF_AXIS_STREAM(xs)`
-(one AXI4-Stream port per stream, `TDATA` = the element type, `TLAST` on the final
-token). `hls::stream` is the internal form; Vitis maps `axis` interfaces onto the
+A bounded stream parameter becomes `HLS_STREAM(float, xs)` + `HLS_STREAM_DEPTH(xs, 16)`
++ `HLS_IF_AXIS_STREAM(xs)`; an unknown-length one uses `hls::stream<HLS_AXIS(float)>`.
+One AXI4-Stream port per stream, `TDATA` = the element type, `TLAST` driven by the last
+token. `hls::stream` is the internal form; Vitis maps `axis` interfaces onto the
 `hls::stream` parameter directly.
 
 **Internal streams (Track A3).** A fused multi-pass body whose intermediate array is
@@ -437,25 +509,44 @@ written by phase N and read by phase N+1 in order can be lowered to an internal
 stream parameter at all. This is the lowest-risk way to exercise the stream macros
 before exposing external AXI-Stream ports.
 
-**Transport requirements.** External streams need a board-side channel that speaks
-AXI-Stream:
+**Where the tokens can come from (and cannot).**
 
-* **XRT (Alveo)**: XRT's OpenCL kernel interface maps `axis` ports to streams on the
-  host side (`xcl::stream` / `cl_stream`); this is the natural first transport for
-  external streams and belongs with the `XRT` kind implementation.
+* Host-fed streaming (the `StreamInput` iterable/callable above): the first target.
+* On-chip / fabric sources: a camera pipeline, ADC, sensor, or another IP block driving
+  the AXI-Stream port. These are **board-specific bitstreams** (the HLS IP's `axis` port
+  is wired to that IP in Vivado instead of to the host), not something the generic
+  runtime can create; the backend can still generate the kernel and the register map, and
+  the user's custom `build_tcl` wires the stream source. This is a documented integration
+  path, not an automatic feature.
+* Another `@kernel`'s output stream: **not** connected across separate launches. Two
+  launches are host-visible boundaries; the host drains one stream and feeds the next
+  (through memory or through a Python generator), or the two loops are written in one
+  body and fused by A3 as an internal stream.
+
+**Transport requirements.** External streams need a board-side channel that speaks
+AXI-Stream and can feed it incrementally:
+
+* **XRT (Alveo)**: XRT's OpenCL kernel interface maps `axis` ports to host streams
+  (`cl_stream` / `xrt::stream`), and a blocking host write provides native backpressure.
+  The feeder thread writes each chunk as the source produces it; the drain thread reads
+  each chunk as it arrives. This is the first transport for true host-fed streaming and
+  belongs with the `XRT` kind implementation.
 * **Zynq Linux agent**: the current `build_bitstream.tcl` wires the HLS IP's `m_axi`
-  ports to `S_AXI_HP0`; there is no AXI DMA or stream FIFO in the design. Streaming on
-  Zynq needs a second bitstream template that instantiates an AXI DMA (or a small
-  stream FIFO driven by the PS), a driver/agent path for it, and register-map entries
-  for the DMA. Until then a stream kernel on `LINUX_AGENT` refuses by name with the
-  reason and points at chunked execution (C1) as the supported way to stream large data
-  on Zynq.
+  ports to `S_AXI_HP0`; there is no AXI DMA or stream FIFO in the design, and the
+  `/dev/mem` MMIO path cannot push tokens into an AXI-Stream port. Streaming on Zynq
+  needs a second bitstream template that instantiates an AXI DMA (or a stream FIFO
+  driven by the PS), a driver/agent path for it, and register-map entries for the DMA
+  control. Until then a stream kernel on `LINUX_AGENT` refuses by name with the reason
+  and points at chunked execution (C1) as the supported way to stream large data on
+  Zynq.
 * **JTAG bridge / softcore**: not a stream transport; refuse by name.
 
-**Host protocol.** A stream argument travels as its backing bytes (same as an array)
-with a `stream` descriptor (direction, depth, element bits, last-token count); the
-agent (or XRT) feeds/drains the port. The Zynq agent extension for this is a DMA
-transfer, not a `/dev/mem` copy.
+**Host protocol.** Each stream argument travels as a `stream` descriptor (direction,
+element type and bits, depth, token count or unknown, `last` flag mode) plus a payload
+of the first chunk for an input; the transport then pulls further input chunks as the
+device is ready and returns output chunks incrementally. On XRT that is the stream
+write/read API; on a future Zynq DMA path it is a DMA transfer driven by the agent, not a
+`/dev/mem` copy.
 
 ---
 
@@ -473,6 +564,7 @@ needed by this plan, all defined per toolchain in `dialect/<toolchain>/hls_diale
 | `HLS_FIXED(W, I, Q, O)` / `HLS_UFIXED(...)` | fixed-point type (B) | `ap_fixed<W,I,Q,O>` / `ap_ufixed<...>` |
 | `HLS_FXP_RND` ... `HLS_FXP_SAT` ... | rounding/overflow spellings (B) | `AP_RND`, `AP_SAT`, ... |
 | `HLS_STREAM(T, name)` / `HLS_STREAM_DEPTH(name, n)` | stream variable (C2) | `hls::stream<T> name` + `HLS STREAM` pragma |
+| `HLS_AXIS(T)` | element with `last` sideband (C2, unknown length) | `ap_axis<sizeof(T) * 8, 2, 5, 6>` |
 | `HLS_IF_AXIS_STREAM(name)` | stream port (C2) | `HLS INTERFACE axis port=name` |
 
 The header carries `#define PYGPGPU_HLS_DIALECT_VERSION 2`; `install_dialect_header`
@@ -492,6 +584,10 @@ is a source line, and name the spelling that works instead.
 * Fixed scalar wider than 32 bits: "pass a one-element fixed-point array instead".
 * Unsupported `Fxp` width/mode, fixed vectors/struct members: name the limit.
 * Streaming on `LINUX_AGENT`: name the missing DMA path and point at chunked execution.
+* A stream source/sink misuse: a non-iterable source, a sink that is neither callable nor
+  file-like, a `StreamInput` with `count` smaller than the source actually yields, a
+  `StreamOutput` whose produced token count disagrees with `count`/`shape`, a `zip` of
+  streams with different lengths -- each refused or reported with both numbers.
 * A host gap in a body asked to fuse (A3): name the gap statement.
 * `@kernel(hls=...)` on a non-fpga backend: refuse at decoration.
 * Dialect contract version mismatch: name both versions.
@@ -548,6 +644,14 @@ transport is not also the first user of the macros.
 * **Streaming on Zynq**: the DMA bitstream template is a substantial board-design piece
   (AXI DMA + PS driver); the plan keeps it behind `XRT` so streaming has a real target
   before the Zynq template is attempted.
+* **Feeder/drain threading**: a Python generator feeding a stream holds the GIL between
+  chunks, and a blocking stream write from the feeder must not stall the drain thread.
+  The runtime needs separate threads (or asyncio bridges) per stream plus a bounded
+  queue, and the test plan must cover a slow producer, a slow sink, a producer that
+  raises, and a cancelled future (end-of-stream sent, threads joined).
+* **Unknown length on a bounded transport**: `last`-terminated streams need the
+  transport to forward the sideband; a transport that only moves whole buffers (the
+  one-shot Zynq protocol) cannot, which is another reason C2 starts on XRT.
 * **`gnp` + fpga**: the `gnp` binding layer is per-backend; adding fpga means a new
   binding class beside CUDA/OpenCL/Metal and must keep the epoch contract intact
   (`tests/test_gnp_transfers.py` is the existing pin).
