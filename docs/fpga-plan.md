@@ -397,72 +397,85 @@ carries one element per transfer, with no address and no random access. The kern
 tokens one after another and writes tokens one after another. A static numpy array
 wrapped as a stream is only the *bounded* case: the bytes are already in memory and the
 length is known before launch. True streaming input is data that **arrives while the
-kernel runs** -- produced by a Python generator, a file or socket, a sensor/upstream IP
-in the fabric, or a previous stage -- and is fed into the port chunk by chunk, with the
-kernel consuming each token as it arrives. The design therefore separates the device-side
-port (the kernel parameter) from the host-side source/sink (where the tokens come from
-and where they go).
+kernel runs** -- produced by a file, a socket, a sensor/upstream IP in the fabric, or a
+previous stage -- and is fed into the port chunk by chunk, with the kernel consuming each
+token as it arrives. The design therefore separates the device-side port (the kernel
+parameter) from the host-side queue the user feeds and drains.
 
-**Host-side source and sink.**
+**Host-side queue, not a callback.** A stream parameter is a host-side **thread-safe
+queue** (`Stream`). There is no function to pass: the user puts input tokens in and takes
+output tokens out however they like -- prefilled from an array, from a file in a loop,
+from a sensor thread, from an asyncio task bridged to a thread -- while the kernel runs.
+Backpressure is the queue's own blocking behaviour.
 
 ```python
-from pygpgpu.fpga import StreamInput, StreamOutput
+from pygpgpu.fpga import Stream
 
-def frames(path, chunk=4096):
-    with open(path, "rb") as handle:
-        while True:
-            raw = handle.read(chunk * 4)
-            if not raw:
-                return
-            yield np.frombuffer(raw, dtype=np.float32)
-
-xs = StreamInput(frames("frames.bin"), dtype=np.float32, depth=16)
-ys = StreamOutput(dtype=np.float32, sink=write_to_log)
+xs = Stream(np.float32, direction="in", capacity=4, depth=16)
+ys = Stream(np.float32, direction="out", capacity=4, depth=16)
 
 @kernel
 def stream_scale(xs, ys, k):
     for x in xs:
         ys.write(x * k)
 
-stream_scale["fpga:alveo"](xs, ys, np.float32(2.0))
+future = stream_scale["fpga:alveo"].launch(xs, ys, np.float32(2.0))
+for block in read_blocks("frames.bin"):     # any loop, any thread, any source
+    xs.put(block)                           # blocks while the queue is full
+xs.close()                                  # end of input (needed when count is unknown)
+for chunk in ys:                            # iterates until the kernel finishes and drains
+    write_to_log(chunk)
+future.result()
 ```
 
-* **`StreamInput(source, *, dtype, chunk=..., depth=..., count=None)`** -- the source is
-  one of:
-  * a numpy array (bounded, static; `count` defaults to its length);
-  * a Python iterable/generator of chunks (arrays or raw `bytes`), consumed lazily while
-    the kernel runs: the runtime starts a feeder thread that pulls the next chunk, writes
-    it into the stream, and blocks when the device FIFO is full (backpressure);
-  * a zero-argument callable `produce() -> array | bytes | None` (pull producer; `None`
-    ends the stream).
-  `count` is the total token count when known (array length, or an explicit number);
-  `count=None` means unknown length, signalled to the device by the `last` flag on the
-  final token.
-* **`StreamOutput(dtype=..., *, shape=None, sink=None, depth=..., count=None)`** -- the
-  sink is one of:
-  * `None`: collect the tokens. With a known `count`/`shape` they fill `ys.data` (a numpy
-    array allocated by the wrapper); with unknown length they collect into `ys.chunks`
-    (list of arrays) and `ys.data` is available after the call only if the lengths line
-    up;
-  * a callable `write(chunk)` (or a file-like object with `.write(bytes)`), called from
-    a drain thread as chunks arrive, so a long output never has to sit in memory.
-* **`Stream(array, direction="in"|"out")`** stays as the bounded shorthand:
-  `StreamInput(array)` / `StreamOutput(shape=array.shape, data=array)`.
-* Both wrappers are single-use per launch; the runtime consumes the source and closes
-  the sink when the kernel finishes.
+* **`Stream(dtype, *, direction="in"|"out", capacity=..., depth=..., count=None)`**
+  * `dtype` -- the element type (a numpy dtype; a fixed-point descriptor later). Chunks
+    put into an input stream are validated/converted to this type; output chunks are
+    returned as arrays of it.
+  * `direction` -- `"in"` (host -> device, only read in the kernel) or `"out"` (device ->
+    host, only written in the kernel).
+  * `capacity` -- how many chunks the host queue buffers; `put` blocks when full and
+    `get` blocks when empty (backpressure). `capacity=None` means unbounded, which is
+    convenient for a prefilled array or the python oracle.
+  * `depth` -- the device-side FIFO depth (`HLS STREAM depth=`), separate from the host
+    queue.
+  * `count` -- the total token count when known; `None` means unknown length, ended by
+    `close()` on the input (the runtime marks `last` on the final token) or by kernel
+    completion on the output.
+* **Input methods:** `put(chunk)` (one contiguous numpy array of the stream's dtype, or
+  raw `bytes` whose length is a multiple of the element size), `close()` (end of stream;
+  further `put` raises), `closed`. With a known `count`, the runtime closes after `count`
+  tokens and a `put` past the count raises.
+* **Output methods:** `get(timeout=None)` (next chunk as a numpy array; raises
+  `StreamClosed` at end of output), `get(n)` (up to `n` tokens), iteration
+  (`for chunk in ys:` yields chunks until the runtime closes the queue), and `close()`
+  by the user to stop draining early. The runtime closes every output queue when the
+  kernel finishes.
+* A `Stream` is single-use per launch: reusing a closed stream raises. The queue is the
+  whole host API; a convenience helper that reads a generator/file into `put` calls (or
+  writes `get` chunks to a sink) can be added on top later without changing the contract.
 
 **Launch behavior.**
 
-* Blocking call `k["fpga:..."](xs, ys, k)`: start feeder thread(s) for inputs, launch the
-  kernel, drain output chunks into the sink(s) on a drain thread, join everything, return
-  after the kernel's `ap_done` and the last output chunk is written.
-* Non-blocking `fut = k["fpga:..."].launch(...)`: the same, with feeding/draining running
-  in the background; `fut.result()` waits for the kernel and the drain to finish.
-  Cancelling the future stops the feeder at the next chunk boundary and sends an
-  end-of-stream marker so the kernel can exit.
-* The Python oracle consumes the same `StreamInput`/`StreamOutput` objects serially
-  (`for x in xs:` iterates the source; `ys.write` calls the sink), so the same body is
-  testable without a device.
+* Streaming launches are normally non-blocking: `future = k.launch(xs, ys, k)` starts the
+  kernel and its transport threads and returns at once; the user feeds `xs` and drains
+  `ys` from any thread, then `future.result()` waits for the kernel and the transport
+  threads to finish. This is the form that makes queue-based streaming deadlock-free,
+  because the calling thread stays free to `put`/`get`.
+* Blocking `k(xs, ys, k)` is still available: it starts the transport threads and waits.
+  With queue streams the calling thread is then busy waiting, so the caller must feed
+  inputs from another thread (or prefill an unbounded input queue and use an unbounded
+  output queue). That is fine for a one-shot prefilled array; live streaming uses
+  `.launch()`.
+* Runtime threads: one feeder per input stream (`xs.get()` -> write to the device port,
+  blocking on backpressure) and one drain per output stream (read the device port ->
+  `ys.put()`, blocking on a full host queue). A slow consumer throttles the device
+  through the port's ready signal; `close()` on an input queue sends end-of-stream
+  (`last`). Cancelling the future stops the feeder at the next chunk boundary, closes the
+  output queues and joins the threads.
+* Python oracle: the same `Stream` objects. The oracle body runs in the launch worker
+  thread; `for x in xs:` reads tokens from the queue until `close()`/`count`, `ys.write`
+  puts chunks. `.launch()` works identically with no device.
 
 **Kernel-side token loop.** A stream kernel has no magic loop over an array's shape;
 `for x in xs:` is a **token loop**, translated as a loop in the top function:
@@ -511,7 +524,8 @@ before exposing external AXI-Stream ports.
 
 **Where the tokens can come from (and cannot).**
 
-* Host-fed streaming (the `StreamInput` iterable/callable above): the first target.
+* Host-fed streaming (the `Stream` queue above: any thread or loop calling `put`): the
+  first target.
 * On-chip / fabric sources: a camera pipeline, ADC, sensor, or another IP block driving
   the AXI-Stream port. These are **board-specific bitstreams** (the HLS IP's `axis` port
   is wired to that IP in Vivado instead of to the host), not something the generic
@@ -520,17 +534,18 @@ before exposing external AXI-Stream ports.
   path, not an automatic feature.
 * Another `@kernel`'s output stream: **not** connected across separate launches. Two
   launches are host-visible boundaries; the host drains one stream and feeds the next
-  (through memory or through a Python generator), or the two loops are written in one
-  body and fused by A3 as an internal stream.
+  (through memory or through a `Stream` queue fed by the draining thread), or the two
+  loops are written in one body and fused by A3 as an internal stream.
 
 **Transport requirements.** External streams need a board-side channel that speaks
 AXI-Stream and can feed it incrementally:
 
 * **XRT (Alveo)**: XRT's OpenCL kernel interface maps `axis` ports to host streams
   (`cl_stream` / `xrt::stream`), and a blocking host write provides native backpressure.
-  The feeder thread writes each chunk as the source produces it; the drain thread reads
-  each chunk as it arrives. This is the first transport for true host-fed streaming and
-  belongs with the `XRT` kind implementation.
+  The feeder thread takes chunks from the `Stream` queue and writes them as the device is
+  ready; the drain thread reads each chunk as it arrives and puts it on the output queue.
+  This is the first transport for true host-fed streaming and belongs with the `XRT`
+  kind implementation.
 * **Zynq Linux agent**: the current `build_bitstream.tcl` wires the HLS IP's `m_axi`
   ports to `S_AXI_HP0`; there is no AXI DMA or stream FIFO in the design, and the
   `/dev/mem` MMIO path cannot push tokens into an AXI-Stream port. Streaming on Zynq
@@ -584,10 +599,11 @@ is a source line, and name the spelling that works instead.
 * Fixed scalar wider than 32 bits: "pass a one-element fixed-point array instead".
 * Unsupported `Fxp` width/mode, fixed vectors/struct members: name the limit.
 * Streaming on `LINUX_AGENT`: name the missing DMA path and point at chunked execution.
-* A stream source/sink misuse: a non-iterable source, a sink that is neither callable nor
-  file-like, a `StreamInput` with `count` smaller than the source actually yields, a
-  `StreamOutput` whose produced token count disagrees with `count`/`shape`, a `zip` of
-  streams with different lengths -- each refused or reported with both numbers.
+* A `Stream` misuse: `put`/`get` on the wrong direction, `put` with a chunk whose dtype
+  or byte length does not match the stream, `put` after `close()`, `put` past a known
+  `count`, `get` after the user closed an output queue, reusing a stream in a second
+  launch, a `zip` of streams with different lengths -- each refused or reported with both
+  numbers.
 * A host gap in a body asked to fuse (A3): name the gap statement.
 * `@kernel(hls=...)` on a non-fpga backend: refuse at decoration.
 * Dialect contract version mismatch: name both versions.
@@ -644,11 +660,14 @@ transport is not also the first user of the macros.
 * **Streaming on Zynq**: the DMA bitstream template is a substantial board-design piece
   (AXI DMA + PS driver); the plan keeps it behind `XRT` so streaming has a real target
   before the Zynq template is attempted.
-* **Feeder/drain threading**: a Python generator feeding a stream holds the GIL between
-  chunks, and a blocking stream write from the feeder must not stall the drain thread.
-  The runtime needs separate threads (or asyncio bridges) per stream plus a bounded
-  queue, and the test plan must cover a slow producer, a slow sink, a producer that
-  raises, and a cancelled future (end-of-stream sent, threads joined).
+* **Feeder/drain threading**: the feeder/drain threads block on the host queue and on the
+  device stream port; a slow `put` side (bounded input queue full) must throttle the
+  feeder without stalling the drain, and vice versa. The queue must be thread-safe, the
+  blocking `.launch()` form must not be used with live queue streams from the same
+  thread (documented above), and the test plan must cover a slow producer, a slow
+  consumer, a producer that raises (the runtime closes the input and surfaces the error
+  on `future.result()`), and a cancelled future (end-of-stream sent, queues closed,
+  threads joined).
 * **Unknown length on a bounded transport**: `last`-terminated streams need the
   transport to forward the sideband; a transport that only moves whole buffers (the
   one-shot Zynq protocol) cannot, which is another reason C2 starts on XRT.
