@@ -20,14 +20,17 @@ artifacts. The Vitis toolchain is located from ``XILINX_VITIS`` (or the conventi
 install roots), and its platform list from ``platforminfo --list`` or the platform
 directories themselves.
 
-The compiler dialect (`Toolchain` in ``toolchains.py``) is internal: it follows from the
-installed toolchain and the chosen device, so a caller never selects one -- the
-user-facing choices stay the device selector and, for a board, ``connect(...)``'s ``kind``.
+The compiler dialect (`Toolchain`) follows from the device's own toolchain, so a caller
+never passes one: it is readable from ``device.current_toolchain``. The user-facing
+choices stay the device selector and, for a board, ``connect(...)``'s ``kind`` (the
+transport, ``Kind``).
 """
 from __future__ import annotations
 
 from .kinds import DEFAULT_KIND, Kind  # noqa: F401
 from .oop.devices import Device, Devices  # noqa: F401
 from .oop.devices import platforms as fpga_platforms  # noqa: F401
+from .toolchains import DEFAULT_TOOLCHAIN, Toolchain  # noqa: F401
 
-__all__ = ["Device", "Devices", "fpga_platforms", "Kind", "DEFAULT_KIND"]
+__all__ = ["Device", "Devices", "fpga_platforms", "Kind", "DEFAULT_KIND",
+           "Toolchain", "DEFAULT_TOOLCHAIN"]

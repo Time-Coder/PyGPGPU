@@ -131,24 +131,39 @@ def test_the_dialect_include_is_a_fixed_header_include() -> None:
     assert not _is_fixed_header_include('#include "sub/module.cpp"')
 
 
-def test_toolchain_is_internal_and_the_dialect_header_is_a_package_file() -> None:
-    """The compiler dialect is an internal detail: `Toolchain` is not exported from
-    `pygpgpu.fpga` (a caller selects only a device), while the dialect header stays a
-    package file a developer can edit."""
+def test_toolchain_enum_lists_planned_dialects_and_the_device_exposes_its_own() -> None:
+    """`Toolchain` is the closed list of dialects the backend plans (only Vitis is
+    implemented today); a device reports its dialect as a read-only `current_toolchain`
+    property and a planned-but-unimplemented one is refused by name."""
     import pygpgpu.fpga as fpga_package
+    from pygpgpu.fpga import DEFAULT_TOOLCHAIN, Kind, Toolchain
+    from pygpgpu.fpga.oop.devices import Device
     from pygpgpu.fpga.toolchains import (
-        DEFAULT_TOOLCHAIN,
-        Toolchain,
         dialect_header_path,
         dialect_header_source,
+        is_supported,
+        require_supported,
     )
 
-    assert "Toolchain" not in fpga_package.__all__
-    assert not hasattr(fpga_package, "Toolchain")
-    assert not hasattr(fpga_package, "DEFAULT_TOOLCHAIN")
+    assert fpga_package.Toolchain is Toolchain
     assert DEFAULT_TOOLCHAIN is Toolchain.VITIS
-    assert Toolchain.VITIS.value == "vitis"
-    assert Toolchain.parse("vitis", "toolchain") is Toolchain.VITIS
+    assert {member.value for member in Toolchain} >= {"vitis", "quartus", "smarthls"}
+    assert is_supported(Toolchain.VITIS)
+    assert not is_supported(Toolchain.QUARTUS)
+    assert not is_supported(Toolchain.SMARTHLS)
+    with pytest.raises(NotImplementedError) as refused:
+        require_supported(Toolchain.QUARTUS, "compiling")
+    assert "quartus" in str(refused.value) and "vitis" in str(refused.value)
+    with pytest.raises(NotImplementedError):
+        dialect_header_path(Toolchain.QUARTUS)
+    # The device's dialect is read-only and follows from discovery (Vitis for a platform).
+    device = Device("vek280_base", "/x/vek280_base.xpfm", "/vitis")
+    assert device.current_toolchain is Toolchain.VITIS
+    with pytest.raises(AttributeError):
+        device.current_toolchain = Toolchain.QUARTUS  # type: ignore[misc]
+    # The board transport (`Kind`) is the other extension axis, separate from the dialect.
+    assert {member.value for member in Kind} >= {"linux-agent", "xrt", "pcie-dma",
+                                                 "softcore-agent", "jtag-bridge"}
     path = dialect_header_path(Toolchain.VITIS)
     assert os.path.isfile(path)
     assert path.endswith(os.path.join("dialect", "vitis", "hls_dialect.h"))

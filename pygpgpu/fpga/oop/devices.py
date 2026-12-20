@@ -15,6 +15,7 @@ import threading
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 from ..kinds import DEFAULT_KIND
+from ..toolchains import DEFAULT_TOOLCHAIN, Toolchain, _parse_toolchain
 from .discovery import (
     find_platforms,
     find_vitis_root,
@@ -41,11 +42,14 @@ class Device:
     """
 
     def __init__(self, name:str, platform_path:Optional[str], vitis_root:str,
-                 part:Optional[str] = None)->None:
+                 part:Optional[str] = None,
+                 toolchain:Optional[Union[Toolchain, str]] = None)->None:
         self._name:str = name
         self._platform_path:Optional[str] = platform_path
         self._vitis_root:str = vitis_root
         self._part:Optional[str] = part
+        self._toolchain:Toolchain = (_parse_toolchain(toolchain) if toolchain is not None
+                                     else DEFAULT_TOOLCHAIN)
         self._default_context:Optional["Context"] = None
         self._runtime:Optional["Runtime"] = None
         self._connected:Optional[Tuple[str, int]] = None
@@ -54,6 +58,17 @@ class Device:
     @property
     def name(self)->str:
         return self._name
+
+    @property
+    def current_toolchain(self)->Toolchain:
+        """The HLS toolchain dialect this device compiles with (read-only).
+
+        A device discovered from the local toolchain carries the dialect that toolchain
+        speaks (``Toolchain.VITIS`` for a Vitis platform or part); a kernel compiled for
+        this device emits that dialect's generated source and caches its artifact in the
+        dialect's own folder. It is decided by discovery, never passed by a caller.
+        """
+        return self._toolchain
 
     @property
     def platform_path(self)->Optional[str]:

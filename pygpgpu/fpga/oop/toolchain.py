@@ -25,7 +25,7 @@ import tempfile
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 from ...exceptions import CompileError
-from ..toolchains import DEFAULT_TOOLCHAIN, Toolchain, _parse_toolchain
+from ..toolchains import DEFAULT_TOOLCHAIN, Toolchain, require_supported
 
 if TYPE_CHECKING:
     from .devices import Device
@@ -62,10 +62,14 @@ class HlsCompiler:
     """Compiles one generated HLS C++ source for one platform and caches the artifact."""
 
     def __init__(self, source_path: str, device: "Device",
-                 toolchain: Union[Toolchain, str] = DEFAULT_TOOLCHAIN) -> None:
+                 toolchain: Union[Toolchain, str, None] = None) -> None:
         self._source_path: str = source_path
         self._device: "Device" = device
-        self._toolchain: Toolchain = _parse_toolchain(toolchain)
+        chosen: Union[Toolchain, str] = (toolchain if toolchain is not None
+                                         else getattr(device, "current_toolchain",
+                                                      DEFAULT_TOOLCHAIN))
+        self._toolchain: Toolchain = require_supported(
+            chosen, f"compiling {source_path} for '{getattr(device, 'name', device)}'")
 
     @property
     def source_path(self) -> str:

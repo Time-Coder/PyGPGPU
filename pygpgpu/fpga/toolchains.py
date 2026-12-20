@@ -9,11 +9,12 @@ its compiled artifacts in its own ``__fpgacache__/<toolchain>/`` folder below th
 generated-source root (``__fpgacache__/pykernels/``).
 
 A *toolchain* is orthogonal to a board's ``Kind`` (the transport a launch uses) and to
-its Vivado build script: the toolchain decides how a kernel is synthesized, the kind
-decides how the synthesized design is reached on hardware. It is an **internal** detail
-of the backend -- a caller selects an ``fpga:<platform|part>`` device and the installed
-toolchain behind it supplies the dialect; ``Toolchain`` is not exported from
-``pygpgpu.fpga`` and no user-facing call takes one.
+its build script: the toolchain decides how a kernel is synthesized, the kind decides
+how the synthesized design is reached on hardware. A caller selects an
+``fpga:<platform|part>`` device and the installed toolchain behind it supplies the
+dialect; the choice is readable as ``device.current_toolchain`` and no user-facing call
+takes a toolchain argument. The enum lists every dialect the backend plans to support;
+only the implemented ones (see ``is_supported``) can back a device today.
 """
 from __future__ import annotations
 
@@ -24,11 +25,25 @@ from ..image.enums import StrEnum
 
 
 class Toolchain(StrEnum):
-    """The HLS compiler dialect a generated source is written for."""
+    """The HLS compiler dialect a generated source is written for.
+
+    The members name the dialects the backend plans to support; only ``VITIS`` is
+    implemented today. A dialect is picked by the device's own toolchain (see
+    ``Device.current_toolchain``), never by a user-facing argument.
+    """
 
     VITIS = "vitis"
     """AMD/Xilinx Vitis HLS: ``v++ --compile --mode hls``, ``#pragma HLS ...`` directives
     and an ``extern "C"`` top-level function."""
+
+    QUARTUS = "quartus"
+    """Intel/Altera Quartus HLS (the Intel HLS compiler): ``i++ -march=<device>``,
+    ``#pragma hls ...`` directives and a C++ top-level component function. Planned; not
+    implemented yet."""
+
+    SMARTHLS = "smarthls"
+    """Microchip SmartHLS (PolarFire SoC): ``shls``, ``#pragma HLS`` directives and a
+    C++ function synthesized into an FPGA accelerator. Planned; not implemented yet."""
 
 
 DEFAULT_TOOLCHAIN = Toolchain.VITIS
@@ -49,9 +64,31 @@ def _parse_toolchain(toolchain: Union[Toolchain, str]) -> Toolchain:
     return Toolchain(str(Toolchain.parse(toolchain, "toolchain")))
 
 
-def dialect_header_path(toolchain: Union[Toolchain, str] = DEFAULT_TOOLCHAIN) -> str:
-    """The package path of a toolchain's dialect header."""
+def is_supported(toolchain: Union[Toolchain, str]) -> bool:
+    """Whether a toolchain dialect has an implementation in this package.
+
+    The enum lists the dialects the backend plans to support; a member without an
+    implementation is refused where a device would name it, with the dialects that do
+    work today listed in the message.
+    """
     parsed: Toolchain = _parse_toolchain(toolchain)
+    return parsed is Toolchain.VITIS
+
+
+def require_supported(toolchain: Union[Toolchain, str], what: str) -> Toolchain:
+    """Refuse a planned-but-unimplemented dialect, naming what is available."""
+    parsed: Toolchain = _parse_toolchain(toolchain)
+    if not is_supported(parsed):
+        available: str = ", ".join(member.value for member in Toolchain if is_supported(member))
+        raise NotImplementedError(
+            f"{what} needs the '{parsed.value}' HLS toolchain, which is not implemented yet "
+            f"(implemented toolchains: {available})")
+    return parsed
+
+
+def dialect_header_path(toolchain: Union[Toolchain, str] = DEFAULT_TOOLCHAIN) -> str:
+    """The package path of a toolchain's dialect header (implemented dialects only)."""
+    parsed: Toolchain = require_supported(toolchain, "installing a dialect header")
     return os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         _DIALECT_FOLDER, parsed.value, HEADER_NAME)
 
@@ -104,5 +141,5 @@ def dialect_include_line(cache_directory: str,
 
 
 __all__ = ["Toolchain", "DEFAULT_TOOLCHAIN", "HEADER_NAME", "INCLUDE_FOLDER",
-           "dialect_header_path", "dialect_header_source", "install_dialect_header",
-           "dialect_include_line"]
+           "is_supported", "require_supported", "dialect_header_path",
+           "dialect_header_source", "install_dialect_header", "dialect_include_line"]

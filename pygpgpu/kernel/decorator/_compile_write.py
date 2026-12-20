@@ -233,9 +233,11 @@ class _CompileWriteMixin:
         # relative to that file's own directory.
         plan.dialect_header_path:str = ""
         if getattr(plan.translator, "_hls_syntax", False):
-            from ...fpga.toolchains import install_dialect_header
+            from ...fpga.toolchains import DEFAULT_TOOLCHAIN, install_dialect_header
 
-            plan.dialect_header_path = install_dialect_header(self._cache_dir(backend))
+            plan.toolchain = getattr(device_obj, "current_toolchain", DEFAULT_TOOLCHAIN)
+            plan.dialect_header_path = install_dialect_header(self._cache_dir(backend),
+                                                              plan.toolchain)
         plan.include_lines:str = ""
         if plan.quaternion_needs:
             from .. import quaternion as quaternion_header
