@@ -962,12 +962,29 @@ without Vitis, a license or a board. This is a functional check of the translato
 emitter (and a fast oracle for fixed-point/stream tests) -- not a timing model. The
 spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (section 12).
 
-### E6. Export to a Vivado project
+### E6. Export a kernel and its build inputs (`PyKernel.export`)
 
-A helper that writes the generated HLS C++ source(s), the dialect header, the build TCL
-and a `README` into a directory, so a traditional engineer can take the kernel into their
-own Vivado project and add constraints/ILA/IP. No runtime behaviour changes; it is the
-"take over from here" exit for freedom-oriented users.
+`k.export(directory)` on a `@kernel` object writes everything needed to take the kernel
+into the user's own Vitis/Vivado flow, so a traditional engineer can add constraints,
+ILA/VIO, IP or a custom block design:
+
+* the generated HLS C++ source(s) the kernel's definition lives in (helpers included)
+  and the dialect header `include/<toolchain>/hls_dialect.h`;
+* the `v++` HLS config (`kernel.cfg`: platform/part, `syn.file`, `syn.top`);
+* the compiled `.xo` for the selected fpga device (compiled first if the cache has none);
+* the Vivado bitstream TCL template and the device's recorded settings as
+  `settings.json` (`platform_path`/`part`, `vitis_root`, and what `connect()` recorded:
+  `board_part`, `ddr_base`, `ddr_size`, `remote_dir`, `kind`, `build_tcl`), so the TCL
+  can be re-run with the same values;
+* the kernel's register map / ABI summary (`<kernel>.json`: top name, parameter order,
+  AXI-Lite offsets, `m_axi` ports) read from the `.xo`;
+* a short `README` with the commands (`v++ --compile --mode hls --config kernel.cfg`,
+  `vivado -mode batch -source build_bitstream.tcl ...`).
+
+The method is fpga-only: another backend refuses it by name. The device is the one the
+kernel last compiled for; `device="fpga:..."` selects another. `export` is read-only for
+the runtime (no board, no flashing) and returns the directory written. This is the
+"take over from here" exit for freedom-oriented users; it adds no runtime behaviour.
 
 ### E7. Optional agent authentication
 
@@ -990,9 +1007,13 @@ listed here and are not implemented until confirmed:
    `pipeline_ii` and `clock_period_ns`; refused on non-fpga backends.
 3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
-4. **`Device.export(dir)` (E6).** New method.
-5. **Multi-kernel bitstream (E3).** `deploy(kernels=[...])` or automatic accumulation of
-   the kernels seen so far; changes how many Vivado runs a session pays for.
+4. **`PyKernel.export(directory, device=None)` (E6).** New method on the kernel object
+   (fpga only), exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado
+   TCL and the device settings (`settings.json`).
+5. **Multi-kernel bitstream (E3).** How the kernel set of one bitstream is chosen:
+   explicit `device.deploy(kernels=[k1, k2])` / `connect(..., kernels=...)`, or automatic
+   accumulation of the kernels used so far. Changes how many Vivado runs a session pays
+   for; see E3.
 6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
