@@ -27,6 +27,13 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
+from .build_cache import (
+    cached_build,
+    file_digest,
+    vivado_version,
+    write_build_marker,
+    xo_digest,
+)
 from .register_map import write_map_json
 from .version import AGENT_FILES  # re-exported below
 from . import version as _version
@@ -315,40 +322,23 @@ def _restart_agent(config:DeployConfig, control_base:int, control_r_base:int)->N
     _check(_run(_ssh_argv(config, command)), "starting the board agent over ssh")
 
 
-def _xo_digest(path:str)->str:
-    import hashlib
-    digest = hashlib.md5()
-    try:
-        with open(path, "rb") as handle:
-            while True:
-                chunk = handle.read(1 << 20)
-                if not chunk:
-                    break
-                digest.update(chunk)
-    except OSError:
-        return ""
-    return digest.hexdigest()[:16]
+# The build cache and the tool/version facts its key carries live in build_cache.py;
+# these aliases keep the module-private spellings earlier callers imported.
+_xo_digest = xo_digest
+_file_digest = file_digest
 
 
-def _cached_build(outdir:str, kernel_name:str, xo_digest:str, part:str,
-                  board_part:str)->Optional[Dict[str, str]]:
-    """A previous build of the same kernel for the same part, if its bitstream still exists."""
-    marker:str = os.path.join(outdir, f"{kernel_name}.build.json")
-    try:
-        with open(marker, "r", encoding="utf-8") as handle:
-            data:object = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if (data.get("xo_digest") != xo_digest or data.get("part") != part
-            or data.get("board_part") != board_part):
-        return None
-    bitstream:object = data.get("bitstream")
-    if not isinstance(bitstream, str) or not os.path.isfile(bitstream):
-        return None
-    return {key: str(data.get(key, "")) for key in
-            ("CONTROL_BASE", "CONTROL_R_BASE", "BITSTREAM")}
+def _vivado_version(vivado:str)->str:
+    """The installed Vivado version string (see build_cache.vivado_version)."""
+    return vivado_version(vivado, _run)
+
+
+def _cached_build(outdir:str, kernel_name:str, xo_md5:str, part:str,
+                  board_part:str, tcl_md5:str = "",
+                  vivado_release:str = "")->Optional[Dict[str, str]]:
+    """A cached build marker (see build_cache.cached_build)."""
+    return cached_build(outdir, kernel_name, xo_md5, part, board_part, tcl_md5,
+                        vivado_release)
 
 
 def ensure_kernel(device:"Device", kernel_name:str, xo_path:str)->None:
@@ -374,30 +364,26 @@ def ensure_kernel(device:"Device", kernel_name:str, xo_path:str)->None:
                                                kernel_name)
     os.makedirs(outdir, exist_ok=True)
     xo_digest:str = _xo_digest(xo_path)
+    build_tcl:str = config.build_tcl or _BUILD_TCL
+    tcl_digest:str = _file_digest(build_tcl)
+    vivado:str = _find_tool("vivado", config.vivado, device.vitis_root)
+    vivado_version:str = _vivado_version(vivado)
     cached:Optional[Dict[str, str]] = _cached_build(outdir, kernel_name, xo_digest, part,
-                                                    config.board_part)
+                                                    config.board_part, tcl_digest,
+                                                    vivado_version)
     xsdb:str = _find_tool("xsdb", config.xsdb, device.vitis_root)
     if cached is not None:
         values:Dict[str, str] = cached
     else:
-        vivado:str = _find_tool("vivado", config.vivado, device.vitis_root)
         # 1. Synthesize the bitstream: the HLS IP + the PS + the AXI wiring (build_bitstream.tcl).
         returncode, output = _run(
-            [vivado, "-mode", "batch", "-source", config.build_tcl or _BUILD_TCL,
+            [vivado, "-mode", "batch", "-source", build_tcl,
              "-tclargs", part, xo_path,
              outdir, config.board_part])
         _check((returncode, output), f"building the bitstream for '{kernel_name}' with Vivado")
         values = _parse_build_output(output)
-        try:
-            with open(os.path.join(outdir, f"{kernel_name}.build.json"), "w",
-                      encoding="utf-8") as handle:
-                json.dump({"xo_digest": xo_digest, "part": part,
-                           "board_part": config.board_part,
-                           "bitstream": values.get("BITSTREAM", ""),
-                           "CONTROL_BASE": values.get("CONTROL_BASE", ""),
-                           "CONTROL_R_BASE": values.get("CONTROL_R_BASE", "")}, handle)
-        except OSError:
-            pass
+        write_build_marker(outdir, kernel_name, xo_digest, part, config.board_part,
+                           tcl_digest, vivado_version, values)
     try:
         control_base:int = int(values["CONTROL_BASE"], 0)
         control_r_base:int = int(values["CONTROL_R_BASE"], 0)
@@ -420,6 +406,10 @@ def ensure_kernel(device:"Device", kernel_name:str, xo_path:str)->None:
     if isinstance(data, dict):
         data["control_base"] = control_base
         data["control_r_base"] = control_r_base
+        # The `.xo` digest is the kernel's identity: the agent reports it in `hello`, so
+        # the host redeploys when a body/signature edit changed the artifact under the
+        # same C name (the C name hashes the signature, not the body).
+        data["xo_digest"] = xo_digest
         with open(map_path, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
 

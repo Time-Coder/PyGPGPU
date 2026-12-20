@@ -43,7 +43,7 @@ class LaunchPlan:
         "field_type", "file", "first_names", "foreign_digest",
         "foreign_digests", "foreign_entries", "foreign_header", "foreign_includes",
         "foreign_pieces", "foreign_prototypes", "foreign_source_file", "full",
-        "future", "gap_names", "gap_namespaces", "gap_slots",
+        "future", "gap_names", "gap_namespaces", "gap_slots", "global_size",
         "has_atomic64", "has_barrier", "helper_include", "helper_pieces",
         "helpers_path", "holder", "host_executed", "host_region_snapshot",
         "host_region_values", "host_scalar_names", "host_value", "host_value_name", "host_value_names", "host_values_now",

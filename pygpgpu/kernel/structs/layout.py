@@ -92,12 +92,13 @@ def _backend_type_name(scalar:str, backend:str)->str:
     that rewrite for parameters and locals; a structure field has to use the same table, or
     the host's layout and the device's disagree.
 
-    `opencl` keeps the internal names (`uchar`, `uint`, `long`, `ulong`), which OpenCL C
-    defines as 8/32/64/64-bit.
+    `opencl` and `metal` keep the internal names (`uchar`, `uint`, `long`, `ulong`),
+    which those dialects define; `fpga` is plain C++14, so it shares CUDA's full C
+    spellings (`unsigned char`, `unsigned int`, `long long`, ...).
     """
     from ..translator import _CUDA_TYPE_NAMES
 
-    if backend in ("cuda", "hip"):
+    if backend in ("cuda", "hip", "fpga"):
         return _CUDA_TYPE_NAMES.get(scalar, scalar)
     return scalar
 
@@ -174,7 +175,12 @@ def device_member_extent(field_dtype:DTypeLike, backend:str)->Tuple[int, int]:
                                      for name in dtype.names or () if name != "_"]
         scalar_size:int = component_kinds[0].itemsize if component_kinds else 4
         width:int = len(component_kinds)
-        if backend in ("cuda", "hip"):
+        if backend == "fpga":
+            # HLS C++'s vector structs are plain scalars (a 3-component vector is 12
+            # bytes, aligned like its component), matching the host ctypes class.
+            size = width * scalar_size
+            align = scalar_size
+        elif backend in ("cuda", "hip"):
             size:int = width * scalar_size
             align:int = 2 * scalar_size if width == 2 else min(4 * scalar_size, 16)
         else:

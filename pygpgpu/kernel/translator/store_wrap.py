@@ -131,6 +131,20 @@ class _StoreWrapMixin:
                                f" : {folded}))")
                 else:
                     wrapped = f"(({device_type})({positive}))"
+            elif self._hls_syntax:
+                # HLS C++ is plain C++14: a float converted straight to a narrow integer
+                # is undefined outside the destination's range. Truncating to `long long`
+                # first is defined for every float in its range, and the final cast to
+                # the narrow destination performs numpy's modulo (negative values wrap
+                # through the unsigned conversion). The dialect header includes <cmath>
+                # for `trunc`. An integer source already converts by C++'s cast rules, so
+                # it stays a direct cast (a `trunc` on an int64 would lose precision).
+                if is_float(source_type) or source_type is None:
+                    hop:str = ("(long long)" if is_signed_element
+                               else "(unsigned long long)(long long)")
+                    wrapped = f"(({device_type})({hop}trunc(({code}))))"
+                else:
+                    wrapped = f"(({device_type})({code}))"
             else:
                 signed:str = SIGNED_FOR_UNSIGNED.get(element_type, "long long")
                 if bits >= 32 and is_float(source_type):

@@ -2,17 +2,18 @@
 
 `ZynqClient` is what the fpga backend's `Runtime` uses when the device was attached to a
 board with `device.connect("host:port")`, instead of the XRT PCIe path. It converts one
-launch's arguments to
-the wire protocol:
+launch's arguments to the wire protocol:
 
-* a pointer argument (a numpy array) becomes a payload slice plus a ``ptr`` descriptor
-  (`offset`, `nbytes`, `write_back`);
+* a pointer argument (a numpy array) becomes a ``ptr`` descriptor (`offset`, `nbytes`,
+  `write_back`) plus a payload slice streamed to the board in 8 MiB blocks;
 * a scalar becomes a ``scalar`` descriptor (`value`, `bits`, taken from the declared C
   type);
-* the reply payload is the concatenation of the write-back arrays' bytes, which the
-  client copies back into the caller's arrays in place.
+* the reply payload is the concatenation of the write-back arrays' bytes, streamed back
+  in blocks and copied into the caller's arrays in place as they arrive.
 
-The full protocol lives in ``protocol.py``; the board side is ``agent.py``.
+The full protocol lives in ``protocol.py``; the board side is ``agent.py``. A transfer
+that fails mid-way reports the array and byte offset it failed on, so a large payload
+does not surface as an anonymous connection reset.
 """
 from __future__ import annotations
 
@@ -22,7 +23,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .protocol import ProtocolError, recv_message, send_message
+from .protocol import (
+    ProtocolError,
+    recv_header,
+    recv_payload,
+    send_header,
+    send_message,
+    send_payload,
+)
 
 # C scalar type (whitespace removed) -> bit width of the parameter.
 _SCALAR_BITS:Dict[str, int] = {
@@ -69,6 +77,7 @@ class ZynqClient:
         self.timeout:float = timeout
         self._sock:Optional[socket.socket] = None
         self._kernels:Optional[List[str]] = None
+        self._kernel_digests:Dict[str, str] = {}
         self._agent_version:Optional[str] = None
 
     # ---- connection -------------------------------------------------------
@@ -92,6 +101,7 @@ class ZynqClient:
                 pass
             self._sock = None
             self._kernels = None
+            self._kernel_digests = {}
             self._agent_version = None
 
     def _request(self, header:Dict[str, object], payload:bytes = b""
@@ -99,7 +109,7 @@ class ZynqClient:
         sock:socket.socket = self._connect()
         try:
             send_message(sock, header, payload)
-            reply, out = recv_message(sock)
+            reply, out = self._recv_reply(sock)
         except (OSError, ProtocolError) as error:
             self.close()
             raise ZynqClientError(f"Zynq board request failed: {error}") from None
@@ -108,12 +118,25 @@ class ZynqClient:
                                   f"{reply.get('error', 'no reason given')}")
         return reply, out
 
+    @staticmethod
+    def _recv_reply(sock:socket.socket)->Tuple[Dict[str, object], bytes]:
+        reply, payload_size = recv_header(sock)
+        chunks:List[bytes] = []
+        if payload_size:
+            recv_payload(sock, payload_size,
+                         lambda chunk, _offset: chunks.append(chunk))
+        return reply, b"".join(chunks)
+
     # ---- protocol operations ----------------------------------------------
 
     def hello(self)->Dict[str, object]:
         reply, _ = self._request({"op": "hello"})
         kernels:object = reply.get("kernels", [])
         self._kernels = [str(name) for name in kernels] if isinstance(kernels, list) else []
+        digests:object = reply.get("kernel_digests", {})
+        self._kernel_digests = ({str(name): str(digest)
+                                 for name, digest in digests.items()}
+                                if isinstance(digests, dict) else {})
         version:object = reply.get("agent_version")
         self._agent_version = str(version) if isinstance(version, str) and version else None
         return reply
@@ -127,6 +150,12 @@ class ZynqClient:
         if self._kernels is None:
             self.hello()
         return list(self._kernels or [])
+
+    def kernel_digests(self)->Dict[str, str]:
+        """The `.xo` digest the agent reported per kernel (empty for an older agent)."""
+        if self._kernels is None:
+            self.hello()
+        return dict(self._kernel_digests)
 
     def reachable(self)->bool:
         try:
@@ -142,29 +171,36 @@ class ZynqClient:
         `layout` is the kernel's argument table (`Kernel.args`: parameter name -> VarInfo
         with `type_str` and `kernel_flags`) in signature order; without it every argument
         is classified by its runtime type (ndarray -> pointer, anything else -> scalar).
+
+        The payload is streamed: the header frame is sent first, then each array's bytes
+        as a memoryview in 8 MiB blocks, never joined into one `bytes` object. The
+        read-back reply is streamed the same way straight into the caller's arrays.
         """
         descriptors:List[Dict[str, object]] = []
-        payload_parts:List[bytes] = []
+        arrays:List[np.ndarray] = []
         payload_size:int = 0
-        write_back:List[Tuple[np.ndarray, int]] = []
+        write_back:List[Tuple[str, np.ndarray, int]] = []
         infos:List[object] = list(layout.values()) if layout else []
         for index, value in enumerate(args):
             info:object = infos[index] if index < len(infos) else None
             type_str:str = str(getattr(info, "type_str", "") or "")
             is_pointer:bool = ("*" in type_str) if type_str else isinstance(value, np.ndarray)
+            name:str = str(getattr(info, "name", "") or f"arg{index}")
             if is_pointer:
-                array:np.ndarray = np.ascontiguousarray(value)
-                raw:bytes = array.tobytes()
+                original:np.ndarray = value if isinstance(value, np.ndarray) else np.asarray(value)
+                array:np.ndarray = np.ascontiguousarray(original)
+                nbytes:int = int(array.nbytes)
                 needs_read_back:bool = bool(getattr(info, "need_read_back", True)) \
                     if info is not None else True
                 descriptors.append({
-                    "kind": "ptr", "offset": payload_size, "nbytes": len(raw),
+                    "kind": "ptr", "offset": payload_size, "nbytes": nbytes,
                     "dtype": str(array.dtype), "write_back": needs_read_back,
+                    "name": name,
                 })
-                payload_parts.append(raw)
-                payload_size += len(raw)
+                arrays.append(array)
+                payload_size += nbytes
                 if needs_read_back:
-                    write_back.append((array, len(raw)))
+                    write_back.append((name, original, nbytes))
             else:
                 bits:int = _scalar_bits(type_str)
                 is_float:bool = type_str.replace(" ", "").lower() in ("float", "double")
@@ -174,16 +210,81 @@ class ZynqClient:
                 else:
                     scalar_value = int(_number(value)) & ((1 << bits) - 1)
                 descriptors.append({"kind": "scalar", "value": scalar_value, "bits": bits})
-        _reply, returned = self._request(
-            {"op": "launch", "kernel": kernel, "args": descriptors}, b"".join(payload_parts))
-        cursor:int = 0
-        for array, nbytes in write_back:
-            chunk:bytes = returned[cursor:cursor + nbytes]
-            cursor += nbytes
-            if len(chunk) == nbytes and nbytes:
-                view:np.ndarray = np.frombuffer(chunk, dtype=array.dtype)
-                array[...] = view.reshape(array.shape)
+        sock:socket.socket = self._connect()
+        try:
+            send_header(sock, {"op": "launch", "kernel": kernel, "args": descriptors},
+                        payload_size)
+            for array in arrays:
+                raw = memoryview(array).cast("B")
+                if len(raw):
+                    send_payload(sock, [raw], len(raw))
+            reply, returned_size = recv_header(sock)
+            self._read_back(sock, reply, returned_size, write_back)
+        except (OSError, ProtocolError) as error:
+            self.close()
+            raise ZynqClientError(f"Zynq board launch failed: {error}") from None
+        if not reply.get("ok", False):
+            raise ZynqClientError(f"Zynq board refused 'launch': "
+                                  f"{reply.get('error', 'no reason given')}")
         return None
+
+    @staticmethod
+    def _read_back(sock:socket.socket, reply:Dict[str, object], returned_size:int,
+                   write_back:List[Tuple[str, np.ndarray, int]]) -> None:
+        """Stream the write-back reply straight into the caller's arrays, in blocks."""
+        if not bool(reply.get("ok", False)) or returned_size == 0:
+            # An error reply carries a short/empty payload: drain it so the socket
+            # framing stays aligned for the next request on the same connection.
+            if returned_size:
+                recv_payload(sock, returned_size, lambda _c, _o: None)
+            return
+        expected:int = sum(nbytes for _name, _array, nbytes in write_back)
+        if returned_size != expected:
+            recv_payload(sock, returned_size, lambda _c, _o: None)
+            raise ProtocolError(
+                f"the Zynq board returned {returned_size} write-back bytes, expected "
+                f"{expected}")
+        state:Dict[str, int] = {"index": 0, "offset": 0}
+        # A non-contiguous caller array cannot be filled in place through a flat view,
+        # so it collects its bytes and is assigned once at the end; a contiguous array
+        # is filled straight from each block.
+        staged:Dict[int, bytearray] = {}
+
+        def sink(chunk:bytes, _payload_offset:int)->None:
+            view = memoryview(chunk)
+            while view:
+                index:int = state["index"]
+                if index >= len(write_back):
+                    raise ProtocolError(
+                        f"the Zynq board returned more write-back bytes than expected "
+                        f"(after array '{write_back[-1][0] if write_back else ''}')")
+                name, array, nbytes = write_back[index]
+                remaining:int = nbytes - state["offset"]
+                take:int = min(len(view), remaining)
+                if array.flags.c_contiguous:
+                    flat = array.reshape(-1).view(np.uint8)
+                    flat[state["offset"]:state["offset"] + take] = np.frombuffer(
+                        view[:take], dtype=np.uint8)
+                else:
+                    buffer = staged.setdefault(index, bytearray())
+                    buffer.extend(view[:take])
+                state["offset"] += take
+                view = view[take:]
+                if state["offset"] == nbytes:
+                    if index in staged:
+                        array[...] = np.frombuffer(
+                            bytes(staged.pop(index)), dtype=array.dtype).reshape(array.shape)
+                    state["index"] += 1
+                    state["offset"] = 0
+
+        try:
+            recv_payload(sock, returned_size, sink)
+        except ProtocolError as error:
+            current:str = (write_back[state["index"]][0]
+                           if state["index"] < len(write_back) else "the write-back")
+            raise ProtocolError(
+                f"write-back transfer failed for array '{current}' at byte offset "
+                f"{state['offset']}: {error}") from None
 
 
 def parse_target(value:str)->Optional[Tuple[str, int]]:

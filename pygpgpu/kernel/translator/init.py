@@ -70,11 +70,12 @@ class _InitMixin:
             # `metal_syntax`. Two properties rather than a name comparison keep the two
             # questions apart: "does this backend spell a kernel `__kernel void`" is not the
             # same question as "is this backend Metal's attributes".
-            self._opencl_syntax:bool = backend in ("opencl", "metal", "fpga")
+            self._opencl_syntax:bool = backend in ("opencl", "metal")
             self._metal_syntax:bool = backend == "metal"
-            # HLS C++ (the FPGA backend): OpenCL-shaped scalar names, but no address-space
-            # qualifiers, no built-in work-item intrinsics, and a kernel is a plain C++
-            # function whose body loops over the work items itself.
+            # HLS C++ (the FPGA backend): plain C++14, so it shares CUDA's scalar spellings
+            # and helper calls rather than OpenCL C's; no address-space qualifiers, no
+            # built-in work-item intrinsics, and a kernel is a plain C++ function whose
+            # body loops over the work items itself.
             self._hls_syntax:bool = backend == "fpga"
             self._c_syntax:bool = backend in ("cuda", "hip")
             # True while translating the raygen program of a kernel that calls trace: the

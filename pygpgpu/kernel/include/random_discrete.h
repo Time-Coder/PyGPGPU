@@ -151,7 +151,7 @@ RANDOM_QUAL static RANDOM_UNUSED float random_log_fact(int kk)
         REAL vv = U(st); \
         REAL xx = RANDOM_FLOOR(RANDOM_POW(uu, -1 / am1)); \
         REAL tt; \
-        if (xx < 1 || xx > 2147483647) continue; \
+        if (xx < 1 || xx > 2147483647.0f) continue; \
         tt = RANDOM_POW(1 + 1 / xx, am1); \
         if (vv * xx * (tt - 1) / (bb - 1) <= tt / bb) return (int)xx; \
     }

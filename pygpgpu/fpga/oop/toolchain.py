@@ -22,7 +22,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
 from ...exceptions import CompileError
 from ..toolchains import DEFAULT_TOOLCHAIN, Toolchain, require_supported
@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     from .devices import Device
 
 
+# The `v++ --version` answer per compiler path, queried once per process: the cache key
+# folds it in, and a synthesis runs `_digest` several times.
+_VPP_VERSIONS: Dict[str, str] = {}
+
 # The two spellings of a top-level kernel function: the macro form the shared generated
 # source writes, and the literal `extern "C" void` spelling an older cached source or a
 # handwritten test fixture may carry.
@@ -38,6 +42,15 @@ _TOP_PATTERNS: Tuple[Tuple[str, str], ...] = (
     ('HLS_KERNEL_TOP(', ")"),
     ('extern "C" void ', "("),
 )
+
+
+def _is_return_or_exception(param_name: str) -> bool:
+    """Whether a pointer parameter is a library-owned return/exception slot.
+
+    Those slots are written by the device and read back on the host, and the claim/stop
+    words are also read on the device, so they always stay fully bidirectional.
+    """
+    return param_name.startswith(("_ret", "_exception_"))
 
 
 class HlsCompileError(CompileError):
@@ -107,13 +120,19 @@ class HlsCompiler:
         """Every top-level kernel function the source defines."""
         return self._top_names()
 
-    def argument_layout(self, name: str) -> Dict[str, object]:
+    def argument_layout(self, name: str,
+                        written_names: Optional[Set[str]] = None) -> Dict[str, object]:
         """The parameter list of one exported function, as the shared `args` table shape.
 
         Read from the generated signature (`HLS_KERNEL_TOP(<name>)(<params>)`), which this
         package wrote: the launch path reads `_args` for the flag forcing and the return
         slots, and a `VarInfo`-shaped record with a `kernel_flags` field per parameter is
         what the decorator's post-compile walk writes into.
+
+        `written_names` is the translator's `atomic_targets` set (the arrays a store
+        writes). A pointer parameter not in that set is read-only, so its flags are
+        `Readed` only and the transport skips copying it back; the written arrays and
+        the return/exception slots stay fully bidirectional.
         """
         from ...constants import KernelFlags
         from ...opencl.driver import (
@@ -124,16 +143,19 @@ class HlsCompiler:
         from ...opencl.oop.program_info import VarInfo
         params: List[Tuple[str, str]] = self._parse_signature(name)
         layout: Dict[str, object] = {}
+        written: Set[str] = set(written_names or ())
         for param_name, declaration in params:
             is_pointer: bool = "*" in declaration
             type_str: str = declaration.replace(" ", "") if declaration else ("int*" if is_pointer else "int")
             address: object = (cl_kernel_arg_address_qualifier.CL_KERNEL_ARG_ADDRESS_GLOBAL
                                if is_pointer
                                else cl_kernel_arg_address_qualifier.CL_KERNEL_ARG_ADDRESS_PRIVATE)
+            flags: KernelFlags = KernelFlags.Readed | KernelFlags.Writed
+            if is_pointer and param_name not in written and not _is_return_or_exception(param_name):
+                flags = KernelFlags.Readed
             info = VarInfo(param_name, type_str, (), address,
                            cl_kernel_arg_access_qualifier.CL_KERNEL_ARG_ACCESS_READ_WRITE,
-                           cl_kernel_arg_type_qualifier(0),
-                           KernelFlags.Readed | KernelFlags.Writed)
+                           cl_kernel_arg_type_qualifier(0), flags)
             layout[param_name] = info
         return layout
 
@@ -194,21 +216,46 @@ class HlsCompiler:
     def declares(self, name: str) -> bool:
         return name in self.exported_names()
 
+    def _vpp_version(self) -> str:
+        """The `v++` tool's version string (queried once per compiler path, cached)."""
+        vpp: str = os.path.join(self._device.vitis_root, "bin",
+                                "v++.bat" if os.name == "nt" else "v++")
+        cached: Optional[str] = _VPP_VERSIONS.get(vpp)
+        if cached is not None:
+            return cached
+        version: str = ""
+        try:
+            completed = subprocess.run(
+                [vpp, "--version"], capture_output=True, text=True, timeout=30,
+                env=self._environment())
+            if completed.returncode == 0:
+                version = (completed.stdout or completed.stderr or "").strip().splitlines()[0]
+        except (OSError, subprocess.SubprocessError, IndexError):
+            version = ""
+        _VPP_VERSIONS[vpp] = version
+        return version
+
     def _digest(self) -> str:
         with open(self._source_path, "rb") as handle:
             body: bytes = handle.read()
+        # The FULL platform path is hashed, not just its basename: two platforms with
+        # the same file name in different directories are different devices.
         path: Optional[str] = self._device.platform_path
-        target: str = os.path.basename(path) if path else f"part:{self._device.name}"
+        target: str = (os.path.abspath(path) if path
+                       else f"part:{self._device.part or self._device.name}")
         # The dialect header is part of the compiled text (the source includes it), so a
         # change to the header invalidates the cached artifact the same way a change to
-        # the source does.
+        # the source does. The `v++` version joins the key because a toolchain upgrade
+        # can change the synthesized `.xo` for the same source.
         from ..toolchains import dialect_header_source
 
         try:
             header: bytes = dialect_header_source(self._toolchain).encode("utf-8")
         except OSError:
             header = b""
-        return hashlib.md5(body + target.encode("utf-8") + header).hexdigest()[:16]
+        tool_version: str = self._vpp_version()
+        return hashlib.md5(body + target.encode("utf-8") + header
+                           + tool_version.encode("utf-8")).hexdigest()[:16]
 
     def _artifact_directory(self) -> str:
         """The toolchain's artifact folder: ``<pykernels>/__fpgacache__/<toolchain>/``.
@@ -248,8 +295,13 @@ class HlsCompiler:
         ]
         return "\n".join(lines) + "\n"
 
-    def compile(self) -> str:
-        """Run the Vitis HLS compile (unless the artifact is cached) and return its path."""
+    def compile(self, top: Optional[str] = None) -> str:
+        """Run the Vitis HLS compile (unless the artifact is cached) and return its path.
+
+        `top` names the exported function the artifact is for (default: the first top in
+        the source). After a fresh synthesis the `.xo`'s ports are checked against the
+        generated signature (see `abi_check.check_artifact`).
+        """
         artifact: str = self.artifact_path()
         if os.path.isfile(artifact):
             return artifact
@@ -283,6 +335,13 @@ class HlsCompiler:
                 raise HlsCompileError(
                     f"Vitis HLS reported success for {self._source_path} but produced no "
                     f".xo or .zip under {work_dir}")
+            chosen_top: str = top or self.top_name()
+            params: List[Tuple[str, str]] = self._parse_signature(chosen_top)
+            pointer_count: int = sum(1 for _name, decl in params if "*" in decl)
+            scalar_count: int = len(params) - pointer_count
+            from .abi_check import check_artifact
+
+            check_artifact(produced, chosen_top, scalar_count, pointer_count)
             os.makedirs(os.path.dirname(artifact), exist_ok=True)
             # `shutil.move`, not `os.replace`: the work directory is under the system temp
             # (one drive) while the artifact lives in the cache tree (possibly another);

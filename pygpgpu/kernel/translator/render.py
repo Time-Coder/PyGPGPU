@@ -12,7 +12,7 @@ from .predicates import (
     is_image,
     is_ptr,
 )
-from .hls_render import _HlsRenderMixin
+from .hls_render import _HlsRenderMixin, hls_scalar_type
 
 
 class _RenderMixin(_HlsRenderMixin):
@@ -199,6 +199,8 @@ class _RenderMixin(_HlsRenderMixin):
                 qualifier = "" if device else self._buffer_qualifier()
                 declarations.append(f"{qualifier}{element}* {name}")
             else:
+                if not device:
+                    self._hls_check_scalar(outer["type"], name)
                 declarations.append(self._scalar_param(outer["type"], name))
         for name, entry in self.host_values.items():
             declarations.append(f"{self._host_value_declaration(name, entry, device)}")
@@ -232,8 +234,9 @@ class _RenderMixin(_HlsRenderMixin):
         """The backend's spelling of a scalar type name.
 
         The translator's internal names follow OpenCL (uchar, ushort, uint, ulong). CUDA
-        C does not define those four, so the CUDA path -- which HIP shares -- writes the
-        full C form instead.
+        C and HLS C++ do not define those four, so those paths write the full C form
+        instead (HIP shares CUDA's generation). `half` has no spelling in the HLS
+        dialect and is refused by name there, matching CUDA's fp16 refusal.
 
         `"blockid"` is the *marker* a local holding a group id carries (see
         `assign`), not a C type: the value is one component of a `blockIdx` read,
@@ -242,6 +245,8 @@ class _RenderMixin(_HlsRenderMixin):
         """
         if t == "blockid":
             return "int"
+        if self._hls_syntax:
+            return hls_scalar_type(t)
         if self._opencl_syntax:
             return t
         return _CUDA_TYPE_NAMES.get(t, t)
@@ -311,6 +316,7 @@ class _RenderMixin(_HlsRenderMixin):
             elif is_image(t):
                 params.append(f"{self._image_param_type(name, t)} {device_name(name)}")
             else:
+                self._hls_check_scalar(t, name)
                 params.append(self._scalar_param(t, device_name(name)))
         for array_name, dim in self.shapes_used:
             if dim >= 0:
@@ -404,6 +410,8 @@ class _RenderMixin(_HlsRenderMixin):
         if self._metal_syntax:
             from ..metal_codegen import prologue_parameters
             params.extend(prologue_parameters())
+
+        self._hls_trailing_params(params)
         return params
 
 

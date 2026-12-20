@@ -4,6 +4,7 @@ import os
 from typing import (
     List,
     Optional,
+    Set,
     Tuple,
 )
 from ..translator import (
@@ -32,7 +33,7 @@ class _PykernelCacheMixin:
 
 
     def _backend_compile(self, source_path:str, c_name:str, backend:str, device_obj:object,
-                         linked:bool=False):
+                         linked:bool=False, written_names:Optional[Set[str]]=None):
         if backend == "opencl":
             from ...opencl.oop.program import Program
             program:object = Program(device_obj.platform.default_context, file_name=source_path)
@@ -54,6 +55,9 @@ class _PykernelCacheMixin:
         if backend == "fpga":
             from ...fpga.oop.program import Program as FpgaProgram
             program:object = FpgaProgram(source_path, device_obj)
+            setter = getattr(program, "set_written_names", None)
+            if callable(setter) and written_names is not None:
+                setter(written_names)
             return program.kernels[c_name]
 
         from ...cuda.oop.program import Program as CUProgram

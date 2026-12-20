@@ -17,6 +17,7 @@ gracefully refuses when it does not.
 """
 from __future__ import annotations
 
+import os
 import threading
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -77,16 +78,18 @@ class Runtime:
 
     def disconnect(self)->None:
         """Close the Zynq client (the device's own `connect()` calls this)."""
-        if self._client is not None:
-            self._client.close()
-            self._client = None
-        self._programmed = None
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+            self._programmed = None
 
     def connected(self)->bool:
         """Whether something is connected to program: a Zynq agent or an XRT card."""
-        client:Optional["ZynqClient"] = self._zynq_client()
-        if client is not None:
-            return bool(client.reachable())
+        with self._lock:
+            client:Optional["ZynqClient"] = self._zynq_client()
+            if client is not None:
+                return bool(client.reachable())
         return bool(_opencl_xilinx_platforms())
 
     def program(self, xclbin_path:str)->None:
@@ -132,38 +135,48 @@ class Runtime:
         """Run the programmed design once with the given arguments.
 
         Zynq: ship the arguments to the board agent over TCP; when the agent does not
-        serve `kernel_name` yet, build its bitstream and flash it (see
-        `zynq/deployment.ensure_kernel`), then launch. XRT: needs the card's program loaded,
-        which does not exist without hardware.
+        serve `kernel_name` yet -- or serves a different `.xo` digest for it (a body or
+        signature edit keeps the C name but changes the artifact) -- build its bitstream
+        and flash it (see `zynq/deployment.ensure_kernel`), then launch. The single agent
+        connection and the one DDR scratch region are shared, so the whole dispatch runs
+        under the device lock: two threads would otherwise interleave registers/buffers.
+        XRT: needs the card's program loaded, which does not exist without hardware.
         """
-        if self._programmed != xclbin_path:
-            self.program(xclbin_path)
-        client:Optional["ZynqClient"] = self._zynq_client()
-        if client is not None:
-            from ..zynq.host import ZynqClientError
-            try:
-                kernels:List[str] = client.kernels()
-            except ZynqClientError:
-                # Typed at a board that has no agent yet (connect() recorded the address
-                # but the agent starts with the first kernel's bitstream), or one that
-                # went away: the deploy path may bring it up.
-                kernels = []
-            if kernel_name not in kernels:
-                self._deploy_kernel(kernel_name, xclbin_path)
-                fresh:Optional["ZynqClient"] = self._zynq_client()
-                kernels = fresh.kernels() if fresh is not None else []
-                if fresh is None or kernel_name not in kernels:
-                    raise NoFpgaDeviceError(
-                        f"the Zynq board agent still does not serve kernel '{kernel_name}' "
-                        f"for '{self._device.name}' after deploying it (it lists: "
-                        f"{', '.join(kernels) or 'none'})")
-                fresh.launch(kernel_name, args, layout=layout)
+        with self._lock:
+            if self._programmed != xclbin_path:
+                self.program(xclbin_path)
+            client:Optional["ZynqClient"] = self._zynq_client()
+            if client is not None:
+                from ..zynq.deployment import _xo_digest
+                from ..zynq.host import ZynqClientError
+                try:
+                    kernels:List[str] = client.kernels()
+                    digests:Dict[str, str] = client.kernel_digests()
+                except ZynqClientError:
+                    # Typed at a board that has no agent yet (connect() recorded the address
+                    # but the agent starts with the first kernel's bitstream), or one that
+                    # went away: the deploy path may bring it up.
+                    kernels = []
+                    digests = {}
+                expected:str = _xo_digest(xclbin_path) if os.path.isfile(xclbin_path) else ""
+                served_digest:str = digests.get(kernel_name, "")
+                stale:bool = bool(expected and served_digest and served_digest != expected)
+                if kernel_name not in kernels or stale:
+                    self._deploy_kernel(kernel_name, xclbin_path)
+                    fresh:Optional["ZynqClient"] = self._zynq_client()
+                    kernels = fresh.kernels() if fresh is not None else []
+                    if fresh is None or kernel_name not in kernels:
+                        raise NoFpgaDeviceError(
+                            f"the Zynq board agent still does not serve kernel '{kernel_name}' "
+                            f"for '{self._device.name}' after deploying it (it lists: "
+                            f"{', '.join(kernels) or 'none'})")
+                    fresh.launch(kernel_name, args, layout=layout)
+                    return
+                client.launch(kernel_name, args, layout=layout)
                 return
-            client.launch(kernel_name, args, layout=layout)
-            return
-        raise NoFpgaDeviceError(
-            f"no FPGA device is connected: cannot dispatch kernel '{kernel_name}' for "
-            f"'{self._device.name}'")
+            raise NoFpgaDeviceError(
+                f"no FPGA device is connected: cannot dispatch kernel '{kernel_name}' for "
+                f"'{self._device.name}'")
 
     def _deploy_kernel(self, kernel_name:str, xo_path:str)->None:
         """Build, flash and register one kernel's bitstream on the connected board."""

@@ -13,7 +13,7 @@ thread grid, so the work size a bracket states is not used.
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 from .runtime import Runtime
 
@@ -22,12 +22,20 @@ if TYPE_CHECKING:
 
 
 class Program:
-    """One HLS C++ source compiled for a platform, with one `Kernel` per function."""
+    """One HLS C++ source compiled for a platform, with one `Kernel` per function.
 
-    def __init__(self, source_path:str, device:"Device")->None:
+    `written_names` is the translator's set of array parameters the kernel writes
+    (`atomic_targets`). It is optional so existing callers keep working; when given, a
+    pointer parameter not in the set is marked read-only in its `argument_layout`, so
+    the Zynq transport skips copying it back after a launch.
+    """
+
+    def __init__(self, source_path:str, device:"Device",
+                 written_names:Optional[Set[str]]=None)->None:
         self._source_path:str = source_path
         self._device:"Device" = device
         self._artifact:Optional[str] = None
+        self._written_names:Set[str] = set(written_names or ())
         self._lock = threading.RLock()
         self._kernels:Dict[str, "Kernel"] = {}
         from .toolchain import HlsCompiler
@@ -49,6 +57,20 @@ class Program:
                 if self._artifact is None:
                     self._artifact = self._compiler.compile()
         return self._artifact
+
+    @property
+    def written_names(self)->Set[str]:
+        """The array parameters the kernel writes (the translator's `atomic_targets`)."""
+        return set(self._written_names)
+
+    def set_written_names(self, written_names:Set[str])->None:
+        """Record the array parameters the kernel writes, after construction.
+
+        The decorator calls this once it knows the translator's `atomic_targets` set; a
+        separate setter keeps the two-argument constructor contract unchanged for
+        existing callers and test doubles.
+        """
+        self._written_names = set(written_names)
 
     @property
     def kernels(self)->Dict[str, "Kernel"]:
@@ -89,7 +111,8 @@ class Kernel:
     def args(self)->Dict[str, object]:
         """The bindable parameters, keyed by name (the shared launch surface)."""
         if not self._args:
-            self._args = self._program._compiler.argument_layout(self._name)
+            self._args = self._program._compiler.argument_layout(
+                self._name, written_names=self._program.written_names)
         return self._args
 
     @args.setter

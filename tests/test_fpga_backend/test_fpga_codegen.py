@@ -22,9 +22,11 @@ def test_hls_codegen_emits_dialect_macros_and_a_domain_loop(tmp_path, monkeypatc
     assert "HLS_IF_M_AXI(b, gmem1)" in source
     assert "HLS_IF_M_AXI(out, gmem2)" in source
     assert "HLS_IF_AXILITE(_out_shape0)" in source
+    assert "HLS_IF_AXILITE(_hls_count)" in source
     assert "HLS_IF_AXILITE_RETURN()" in source
-    # The top loops over the whole domain and calls the work-item helper per position.
-    assert "for (int _wi = 0; _wi < (_out_shape0); ++_wi)" in source
+    # The top loops over the whole domain (the hidden trailing `_hls_count` work-item
+    # bound) and calls the work-item helper per position.
+    assert "for (int _wi = 0; _wi < _hls_count; ++_wi)" in source
     assert "HLS_PIPELINE(1)" in source
     # The helper's work-item index is the loop counter; the OpenCL/CUDA index
     # intrinsics must not leak into the generated HLS source.
@@ -114,11 +116,16 @@ def test_hls_codegen_scalar_parameters_are_axilite_registers(tmp_path, monkeypat
     assert "HLS_IF_M_AXI(out, gmem1)" in source
 
 
-def test_hls_codegen_ndindex_loop_bound_is_the_domain_product(tmp_path, monkeypatch) -> None:
-    """A 2-D np.ndindex body's work loop runs over the product of its extents."""
+def test_hls_codegen_ndindex_loop_bound_is_the_hidden_work_count(tmp_path, monkeypatch) -> None:
+    """Every HLS top loops over the hidden `_hls_count` parameter, which the host fills
+    with the product of the magic loop's extents -- for an ndindex body that is the
+    domain product."""
     source = _compiled_source(grid_add, [np.zeros((4, 4), np.float32)] * 2,
                               tmp_path, monkeypatch)
-    assert "for (int _wi = 0; _wi < (_a_shape1) * (_a_shape0); ++_wi)" in source
+    assert "for (int _wi = 0; _wi < _hls_count; ++_wi)" in source
+    assert "int _hls_count)" in source
+    # The renderer no longer synthesizes undeclared shape parameters for the bound.
+    assert "__shape" not in source
 
 
 def test_the_dialect_include_is_a_fixed_header_include() -> None:

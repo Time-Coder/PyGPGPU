@@ -79,6 +79,28 @@ INDEX_VECTOR_AXES_OPTIX:Dict[str, Tuple[str, str, str]] = {
 }
 
 
+# HLS C++ (the fpga backend) has no thread grid: the top function's serial work loop
+# counter `_wi` is the only work-item position there is. The index vectors therefore
+# resolve to that one flat position on axis 0 and zero on the other axes, and the
+# group-size queries answer 1 (one group of the loop) -- the same answers the
+# `get_global_id(0)`/`get_work_dim()` spellings already give on fpga. Building them with
+# `make_int3(...)` (the CUDA table) named an undeclared `blockIdx` symbol instead.
+INDEX_VECTOR_BUILTINS_HLS:Dict[str, Tuple[str, str]] = {
+    "blockIdx": ("int3", "make_int3((int)(_wi), 0, 0)"),
+    "threadIdx": ("int3", "make_int3((int)(_wi), 0, 0)"),
+    "blockDim": ("int3", "make_int3(1, 1, 1)"),
+    "gridDim": ("int3", "make_int3(1, 1, 1)"),
+}
+
+
+INDEX_VECTOR_AXES_HLS:Dict[str, Tuple[str, str, str]] = {
+    "blockIdx": ("_wi", "0", "0"),
+    "threadIdx": ("_wi", "0", "0"),
+    "blockDim": ("1", "1", "1"),
+    "gridDim": ("1", "1", "1"),
+}
+
+
 
 def dim_component(dim:int)->str:
     if dim not in (0, 1, 2):

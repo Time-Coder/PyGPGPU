@@ -6,6 +6,7 @@ from typing import (Any, Dict, List, Optional, Tuple)
 import numpy as np
 from ..device_builtins import (
     INDEX_VECTOR_BUILTINS,
+    INDEX_VECTOR_BUILTINS_HLS,
     INDEX_VECTOR_BUILTINS_OPTIX,
     INDEX_VECTOR_OPENCL,
 )
@@ -224,9 +225,10 @@ class _ExpressionsMixin:
         # resolves to the vector the backend builds from its own launch terms.
         if node.id in INDEX_VECTOR_BUILTINS:
             table:Dict[str, Tuple[str, str]] = (
-                INDEX_VECTOR_OPENCL if self._opencl_syntax
-                else (INDEX_VECTOR_BUILTINS_OPTIX if self._optix_syntax
-                      else INDEX_VECTOR_BUILTINS))
+                INDEX_VECTOR_BUILTINS_HLS if getattr(self, "_hls_syntax", False)
+                else (INDEX_VECTOR_OPENCL if self._opencl_syntax
+                      else (INDEX_VECTOR_BUILTINS_OPTIX if self._optix_syntax
+                            else INDEX_VECTOR_BUILTINS)))
             vector_type, code = table[node.id]
             return code, vector_type
         value:object = self.resolve_global(node.id)

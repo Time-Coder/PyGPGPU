@@ -304,6 +304,13 @@ class _BuildPhaseArgsMixin:
             if self._phase_random(plan, phase_index):
                 seed: int = random_support.phase_seed(plan.random_seed, phase_index)
                 phase_args.append(np.uint32(seed))
+            if plan.backend == "fpga":
+                # The fpga top declares one trailing hidden `int _hls_count` work-loop
+                # bound (see render.parameter_declarations); the host fills it with the
+                # loop's total work-item count, or the bracket's when one was given.
+                from .loop_extents import hls_work_count
+
+                phase_args.append(np.int32(hls_work_count(plan)))
             return phase_args
 
 

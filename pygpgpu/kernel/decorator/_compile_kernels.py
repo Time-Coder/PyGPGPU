@@ -59,10 +59,19 @@ class _CompileKernelsMixin:
         # would find no entry point of its own in it (`KeyError` naming the kernel). Holding
         # the lock across both steps makes the file's content and the binary that describes
         # it change together.
+        # Atomic targets: static analysis cannot recognize pointer-cast writes, so force
+        # them to writable. The set comes from the phase translators as well, and is
+        # computed BEFORE the compile so the fpga Program can mark the other pointers
+        # read-only in its argument layout (D12).
+        plan.written_targets:Set[str] = set(plan.translator.atomic_targets)
+        for plan.phase_translator in plan.translator.phase_translators:
+            plan.written_targets.update(plan.phase_translator.atomic_targets)
         with source_paths.write_lock(plan.source_path):
             try:
                 plan.kernels:List[object] = [
-                    self._backend_compile(plan.source_path, plan.name, backend, device_obj, linked=plan.linked)
+                    self._backend_compile(plan.source_path, plan.name, backend, device_obj,
+                                          linked=plan.linked,
+                                          written_names=plan.written_targets)
                     for plan.name, plan._ in plan.rendered]
             except KeyError:
                 # A missing entry point: the unit itself was accepted (the build ran) but
@@ -98,7 +107,8 @@ class _CompileKernelsMixin:
                                                     source_digest=rewrite_digest)
                     plan.kernels = [
                         self._backend_compile(plan.source_path, plan.name, backend,
-                                              device_obj, linked=plan.linked)
+                                              device_obj, linked=plan.linked,
+                                              written_names=plan.written_targets)
                         for plan.name, plan._ in plan.rendered]
                 else:
                     raise
@@ -183,18 +193,12 @@ class _CompileKernelsMixin:
 
         plan.launch:object = plan.kernels[0]
 
-        # Atomic targets: static analysis cannot recognize pointer-cast writes, so force them to writable.
-        # The set comes from the phase translators as well, and the flag is forced on every
-        # kernel. A multi-pass body has **one kernel object per pass**, each with its own
-        # argument table, and its loops live on the phase translators -- so reading only the
-        # main translator's set (empty for such a body, because it never visits a loop) and
-        # forcing only `kernels[0]` left a later pass's member store bound without the write
-        # flag: the device wrote it and the host never read it back, so a member the kernel
-        # assigned came home with its old value.
+        # The written targets (computed before the compile) are forced writable on every
+        # kernel's argument table. A multi-pass body has **one kernel object per pass**,
+        # each with its own argument table, and its loops live on the phase translators --
+        # so reading only the main translator's set and forcing only `kernels[0]` left a
+        # later pass's member store bound without the write flag.
         from ...constants import KernelFlags
-        plan.written_targets:Set[str] = set(plan.translator.atomic_targets)
-        for plan.phase_translator in plan.translator.phase_translators:
-            plan.written_targets.update(plan.phase_translator.atomic_targets)
         for plan.kernel in plan.kernels:
             for plan.target_name in plan.written_targets:
                 if plan.target_name in plan.kernel._args:

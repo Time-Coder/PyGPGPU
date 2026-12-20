@@ -192,7 +192,8 @@ class _BuiltinPythonMixin:
                     return f"{name}({code})", t
                 return self._vector_device_call(
                     name, "call", GENERIC_BUILTINS[name][1], args, t, t)
-            code = f"{GENERIC_BUILTINS[name][1]}({code})" if self.backend == "cuda" else f"{name}({code})"
+            fast:bool = self.backend == "cuda" or getattr(self, "_hls_syntax", False)
+            code = f"{GENERIC_BUILTINS[name][1]}({code})" if fast else f"{name}({code})"
             return code, t
 
         if name in MATH_BUILTINS:

@@ -139,7 +139,8 @@ class _VectorOpsMixin:
         the `device_helpers` channel beside the per-component family's.
         """
         param_types:Tuple[str, ...] = tuple(t for _, t in args)
-        source:str = geometric_source(name, vec, str(result_t), param_types)
+        source:str = geometric_source(name, vec, str(result_t), param_types,
+                                      self._vector_helper_qualifier())
         if source not in self.device_helpers:
             self.device_helpers.append(source)
         return helper_call(helper_name(name, param_types),
@@ -164,7 +165,8 @@ class _VectorOpsMixin:
         shape:Tuple[str, ...] = tuple("v" if is_vec(t) else "s" for _, t in args)
         param_types:Tuple[str, ...] = tuple(t for _, t in args)
         call_name:str = helper_name(name, param_types)
-        source:str = helper_source(name, spell, kind, result_t, vec, shape, param_types)
+        source:str = helper_source(name, spell, kind, result_t, vec, shape, param_types,
+                                   self._vector_helper_qualifier())
         if source not in self.device_helpers:
             self.device_helpers.append(source)
         return helper_call(call_name, [code for code, _ in args]), result_t
@@ -220,6 +222,14 @@ class _VectorOpsMixin:
                 terms.append(f"({op}{left}.{c})" if infix else f"{op}({left}.{c})")
         return self._vec_maker(vec, ", ".join(terms))
 
+
+    def _vector_helper_qualifier(self)->str:
+        """The function prefix for a synthesized vector helper on this backend.
+
+        CUDA/HIP need `__device__`; HLS C++ is plain C++, where `static inline` is the
+        spelling that keeps a shared helper header free of duplicate definitions.
+        """
+        return "static inline " if self._hls_syntax else "__device__ "
 
     def _vec_maker(self, vec:str, inner:str)->str:
         """Assemble the vector per backend: opencl (vec)(...) / cuda make_vec(...)."""
@@ -334,8 +344,6 @@ class _VectorOpsMixin:
 
 
     def _emit_vec_relation(self, name:str, lcode:str, rcode:str, vec:str)->str:
-        op:str = {"isequal": "==", "isnotequal": "!=", "isgreater": ">",
-                  "isgreaterequal": ">=", "isless": "<", "islessequal": "<="}[name]
         cls:object = _vec_registry()[vec]
         components:List[str] = _vec_field_names(cls)
         int_vec:str = self._get_int_vec_type(vec)
@@ -345,7 +353,9 @@ class _VectorOpsMixin:
         elif name == "isunordered":
             inner:str = ", ".join(f"((int)(isnan({lcode}.{c}) || isnan({rcode}.{c})))" for c in components)
         else:
-            inner:str = ", ".join(f"((int)(({lcode}.{c}) {op} ({rcode}.{c})))" for c in components)
+            op:str = {"isequal": "==", "isnotequal": "!=", "isgreater": ">",
+                      "isgreaterequal": ">=", "isless": "<", "islessequal": "<="}[name]
+            inner = ", ".join(f"((int)(({lcode}.{c}) {op} ({rcode}.{c})))" for c in components)
         return f"{maker}({inner})"
 
 

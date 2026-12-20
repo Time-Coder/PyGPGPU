@@ -11,8 +11,10 @@ import os
 from typing import Tuple
 
 # The files the board agent needs, all stdlib-only (the board's Linux needs no numpy).
-AGENT_FILES: Tuple[str, ...] = ("protocol.py", "register_map.py", "version.py", "agent.py",
-                               "agent_main.py")
+# `mmio.py` holds the MMIO seam the agent imports (`Mmio`, `DevMemIo`, `as_int`,
+# `as_float`), so it must be pushed with the rest or the board's agent fails to import.
+AGENT_FILES: Tuple[str, ...] = ("protocol.py", "mmio.py", "register_map.py", "version.py",
+                               "agent.py", "agent_main.py")
 
 _DIR: str = os.path.dirname(os.path.abspath(__file__))
 

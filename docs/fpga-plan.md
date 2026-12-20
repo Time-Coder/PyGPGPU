@@ -1,10 +1,11 @@
 # FPGA backend: performance, fixed-point and streaming (design plan)
 
-**Status:** design only; nothing in this document is implemented yet. The landed FPGA
-backend (opt-in `fpga` backend, Vitis HLS compile, Zynq Linux-agent transport, dialect
-macros) is described in `pygpgpu/fpga/` and pinned by `tests/test_fpga_backend/`. This
-file records the next three tracks -- performance, fixed-point, streaming -- and the
-contract they share.
+**Status:** Track D (correctness/ABI prerequisites, section 10) is **landed** and pinned
+by `tests/test_fpga_backend/` (`test_fpga_cpp_conformance.py`, `test_fpga_track_d.py`,
+`test_fpga_zynq_transport.py`); Tracks A (performance), B (fixed-point), C (streaming)
+and E (transports/simulation) are design only. The earlier FPGA backend (opt-in `fpga`
+backend, Vitis HLS compile, Zynq Linux-agent transport, dialect macros) is described in
+`pygpgpu/fpga/`. This file records the design and the contract the tracks share.
 
 The project's chosen trade-off is **ease of use first, freedom second**: a user writes one
 Python body, picks a device, and calls it. Every item below must keep that path unchanged
@@ -754,7 +755,7 @@ transport is not also the first user of the macros.
 
 ---
 
-## 10. Track D -- correctness and ABI fixes (prerequisites)
+## 10. Track D -- correctness and ABI fixes (prerequisites) -- landed
 
 A pass over the generated source with a host C++ compiler (`clang++ -std=c++14
 -fsyntax-only`) found that several shapes the translator already accepts do **not compile
@@ -762,6 +763,14 @@ as plain C++** on the fpga backend, and the Zynq host/bitstream side has a few g
 would only surface on a board. None of these is a new feature; they are prerequisites for
 A/B/C to be meaningful on hardware. Each fix keeps the user-facing spelling unchanged
 unless noted in section 12.
+
+Landed: D1-D12 are implemented. The 49-case conformance harness (D7) compiles every
+supported shape with `clang++`/`g++ -std=c++14 -fsyntax-only -Werror -Wno-unknown-pragmas`
+(the index-vector axes `blockIdx.x`/`threadIdx.x`/`gridDim.x` now resolve to the HLS
+work-loop counter `_wi` and 1 instead of CUDA symbols); the agent's pushed file list
+includes the extracted `mmio.py`. Remaining hardware-side confirmations: the real Vitis
+`DATA_PACK` spelling, the real `.xo` `component.xml`/`hw.h` shape for the ABI check, and
+the streamed Zynq protocol against a real board.
 
 ### D1. HLS C++ type spellings
 

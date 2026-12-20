@@ -230,6 +230,8 @@ class _StructuresMixin:
         if self._opencl_syntax:
             # OpenCL C is C99, so a designated initialiser names the members it sets.
             return f"(({name}){{{', '.join(parts)}}})", name
+        # HLS C++ is C++14 (no designated initialisers): the positional braced aggregate
+        # `{...}` is the one form, the same one CUDA and HIP emit below.
         # CUDA and HIP compile as C++, where designated initialisers arrived only in C++20
         # (NVRTC is older); a braced aggregate takes its members in declaration order.
         # Metal compiles as C++ too, but Apple's clang miscalculates a constructor whose

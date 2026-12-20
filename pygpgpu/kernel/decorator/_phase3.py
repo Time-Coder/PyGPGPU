@@ -15,7 +15,7 @@ from ..translator import (
     _unpack_count_message,
 )
 from ._phase_readback import deferred_arrays, deferred_view, flush_deferred
-from .dispatch_count import _dispatch_count
+from .loop_extents import resolve_loop_extents
 
 # The generated code indexes with a 32-bit `int`: a domain beyond this count
 # overflows the flat work-item position and the bounds-guard extent (see the
@@ -64,6 +64,11 @@ class _RunLaunchMixin:
                     plan.deferred_arrays[plan.deferred_name] = plan.deferred_view
                     if plan.deferred_name in plan.parameter_slots:
                         plan.full[plan.parameter_slots[plan.deferred_name]] = plan.deferred_view
+        # The magic loop's extents are resolved before the argument lists are built:
+        # the fpga backend's hidden `_hls_count` work-loop bound is the product of
+        # these extents (or the bracket's total), so it has to be known here.
+        plan.loop_extents = resolve_loop_extents(plan)
+        plan.global_size = global_size
         plan.launch_args:List[object] = self._build_phase_args(plan, plan.shape_sources, None)
         # Vector values travel in the layout the backend's ABI defines: OpenCL pads a
         # 3-component vector to four slots, CUDA/HIP take the host's three. The host keeps
@@ -80,50 +85,6 @@ class _RunLaunchMixin:
                 plan.launch_args[plan.index] = plan.packed_value
             if plan.unpack is not None:
                 plan.unpackers.append((plan.packed_value, plan.unpack))
-        # The extents the magic loop itself iterates, in launch order (fastest axis first).
-        # Derived whenever the loop states a domain, because an explicit bracket has to agree
-        # with it axis by axis, not merely dimension by dimension.
-        plan.loop_extents:List[int] = []
-        if plan.work_size_dims:
-            # A dim of -1 is an `@kernel(domain=...)` declaration: that array contributes
-            # all of its dimensions, matching what np.ndindex(x.shape) would give. An entry
-            # with no parameter index is a literal count, as in np.ndindex(2, 3).
-            plan.member_index:int = 0
-            for plan.pi, dim in plan.work_size_dims:
-                if dim == -5:
-                    # The extent is what `len(<the dispatch's iterator>)` answers for THIS
-                    # call: `range(x.shape[0] - 1)`, `range(0, n, 2)`, `range(8)` -- the
-                    # count of iterations, which is no single argument's value.
-                    plan.loop_extents.append(_dispatch_count(plan))
-                    continue
-                if plan.pi is None:
-                    plan.loop_extents.append(dim)
-                    continue
-                if dim == -2:
-                    # A host-side integer supplied as an argument, used as an extent:
-                    # `np.ndindex(self.image_height, self.image_width)`.
-                    plan.loop_extents.append(int(plan.full[plan.pi]))
-                    continue
-                if dim == -3:
-                    # The extent is a receiver-struct member: full[pi] is the ctypes
-                    # structure the caller handed over, and the member holds the count.
-                    plan.member_name = plan.launch_meta.get("work_size_members", [])[plan.member_index]
-                    plan.member_index += 1
-                    plan.loop_extents.append(int(getattr(plan.full[plan.pi], plan.member_name)))
-                    continue
-                plan.shape:Tuple[int, ...] = tuple(int(s) for s in plan.full[plan.pi].shape)
-                if dim >= 0:
-                    if dim >= len(plan.shape):
-                        # The loop asks for an axis the array does not have. numpy raises
-                        # this as an unpacking error from the `for` itself, so the launch
-                        # says it in the same words instead of letting an index slip out.
-                        raise ValueError(
-                            f"{_unpack_count_message(dim + 1, len(plan.shape))}: "
-                            f"'{plan.launch_meta['param_names'].get(plan.pi, 'the array')}' has shape "
-                            f"{plan.shape}")
-                    plan.loop_extents.append(plan.shape[dim])
-                else:
-                    plan.loop_extents.extend(plan.shape)
         if global_size is None and plan.work_size_dims:
             # A dim of -1 is an `@kernel(domain=...)` declaration: that array contributes
             # all of its dimensions, matching what np.ndindex(x.shape) would give. An entry

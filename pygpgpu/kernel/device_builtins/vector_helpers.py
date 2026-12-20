@@ -83,9 +83,10 @@ def parameter_list(param_types:Tuple[str, ...], param_names:List[str])->str:
 
 
 def _definition(ret:str, name:str, param_types:Tuple[str, ...],
-                param_names:List[str], body:str)->str:
-    """One whole `__device__` definition around the return expression given."""
-    return (f"__device__ {ret} {helper_name(name, param_types)}("
+                param_names:List[str], body:str,
+                qualifier:str = "__device__ ")->str:
+    """One whole device-function definition around the return expression given."""
+    return (f"{qualifier}{ret} {helper_name(name, param_types)}("
             f"{parameter_list(param_types, param_names)})\n"
             "{\n"
             f"    return {body};\n"
@@ -94,8 +95,9 @@ def _definition(ret:str, name:str, param_types:Tuple[str, ...],
 
 @lru_cache(maxsize=None)
 def helper_source(name:str, spell:str, kind:str, ret:str, vec:str,
-                  shape:Tuple[str, ...], param_types:Tuple[str, ...])->str:
-    """The `__device__` definition one helper shape needs, built once and reused.
+                  shape:Tuple[str, ...], param_types:Tuple[str, ...],
+                  qualifier:str = "__device__ ")->str:
+    """The device-function definition one helper shape needs, built once and reused.
 
     `name` is the python-facing builtin (`cos`, `fract`, `add`); `spell` is the
     scalar device form this backend uses (`cosf`, the fract template, the `+`
@@ -103,7 +105,8 @@ def helper_source(name:str, spell:str, kind:str, ret:str, vec:str,
     arithmetic and the math family, the int vector for a comparison); `vec` is the
     vector whose components the body walks; `shape` records per argument whether it
     is a vector (`v`) or a scalar (`s`); `param_types` are the declared types, in
-    order. The body names its parameters `a`, `b`, `c` in order.
+    order. The body names its parameters `a`, `b`, `c` in order. `qualifier` is the
+    function prefix: `__device__` on CUDA/HIP, `static inline` on HLS C++.
     """
     param_names:List[str] = ["a", "b", "c"][:len(shape)]
     components:int = _component_count(vec)
@@ -115,7 +118,7 @@ def helper_source(name:str, spell:str, kind:str, ret:str, vec:str,
         expr:str = f" {joiner} ".join(f"({access(0, c, param_names, shape)})"
                                       for c in range(components))
         return _definition("int", name, param_types, param_names,
-                           f"({expr}) != 0")
+                           f"({expr}) != 0", qualifier)
     # The per-component access for each argument at one component: `a.x`, `a.y`,
     # ... for a vector argument, or the scalar's own text (a scalar parameter is one
     # value, shared by the components). The component letters are the field names
@@ -127,7 +130,7 @@ def helper_source(name:str, spell:str, kind:str, ret:str, vec:str,
                            for index in range(len(shape))]
         terms.append(_term(name, spell, kind, parts, width))
     return _definition(ret, name, param_types, param_names,
-                       f"make_{ret}({', '.join(terms)})")
+                       f"make_{ret}({', '.join(terms)})", qualifier)
 
 
 def access(index:int, component:int, param_names:List[str], shape:Tuple[str, ...])->str:
@@ -155,8 +158,10 @@ def _term(name:str, spell:str, kind:str, parts:List[str], width:str)->str:
         # bits for a true lane, which is why the OpenCL path keeps its own
         # emission instead of this helper.)
         return f"(({parts[2]}) ? ({parts[1]}) : ({parts[0]}))"
-    if kind == "absdiff":
+    if kind in ("absdiff", "abs_diff"):
         return f"abs(({parts[0]}) - ({parts[1]}))"
+    if kind == "mul24":
+        return f"(({parts[0]}) * ({parts[1]}))"
     if kind == "hadd":
         return f"((({parts[0]}) & ({parts[1]})) + ((({parts[0]}) ^ ({parts[1]})) >> 1))"
     if kind == "rhadd":
@@ -188,8 +193,9 @@ def _term(name:str, spell:str, kind:str, parts:List[str], width:str)->str:
 
 @lru_cache(maxsize=None)
 def geometric_source(name:str, vec:str, ret:str,
-                     param_types:Tuple[str, ...])->str:
-    """The `__device__` definition one geometric helper needs.
+                     param_types:Tuple[str, ...],
+                     qualifier:str = "__device__ ")->str:
+    """The device-function definition one geometric helper needs.
 
     The family (`dot`, `length`, `distance`, `normalize`, `cross`) cannot be built
     one component at a time -- the answer is a scalar summed over every component,
@@ -244,7 +250,7 @@ def geometric_source(name:str, vec:str, ret:str,
         body = f"make_{vec}({', '.join(terms)})"
     else:
         raise ValueError(f"no geometric helper body for {name!r}")
-    return _definition(ret, name, param_types, param_names, body)
+    return _definition(ret, name, param_types, param_names, body, qualifier)
 
 
 def helper_call(call_name:str, arg_codes:List[str])->str:

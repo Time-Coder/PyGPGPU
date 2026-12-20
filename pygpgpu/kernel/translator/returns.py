@@ -201,6 +201,24 @@ class _ReturnsMixin:
                        f"memory_order_relaxed, memory_order_relaxed);")
             self._emit(f"const bool _claimed = ({claim} == 1);")
             guard = "_claimed"
+        elif self._hls_syntax:
+            # The HLS work loop is serial, so the claim is a plain check-and-set: the
+            # first work item to reach a return sets the word and every later one sees
+            # it taken. No atomic or address-space qualifier is needed.
+            guard = f"{claim} == 0"
+            self._emit(f"if ({guard})")
+            self._emit("{")
+            self._emit(f"    {claim} = 1;")
+            self._emit(f"    {self.RETURN_SITE}[0] = {site + 1};")
+            for slot, position in self._site_slots(site):
+                if position["kind"] != "value" or slot < 0:
+                    continue
+                stored:str = self._complex_store(self.return_layout[slot]["type"],
+                                                 position["type"], position["code"])
+                self._emit(f"    {self._return_slot(slot)}[0] = {stored};")
+            self._emit("}")
+            self._emit("return;")
+            return
         elif self._opencl_syntax:
             guard = f"atomic_cmpxchg((volatile __global int*)(&{claim}), 0, 1) == 0"
         else:
