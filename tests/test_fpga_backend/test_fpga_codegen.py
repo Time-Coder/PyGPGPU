@@ -131,12 +131,21 @@ def test_the_dialect_include_is_a_fixed_header_include() -> None:
     assert not _is_fixed_header_include('#include "sub/module.cpp"')
 
 
-def test_toolchain_enum_and_dialect_header_are_public() -> None:
-    """The toolchain is a first-class enum (`Toolchain.VITIS` is the default), and the
-    dialect header is a package file a dialect can be edited in."""
-    from pygpgpu.fpga import DEFAULT_TOOLCHAIN, Toolchain
-    from pygpgpu.fpga.toolchains import dialect_header_path, dialect_header_source
+def test_toolchain_is_internal_and_the_dialect_header_is_a_package_file() -> None:
+    """The compiler dialect is an internal detail: `Toolchain` is not exported from
+    `pygpgpu.fpga` (a caller selects only a device), while the dialect header stays a
+    package file a developer can edit."""
+    import pygpgpu.fpga as fpga_package
+    from pygpgpu.fpga.toolchains import (
+        DEFAULT_TOOLCHAIN,
+        Toolchain,
+        dialect_header_path,
+        dialect_header_source,
+    )
 
+    assert "Toolchain" not in fpga_package.__all__
+    assert not hasattr(fpga_package, "Toolchain")
+    assert not hasattr(fpga_package, "DEFAULT_TOOLCHAIN")
     assert DEFAULT_TOOLCHAIN is Toolchain.VITIS
     assert Toolchain.VITIS.value == "vitis"
     assert Toolchain.parse("vitis", "toolchain") is Toolchain.VITIS

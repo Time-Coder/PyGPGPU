@@ -10,7 +10,10 @@ generated-source root (``__fpgacache__/pykernels/``).
 
 A *toolchain* is orthogonal to a board's ``Kind`` (the transport a launch uses) and to
 its Vivado build script: the toolchain decides how a kernel is synthesized, the kind
-decides how the synthesized design is reached on hardware.
+decides how the synthesized design is reached on hardware. It is an **internal** detail
+of the backend -- a caller selects an ``fpga:<platform|part>`` device and the installed
+toolchain behind it supplies the dialect; ``Toolchain`` is not exported from
+``pygpgpu.fpga`` and no user-facing call takes one.
 """
 from __future__ import annotations
 
