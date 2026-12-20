@@ -840,7 +840,7 @@ structs and compile once D1/D4 land (`#include <cmath>` from the dialect header)
 complex or quaternion **scalar** parameter travels by value (`c64 value`), which Vitis
 HLS does not accept as an `s_axilite` top parameter: the first milestone refuses it by
 name ("pass a one-element array instead"), the same answer the fixed-point scalar width
-limit gives. `print()` on fpga moves from a refusal to a record buffer (D12).
+limit gives. `print()` stays refused on fpga (D12).
 
 ### D7. Static conformance harness
 
@@ -908,7 +908,7 @@ one pointer argument (which is almost every kernel). The template adds an
 `m_axi` masters to `S_AXI_HP0`, and the build prints/validates the address map for every
 `m_axi` port.
 
-### D12. Post-compile ABI check and `print()`
+### D12. Post-compile ABI check, `print()` refusal and read-back flags
 
 * **ABI check.** After `v++` produces the `.xo`, read its `component.xml`/`hw.h` and
   verify the AXI-Lite bundle names and register counts against the generated signature
@@ -916,10 +916,9 @@ one pointer argument (which is almost every kernel). The template adds an
   addresses, one `m_axi` port per pointer). A mismatch fails on the host with the actual
   port names rather than on the board with a wrong register write. This is also what
   confirms the two-bundle layout on a real Vitis version.
-* **`print()`.** Implement it on fpga the way Metal does (`print_metal._emit_print_records`):
-  the kernel writes `(global_id, values...)` records into `_print_buf` with `_print_head`
-  and `_print_stride`, all ordinary `m_axi` buffers drained on the host after the launch
-  through `metal.oop.printout.render_records`. No device printf and no XRT requirement.
+* **`print()` stays refused on fpga.** The existing translation-time refusal (write into
+  an array and inspect it on the host, or run on opencl/cuda) is kept; no record buffer
+  is added. The message is unchanged.
 * **Read-back flags.** `HlsCompiler.argument_layout` marks every parameter `Readed |
   Writed`, so read-only inputs are copied back over TCP after every launch. The
   translator's `atomic_targets` set already names every written array (a store into an
@@ -1209,20 +1208,30 @@ items are settled design; pending items are not implemented until confirmed.
   generated C++ through a host-compiled shared library, no Vitis/license/board; options
   apply except `clock_period_ns` (ignored).
 
-**Pending:**
+**Pending:** none. The remaining decisions were settled as follows:
 
-1. **Bracket and `domain=` on fpga (D2).** A bracket `k[(blocks, threads)]` becomes the
-   work-item count for gid-style kernels (it is ignored today), and `@kernel(domain=...)`
-   iterates the declared domain (today it runs once). Existing code that relied on either
-   being a no-op changes behaviour; the alternative is to refuse both on fpga.
-2. **`print()` on fpga (D12).** Moves from a translation refusal to working output
-   through the record buffer; no new syntax.
-3. **E3 helper entries.** Whether to expose read-only `device.compiled` /
-   `device.deployed`, `device.deploy_pending()` (explicit flush) and
-   `device.forget(name)` (drop a specialization from the set); the core compile/deploy
-   rule does not depend on them.
-4. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
-   `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
-5. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
-   platforms instead of the current `LINUX_AGENT` fallback.
-6. **Agent token (E7).** Optional `connect(..., token=...)` and agent `--token`.
+* **Bracket and `domain=` on fpga (D2) -- make them meaningful.** A bracket
+  `k[(blocks, threads)]` is the work-item count for gid-style kernels (the same coverage
+  rule as the GPU backends: a bracket smaller than the magic loop's domain is refused),
+  and `@kernel(domain=...)` iterates the declared domain. Both go through the hidden
+  `_hls_count` parameter (D2); nothing is silently ignored on fpga.
+* **`print()` on fpga (D12) -- stays refused.** No record buffer; the translation-time
+  refusal is kept.
+* **E3 helper entries -- provided.** Read-only `device.compiled` and `device.deployed`
+  (tuples of `(c_name, xo_digest)`), `device.deploy_pending()` (explicit flush, the same
+  step a call runs), and `device.forget(c_name)` (drop one specialization from the
+  compiled set).
+* **JTAG `connect()` spelling (E2) -- `[user@]host:port` of the `hw_server`, defaulting
+  to `localhost:3121`.** The same address grammar as the Linux agent, with the Xilinx
+  hardware-server port as the default; an empty string means `localhost:3121` (the local
+  cable). `xsdb` is still the tool that drives the cable.
+* **Alveo default kind (E1) -- platform metadata first, part prefix as fallback.** A
+  platform whose `.xpfm`/board metadata names a PCIe card (Alveo/`xcu*`/`xcau*` parts)
+  defaults to `Kind.XRT`; the `default_kind_for` table gains the `xcu`/`xcau` prefixes so
+  a part-level Alveo target also resolves to `XRT`. Zynq/ZynqUS+ keep `LINUX_AGENT`,
+  Versal keeps `LINUX_AGENT` until a Versal agent template exists (its platforms default
+  by name).
+* **Agent token (E7) -- optional, default off.** `connect(..., token="...")` sends the
+  token in the request header; the agent accepts `--token` or `PYGPGPU_AGENT_TOKEN` and,
+  when set, rejects requests without it. With neither set the agent behaves exactly as
+  today.
