@@ -964,24 +964,31 @@ the specializations to include. **The design is an explicit `PyKernel.compile` p
 deploy-on-call rule**:
 
 ```python
-k["fpga:xc7z020"].compile(Array(np.float32), Array(np.float32), np.float32)
-k["fpga:xc7z020"].compile(Array(np.float64), Array(np.float64), np.float32)
+k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float32],
+                          np.ndarray[tuple[int], np.float32], np.float32)
+k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float64],
+                          np.ndarray[tuple[int], np.float64], np.float32)
+# keyword form, as a call would pass them
+k["fpga:xc7z020"].compile(a=np.ndarray[tuple[int], np.float32],
+                          out=np.ndarray[tuple[int], np.float32], factor=np.float32)
 # ... any number of specializations, on any kernels, for this device ...
 
 k["fpga:xc7z020"](a32, out32, np.float32(2.0))   # first call on the device
 ```
 
-**What `compile` does.** `k["fpga:..."].compile(*type_specs)` -- the device comes from
-the selector bracket, exactly as a call does (`k["fpga"]`, `k["fpga:0"]`,
-`k["fpga:<platform>"]`, a bare device name, or the kernel's default device when the
-bracket names none); there is no `device=` keyword. It builds the same specialization
-identity a call would (`sig` from the type specs, the `int=`/`float=` mapping, helper
-closure, receiver class, baked shared shapes, the `@kernel(hls=...)` options), runs the
-translator and `v++` for that one specialization (cache hit if the `.xo` already exists),
-and **registers it in the device's compiled set**. It never touches the board: no Vivado
-run, no flash. It returns a small handle (`c_name`, `.xo` path, signature) for
-introspection. The bare `k.compile(*type_specs)` is the same with the kernel's default
-device (the selector it would use for a bare call).
+**What `compile` does.** `k["fpga:..."].compile(*type_specs, **type_specs)` -- the
+device comes from the selector bracket, exactly as a call does (`k["fpga"]`,
+`k["fpga:0"]`, `k["fpga:<platform>"]`, a bare device name, or the kernel's default device
+when the bracket names none); there is no `device=` keyword. It builds the same
+specialization identity a call would (`sig` from the type specs, the `int=`/`float=`
+mapping, helper closure, receiver class, baked shared shapes, the `@kernel(hls=...)`
+options), runs the translator and `v++` for that one specialization (cache hit if the
+`.xo` already exists), and **registers it in the device's compiled set**. It never
+touches the board: no Vivado run, no flash. It returns a small handle (`c_name`, `.xo`
+path, signature) for introspection. The bare `k.compile(*type_specs)` is the same with
+the kernel's default device (the selector it would use for a bare call). Positional and
+keyword arguments bind the same way a call's do (defaults are filled the same way), so
+a kernel with a defaulted scalar can omit it here too.
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
@@ -1003,13 +1010,19 @@ bitstream together with the called specialization. Compiling more after a call l
 them pending until the next call. No call ever pays more than one Vivado run, and a
 session that never calls a new specialization pays none.
 
-**Type-spec spelling.** A parameter spec is either
+**Type-spec spelling.** There is no new `Array` wrapper: numpy's own annotation
+spellings carry the element type (and optionally the shape), and a bare scalar type or
+an example value works too:
 
+* an array: `np.ndarray[tuple[int], np.float32]`, `np.ndarray[Any, np.dtype[np.float32]]`
+  (`numpy.typing.NDArray[np.float32]`), `np.ndarray[np.float32]` (the one-argument
+  shorthand numpy accepts), `np.ndarray[tuple[int, ...], np.dtype[np.float64]]`; the
+  **element dtype** is read from the annotation's dtype argument (`typing.get_args`), the
+  shape argument is validated against the kernel's declared shape use but is not part of
+  a specialization -- any rank/shape of that dtype maps to the same kernel;
 * a scalar type: a numpy scalar type or dtype (`np.float32`, `np.dtype("int64")`), a
   ctypes scalar class, or the device type name string -- the same spellings
   `@kernel(float=...)` accepts, plus `Fxp`/`Stream` descriptors when those tracks land;
-* an array: `Array(np.float32)` (a tiny descriptor exported from `pygpgpu`, also
-  `pygpgpu.fpga.Array`), i.e. element dtype; shapes are not part of a specialization;
 * or an **example value** (`np.zeros(0, np.float32)`, `np.float32(1.0)`, a struct
   instance, a vector) -- a value goes through the same `infer_ctype` path a call does,
   which is the only way to spell a struct, vector, `Fxp` array or `Stream` unambiguously
@@ -1019,7 +1032,9 @@ A parameter whose type cannot be inferred from a type spec (a struct class, a ve
 type, a `local_array_per_group` shape taken from a parameter, an outer-scope value whose
 type is inferred from the runtime value) needs an example value for that parameter (or
 the whole call, in the `k.compile(*example_values)` form). The refusal names the
-parameter and the value spelling.
+parameter and the value spelling. `np.ndarray` without a dtype argument (the unsubscripted
+class) is refused with the spelling above; `np.ndarray[Any, Any]` is refused the same way
+because its dtype is untyped.
 
 **State and edge cases.**
 
@@ -1121,9 +1136,10 @@ listed here and are not implemented until confirmed:
    specialization in the device's compiled set; any fpga call on that device then
    deploys all compiled-but-not-deployed specializations (plus the called one, compiled
    if needed) in one Vivado run. The user-facing details to confirm: the type-spec
-   spelling (`Array(dtype)` descriptor vs example values, or both) and the read-only
-   `device.compiled`/`device.deployed` plus `device.deploy_pending()`/`device.forget(name)`
-   helpers. Changes how many Vivado runs a session pays for; see E3.
+   spelling (`np.ndarray[...]` annotations, scalar types and example values; no `Array`
+   wrapper) and the read-only `device.compiled`/`device.deployed` plus
+   `device.deploy_pending()`/`device.forget(name)` helpers. Changes how many Vivado runs
+   a session pays for; see E3.
 6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
