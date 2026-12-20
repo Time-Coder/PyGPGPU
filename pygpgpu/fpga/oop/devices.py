@@ -14,7 +14,7 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
-from ..kinds import DEFAULT_KIND
+from ..kinds import Kind, default_kind_for
 from ..toolchains import DEFAULT_TOOLCHAIN, Toolchain, _parse_toolchain
 from .discovery import (
     find_platforms,
@@ -27,7 +27,6 @@ from .discovery import (
 if TYPE_CHECKING:
     from .context import Context
     from .runtime import Runtime
-    from ..kinds import Kind
     from ..zynq.deployment import DeployConfig
 
 
@@ -138,15 +137,26 @@ class Device:
         """The Zynq board agent target `connect()` set (`(host, port)`), or None."""
         return self._connected
 
+    @property
+    def default_kind(self)->Kind:
+        """The transport this device's part uses when `connect()` is given no `kind`.
+
+        Follows from what the part can do: a part with a hard processor (Zynq-7000,
+        Zynq UltraScale+, Versal) defaults to the Linux agent; a pure programmable-logic
+        part such as `xc7a200t` cannot run that agent and defaults to the host-driven
+        JTAG bridge. An explicit `kind` on `connect(...)` always wins.
+        """
+        return default_kind_for(self._part or self._name)
+
     def connect(self, address:str, *, user:Optional[str] = None,
                 port:Optional[int] = None, board_part:str = "",
                 remote_dir:str = "/root/pygpgpu_agent", map_dir:str = "",
                 ddr_base:int = 0x10000000, ddr_size:int = 0x01000000,
                 outdir:Optional[str] = None, vivado:Optional[str] = None,
                 xsdb:Optional[str] = None, ssh:str = "ssh", scp:str = "scp",
-                kind:Union["Kind", str] = DEFAULT_KIND,
+                kind:Optional[Union[Kind, str]] = None,
                 build_tcl:Optional[str] = None)->"Device":
-        """Attach this device to a Zynq board at `address` (`[user@]host[:port]`).
+        """Attach this device to a board at `address` (`[user@]host[:port]`).
 
         Records the target and the deployment settings the first kernel call needs
         (`board_part`, tool paths, DDR scratch); the call does the rest the first time a
@@ -157,15 +167,18 @@ class Device:
         into a call. Use `deploy_status()` to see whether the board is attached and
         current, or `deploy(...)` to push the agent right away.
 
-        `kind` is the transport (`Kind`, its value or its name; today only the Zynq
-        Linux agent). `build_tcl` is the Vivado script that packages a kernel `.xo`
-        into the bitstream; default is the Zynq-7020 template this package ships.
+        `kind` is the transport (`Kind`, its value or its name). When it is omitted the
+        device's part decides: a Zynq-7000 part uses the Linux agent, a pure PL part like
+        `xc7a200t` the JTAG bridge (see `default_kind`). `build_tcl` is the Vivado script
+        that packages a kernel `.xo` into the bitstream; default is the Zynq-7020
+        template this package ships.
         """
         from ..zynq.deployment import make_config
         config:DeployConfig = make_config(
             address, user=user, port=port, board_part=board_part, remote_dir=remote_dir,
             map_dir=map_dir, ddr_base=ddr_base, ddr_size=ddr_size, outdir=outdir,
-            vivado=vivado, xsdb=xsdb, ssh=ssh, scp=scp, kind=kind, build_tcl=build_tcl)
+            vivado=vivado, xsdb=xsdb, ssh=ssh, scp=scp, kind=kind, build_tcl=build_tcl,
+            part=self._part or self._name)
         self.disconnect()
         self._deploy_config = config
         self._connected = (config.host, config.port)
@@ -183,7 +196,7 @@ class Device:
                ddr_base:int = 0x10000000, ddr_size:int = 0x01000000,
                outdir:Optional[str] = None, vivado:Optional[str] = None,
                xsdb:Optional[str] = None, ssh:str = "ssh", scp:str = "scp",
-               force:bool = False, kind:Union["Kind", str] = DEFAULT_KIND,
+               force:bool = False, kind:Optional[Union[Kind, str]] = None,
                build_tcl:Optional[str] = None)->"Device":
         """`connect(...)` plus pushing the agent now (the first kernel call does this anyway)."""
         from ..zynq.deployment import deploy

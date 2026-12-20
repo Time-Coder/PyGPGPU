@@ -329,6 +329,42 @@ def test_kind_is_an_enum_naming_the_transport(tmp_path) -> None:
         assert member.value in str(missing.value)
 
 
+def test_default_kind_follows_the_part_family(tmp_path) -> None:
+    """A part with a hard processor (Zynq-7000, Zynq UltraScale+, Versal) defaults to the
+    Linux agent; a pure PL part such as `xc7a200t` cannot run that agent and defaults to
+    the JTAG bridge. An explicit `kind` always wins."""
+    from pygpgpu.fpga import Kind, default_kind_for
+    from pygpgpu.fpga.oop.devices import Device
+
+    assert default_kind_for("xc7z020") is Kind.LINUX_AGENT
+    assert default_kind_for("xc7z020clg400-1") is Kind.LINUX_AGENT
+    assert default_kind_for("xczu3eg") is Kind.LINUX_AGENT
+    assert default_kind_for("xcvc1902") is Kind.LINUX_AGENT
+    assert default_kind_for("xc7a200t") is Kind.JTAG_BRIDGE
+    assert default_kind_for("xc7k325t") is Kind.JTAG_BRIDGE
+    assert default_kind_for("xc7s25") is Kind.JTAG_BRIDGE
+    assert default_kind_for(None) is Kind.LINUX_AGENT
+    assert default_kind_for("unknown_part") is Kind.LINUX_AGENT
+
+    zynq = Device("xc7z020", None, str(tmp_path), part="xc7z020")
+    artix = Device("xc7a200t", None, str(tmp_path), part="xc7a200t")
+    assert zynq.default_kind is Kind.LINUX_AGENT
+    assert artix.default_kind is Kind.JTAG_BRIDGE
+
+    # A Zynq with no explicit kind still gets the Linux agent config.
+    zynq.connect("root@127.0.0.1:9000")
+    assert zynq._deploy_config.kind is Kind.LINUX_AGENT
+    # An Artix part has no agent to push: its default kind is the unimplemented JTAG
+    # bridge, so connect() refuses naming the kind and the implemented alternative.
+    with pytest.raises(NotImplementedError) as refused:
+        artix.connect("root@127.0.0.1:9000")
+    assert "jtag-bridge" in str(refused.value)
+    assert "linux-agent" in str(refused.value)
+    # An explicit kind still overrides the part's default.
+    artix.connect("root@127.0.0.1:9000", kind=Kind.LINUX_AGENT)
+    assert artix._deploy_config.kind is Kind.LINUX_AGENT
+
+
 def test_connect_accepts_a_custom_build_tcl(tmp_path, monkeypatch) -> None:
     from pygpgpu.fpga.oop.devices import Device
     from pygpgpu.fpga.zynq import deployment as deploy_module

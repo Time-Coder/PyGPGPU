@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 from .register_map import write_map_json
 from .version import AGENT_FILES  # re-exported below
 from . import version as _version
-from ..kinds import DEFAULT_KIND, Kind
+from ..kinds import DEFAULT_KIND, Kind, resolve_kind
 
 if TYPE_CHECKING:
     from ..oop.devices import Device
@@ -212,15 +212,18 @@ def make_config(address:str, *, user:Optional[str] = None,
                 ddr_base:int = DEFAULT_DDR_BASE, ddr_size:int = DEFAULT_DDR_SIZE,
                 outdir:Optional[str] = None, vivado:Optional[str] = None,
                 xsdb:Optional[str] = None, ssh:str = "ssh", scp:str = "scp",
-                kind:Union[Kind, str] = DEFAULT_KIND, build_tcl:Optional[str] = None
-                )->DeployConfig:
+                kind:Union[Kind, str, None] = None, build_tcl:Optional[str] = None,
+                part:Optional[str] = None)->DeployConfig:
     """Parse `address` (`[user@]host[:port]`) and the deploy settings into a DeployConfig.
 
-    `kind` names the transport (`Kind`, its value or its name); only the Linux agent
-    transport is implemented today. `build_tcl` is the Vivado script that packages a
-    kernel `.xo` into the bitstream (default: the Zynq-7020 template beside this module).
+    `kind` names the transport (`Kind`, its value or its name). When it is omitted the
+    part decides (`part`: the device's part or name): a part with a hard processor
+    (Zynq-7000, Zynq UltraScale+, Versal) uses the Linux agent, a pure PL part like
+    `xc7a200t` the host-driven JTAG bridge. Only the Linux agent transport is implemented
+    today. `build_tcl` is the Vivado script that packages a kernel `.xo` into the
+    bitstream (default: the Zynq-7020 template beside this module).
     """
-    parsed:Kind = Kind(str(Kind.parse(kind, "kind")))
+    parsed:Kind = resolve_kind(part, kind)
     if parsed is not Kind.LINUX_AGENT:
         raise NotImplementedError(
             f"kind {parsed.value!r} is not implemented yet (implemented today: "
@@ -267,7 +270,7 @@ def deploy(device:"Device", address:str, *, user:Optional[str] = None,
            ddr_base:int = DEFAULT_DDR_BASE, ddr_size:int = DEFAULT_DDR_SIZE,
            outdir:Optional[str] = None, vivado:Optional[str] = None,
            xsdb:Optional[str] = None, ssh:str = "ssh", scp:str = "scp",
-           force:bool = False, kind:Union[Kind, str] = DEFAULT_KIND,
+           force:bool = False, kind:Union[Kind, str, None] = None,
            build_tcl:Optional[str] = None)->"Device":
     """Connect the device to a board and push the agent now (the explicit one-shot).
 

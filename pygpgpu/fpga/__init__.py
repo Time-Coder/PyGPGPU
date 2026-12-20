@@ -27,10 +27,10 @@ transport, ``Kind``).
 """
 from __future__ import annotations
 
-from .kinds import DEFAULT_KIND, Kind  # noqa: F401
+from .kinds import DEFAULT_KIND, Kind, default_kind_for  # noqa: F401
 from .oop.devices import Device, Devices  # noqa: F401
 from .oop.devices import platforms as fpga_platforms  # noqa: F401
 from .toolchains import DEFAULT_TOOLCHAIN, Toolchain  # noqa: F401
 
 __all__ = ["Device", "Devices", "fpga_platforms", "Kind", "DEFAULT_KIND",
-           "Toolchain", "DEFAULT_TOOLCHAIN"]
+           "default_kind_for", "Toolchain", "DEFAULT_TOOLCHAIN"]
