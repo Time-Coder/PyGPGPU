@@ -960,34 +960,91 @@ they are called with values:
   array is one IP.
 
 So `deploy(kernels=[k1, k2])` cannot mean "compile the function objects": it has to name
-the specializations to include, which means the caller supplies one example argument
-tuple per specialization (or the library derives one). Three spellings are on the table:
+the specializations to include. **The design is an explicit `PyKernel.compile` plus a
+deploy-on-call rule**:
 
-1. **`k.prepare(*args, device=...)` returns a prepared handle** carrying the compiled C
-   name / `.xo`; `device.deploy(kernels=[k1.prepare(a32, out32), k2.prepare(a64, out64)])`
-   takes those handles. `prepare` compiles (if needed) without launching, so the set is
-   explicit and each specialization is stated once.
-2. **`device.deploy(specs=[(k1, (a32, out32)), (k2, (a64, out64))])`** -- pairs of a
-   kernel and an example argument tuple, compiled by `deploy` itself. Less new API on
-   `PyKernel`; the tuple is only used for type inference, never launched.
-3. **Automatic accumulation**: the first call of a specialization compiles it and adds
-   its `.xo` to the device's set; `device.rebuild()` (or the next launch when the set
-   changed) runs one Vivado build for the accumulated set and flashes it. Zero extra
-   calls, but a new specialization triggers a rebuild at call time (one Vivado run) and
-   the bitstream grows with every dtype seen.
+```python
+k.compile(Array(np.float32), Array(np.float32), np.float32, device="fpga:xc7z020")
+k.compile(Array(np.float64), Array(np.float64), np.float32, device="fpga:xc7z020")
+# ... any number of specializations, on any kernels, for this device ...
 
-Each spelling needs the same two facts: a *prepared* specialization is addressable by
-its C name, and the bitstream's IP set is keyed on the sorted list of `(C name, .xo
-digest)` pairs (so a body edit invalidates the build, a new dtype adds an IP). The
-Vivado TCL variant instantiates one HLS IP per `.xo` with a per-IP base address; the
-register map gains `kernel -> {base, scalars, pointers}`.
+k["fpga:xc7z020"](a32, out32, np.float32(2.0))   # first call on the device
+```
 
-The cost model follows: one Vivado run per distinct set of `(C name, .xo digest)`; HLS
-`v++` synthesis is per `.xo` and cached independently; a call whose specialization is
-already in the flashed bitstream costs nothing; a call with a new specialization costs
-one HLS run plus (when the set is rebuilt) one Vivado run. Whether a new specialization
-rebuilds the bitstream immediately (automatic) or only on an explicit `deploy`/`rebuild`
-is the usage decision (section 12, item 5).
+**What `compile` does.** `k.compile(*type_specs, device=...)` (also available on the
+bracket form `k["fpga:..."].compile(...)`) resolves the device, builds the same
+specialization identity a call would (`sig` from the type specs, the `int=`/`float=`
+mapping, helper closure, receiver class, baked shared shapes, the `@kernel(hls=...)`
+options), runs the translator and `v++` for that one specialization (cache hit if the
+`.xo` already exists), and **registers it in the device's compiled set**. It never
+touches the board: no Vivado run, no flash. It returns a small handle (`c_name`, `.xo`
+path, signature) for introspection.
+
+**What a call does.** Every fpga launch on a device, before launching, computes the
+*deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
+D10) and compares it with the device's *compiled* set:
+
+1. if the called specialization was never compiled, compile it now (HLS, cached on
+   disk) and add it to the compiled set;
+2. `pending = compiled - deployed` (keyed on `(c_name, .xo_digest)`); a compiled entry
+   whose C name is deployed with a different digest -- a body edit, new options -- counts
+   as pending and replaces the old one;
+3. if `pending` is empty: launch directly (the common steady state);
+4. otherwise run **one** Vivado build whose IP set is `deployed ∪ pending` (= all
+   compiled specializations for the device), flash it, push every kernel's register map,
+   restart the agent with the kernel -> base table, update `deployed`, then launch.
+
+So the user controls when the expensive Vivado run happens: compile everything wanted,
+then the next call (of any kernel on that device) deploys the whole pending batch in one
+bitstream together with the called specialization. Compiling more after a call leaves
+them pending until the next call. No call ever pays more than one Vivado run, and a
+session that never calls a new specialization pays none.
+
+**Type-spec spelling.** A parameter spec is either
+
+* a scalar type: a numpy scalar type or dtype (`np.float32`, `np.dtype("int64")`), a
+  ctypes scalar class, or the device type name string -- the same spellings
+  `@kernel(float=...)` accepts, plus `Fxp`/`Stream` descriptors when those tracks land;
+* an array: `Array(np.float32)` (a tiny descriptor exported from `pygpgpu`, also
+  `pygpgpu.fpga.Array`), i.e. element dtype; shapes are not part of a specialization;
+* or an **example value** (`np.zeros(0, np.float32)`, `np.float32(1.0)`, a struct
+  instance, a vector) -- a value goes through the same `infer_ctype` path a call does,
+  which is the only way to spell a struct, vector, `Fxp` array or `Stream` unambiguously
+  and the only way for a body whose specialization depends on a *value* (see below).
+
+A parameter whose type cannot be inferred from a type spec (a struct class, a vector
+type, a `local_array_per_group` shape taken from a parameter, an outer-scope value whose
+type is inferred from the runtime value) needs an example value for that parameter (or
+the whole call, in the `k.compile(*example_values)` form). The refusal names the
+parameter and the value spelling.
+
+**State and edge cases.**
+
+* The compiled and deployed sets live on the `Device` (per fpga device, keyed by
+  `(c_name, .xo_digest)`), so `compile` on one kernel and a call on another share one
+  bitstream. A fresh process starts with an empty compiled set and reads the deployed set
+  from the agent: a call whose specialization is already flashed (matching digest)
+  compiles from the disk cache and launches without Vivado.
+* `compile` for a specialization that is already deployed is a no-op; a recompile that
+  changes the `.xo` digest makes it pending again.
+* A `compile` that fails (translator or `v++` refusal) raises `CompileError` and adds
+  nothing to the set.
+* A device with no connection (`LINUX_AGENT` before `connect`) can still compile (the
+  `.xo` is host-side); the deploy step needs the board and is what `connect` enables.
+* `device.compiled` / `device.deployed` (read-only views of the sets) and
+  `device.deploy_pending()` (the explicit flush, same as the call-time step) let a user
+  or test inspect/flush without launching.
+* The bitstream's build cache key is the sorted list of `(c_name, xo_digest)` pairs plus
+  part, board part, build TCL digest and Vivado version; an unchanged set reuses the
+  bitstream and only reflashes when the board's digest differs.
+* Memory/area grows with the number of specializations in the set; `device.forget(c_name)`
+  (or a session reset) drops one from the compiled set so the next deploy builds without
+  it.
+
+**Cost model.** `v++` synthesis is per specialization and cached on disk; Vivado is one
+run per changed `(c_name, xo_digest)` set (the union of deployed and pending at call
+time); a call whose specialization is already deployed and has nothing pending costs
+nothing; the first call after one or more `compile`s costs one Vivado run + one flash.
 
 ### E4. Board metadata and automatic `board_part`
 
@@ -1053,12 +1110,15 @@ listed here and are not implemented until confirmed:
 4. **`PyKernel.export(directory, device=None)` (E6).** New method on the kernel object
    (fpga only), exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado
    TCL and the device settings (`settings.json`).
-5. **Multi-kernel bitstream (E3), and how a specialization is named.** A bitstream entry
-   is a *specialization* (a C name / `.xo`), not the `@kernel` object, so the caller has
-   to state which specializations are in the set: `k.prepare(*example_args)` handles
-   passed to `deploy(kernels=[...])`; or `deploy(specs=[(k, example_args), ...])`; or
-   automatic accumulation of the specializations called so far plus a `rebuild()`.
-   Changes how many Vivado runs a session pays for; see E3.
+5. **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** New method
+   `k.compile(*type_specs, device=...)` (also on the bracket form) registers a
+   specialization in the device's compiled set; any fpga call on that device then
+   deploys all compiled-but-not-deployed specializations (plus the called one, compiled
+   if needed) in one Vivado run. The user-facing details to confirm: the type-spec
+   spelling (`Array(dtype)` descriptor vs example values, or both), `device=` as a
+   keyword, and the read-only `device.compiled`/`device.deployed` plus
+   `device.deploy_pending()`/`device.forget(name)` helpers. Changes how many Vivado runs
+   a session pays for; see E3.
 6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
