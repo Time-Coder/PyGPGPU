@@ -936,15 +936,58 @@ The kernel side does not change (`m_axi` + `s_axilite`); only the packaging TCL 
 transport class are new. The `connect()` target spelling for JTAG (a cable/server address
 instead of an IP host) is a usage decision (section 12).
 
-### E3. Multi-kernel bitstreams
+### E3. Multi-kernel bitstreams (the specialization problem)
 
 Today every kernel gets its own Vivado build and flash, and switching between two kernels
 rebuilds and reflashes. A bitstream can hold several HLS IPs behind one interconnect and
 one `jtag_axi`/PS master: build once with every kernel in the set, then select the IP by
-base address. `device.deploy(kernels=[k1, k2])` (or accumulating the kernels used so far)
-and the TCL's multi-IP variant are the shape; the agent's register map grows a kernel ->
-base map. This is the difference between a usable iteration loop and a Vivado run per
-kernel change.
+base address. The agent's register map grows a kernel -> base map.
+
+**What a "kernel" is in the bitstream is a SPECIALIZATION, not the `@kernel` object.** A
+decorated kernel has no device code of its own: the translator specializes it per call on
+the argument types (`sig`, from `infer_ctype` of the actual values), the `int=`/`float=`
+mapping, baked shared shapes, the receiver's class and the helper closure -- all folded
+into the C name (`name_<hash>`) and the cache key. `k1` and `k2` are placeholders until
+they are called with values:
+
+* `k(a32, out32)` and `k(a64, out64)` are two different specializations, two HLS tops,
+  two `.xo` files and two IPs in the bitstream (`k_<hash32>` and `k_<hash64>`);
+* a call with a new dtype, a new `Fxp` format, a different `int=`/`float=` mapping, a
+  different `local_array_per_group` shape from a parameter, or a different receiver
+  subclass is another specialization;
+* shapes, array lengths and scalar values are NOT part of the identity (except a
+  `local_array_per_group` parameter shape): the same `k` over a length-8 and a length-1024
+  array is one IP.
+
+So `deploy(kernels=[k1, k2])` cannot mean "compile the function objects": it has to name
+the specializations to include, which means the caller supplies one example argument
+tuple per specialization (or the library derives one). Three spellings are on the table:
+
+1. **`k.prepare(*args, device=...)` returns a prepared handle** carrying the compiled C
+   name / `.xo`; `device.deploy(kernels=[k1.prepare(a32, out32), k2.prepare(a64, out64)])`
+   takes those handles. `prepare` compiles (if needed) without launching, so the set is
+   explicit and each specialization is stated once.
+2. **`device.deploy(specs=[(k1, (a32, out32)), (k2, (a64, out64))])`** -- pairs of a
+   kernel and an example argument tuple, compiled by `deploy` itself. Less new API on
+   `PyKernel`; the tuple is only used for type inference, never launched.
+3. **Automatic accumulation**: the first call of a specialization compiles it and adds
+   its `.xo` to the device's set; `device.rebuild()` (or the next launch when the set
+   changed) runs one Vivado build for the accumulated set and flashes it. Zero extra
+   calls, but a new specialization triggers a rebuild at call time (one Vivado run) and
+   the bitstream grows with every dtype seen.
+
+Each spelling needs the same two facts: a *prepared* specialization is addressable by
+its C name, and the bitstream's IP set is keyed on the sorted list of `(C name, .xo
+digest)` pairs (so a body edit invalidates the build, a new dtype adds an IP). The
+Vivado TCL variant instantiates one HLS IP per `.xo` with a per-IP base address; the
+register map gains `kernel -> {base, scalars, pointers}`.
+
+The cost model follows: one Vivado run per distinct set of `(C name, .xo digest)`; HLS
+`v++` synthesis is per `.xo` and cached independently; a call whose specialization is
+already in the flashed bitstream costs nothing; a call with a new specialization costs
+one HLS run plus (when the set is rebuilt) one Vivado run. Whether a new specialization
+rebuilds the bitstream immediately (automatic) or only on an explicit `deploy`/`rebuild`
+is the usage decision (section 12, item 5).
 
 ### E4. Board metadata and automatic `board_part`
 
@@ -1010,10 +1053,12 @@ listed here and are not implemented until confirmed:
 4. **`PyKernel.export(directory, device=None)` (E6).** New method on the kernel object
    (fpga only), exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado
    TCL and the device settings (`settings.json`).
-5. **Multi-kernel bitstream (E3).** How the kernel set of one bitstream is chosen:
-   explicit `device.deploy(kernels=[k1, k2])` / `connect(..., kernels=...)`, or automatic
-   accumulation of the kernels used so far. Changes how many Vivado runs a session pays
-   for; see E3.
+5. **Multi-kernel bitstream (E3), and how a specialization is named.** A bitstream entry
+   is a *specialization* (a C name / `.xo`), not the `@kernel` object, so the caller has
+   to state which specializations are in the set: `k.prepare(*example_args)` handles
+   passed to `deploy(kernels=[...])`; or `deploy(specs=[(k, example_args), ...])`; or
+   automatic accumulation of the specializations called so far plus a `rebuild()`.
+   Changes how many Vivado runs a session pays for; see E3.
 6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
