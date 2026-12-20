@@ -1080,30 +1080,39 @@ without Vitis, a license or a board. This is a functional check of the translato
 emitter (and a fast oracle for fixed-point/stream tests) -- not a timing model. The
 spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (section 12).
 
-### E6. Export a kernel and its build inputs (`PyKernel.export`)
+### E6. Export a compiled specialization (`handle.export`)
 
-`k["fpga:..."].export(directory)` on a `@kernel` object (the device comes from the
-selector bracket, as with `compile`; a bare `k.export(directory)` uses the kernel's last
-or default device) writes everything needed to take the kernel into the user's own
-Vitis/Vivado flow, so a traditional engineer can add constraints, ILA/VIO, IP or a custom
-block design:
+Export hangs on the **compiled specialization handle** `k["fpga:..."].compile(*type_specs)`
+returns, not on the bare `@kernel` object: a kernel object carries no types until a
+specialization is named, so there is nothing to export from it. The handle knows the
+`c_name`, the `.xo`, the signature and the device; exporting it writes everything needed
+to take that specialization into the user's own Vitis/Vivado flow, so a traditional
+engineer can add constraints, ILA/VIO, IP or a custom block design:
 
-* the generated HLS C++ source(s) the kernel's definition lives in (helpers included)
-  and the dialect header `include/<toolchain>/hls_dialect.h`;
+```python
+h = k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float32],
+                              np.ndarray[tuple[int], np.float32], np.float32)
+h.export("exported/k_float32")
+```
+
+* the generated HLS C++ source(s) the specialization lives in (helpers included) and
+  the dialect header `include/<toolchain>/hls_dialect.h`;
 * the `v++` HLS config (`kernel.cfg`: platform/part, `syn.file`, `syn.top`);
-* the compiled `.xo` for the selected fpga device (compiled first if the cache has none);
+* the compiled `.xo` for the handle's device (compiled by `compile` already);
 * the Vivado bitstream TCL template and the device's recorded settings as
   `settings.json` (`platform_path`/`part`, `vitis_root`, and what `connect()` recorded:
   `board_part`, `ddr_base`, `ddr_size`, `remote_dir`, `kind`, `build_tcl`), so the TCL
   can be re-run with the same values;
-* the kernel's register map / ABI summary (`<kernel>.json`: top name, parameter order,
-  AXI-Lite offsets, `m_axi` ports) read from the `.xo`;
+* the specialization's register map / ABI summary (`<c_name>.json`: top name, parameter
+  order, AXI-Lite offsets, `m_axi` ports) read from the `.xo`;
 * a short `README` with the commands (`v++ --compile --mode hls --config kernel.cfg`,
   `vivado -mode batch -source build_bitstream.tcl ...`).
 
-The method is fpga-only: another backend refuses it by name. `export` is read-only for
-the runtime (no board, no flashing) and returns the directory written. This is the
-"take over from here" exit for freedom-oriented users; it adds no runtime behaviour.
+`export` is fpga-only (the handle exists only there), read-only for the runtime (no
+board, no flashing) and returns the directory written. This is the "take over from
+here" exit for freedom-oriented users; it adds no runtime behaviour. A convenience
+`k["fpga:..."].export(directory)` on the kernel object is deliberately **not** provided:
+with several compiled specializations it would not know which one to export.
 
 ### E7. Optional agent authentication
 
@@ -1126,10 +1135,10 @@ listed here and are not implemented until confirmed:
    `pipeline_ii` and `clock_period_ns`; refused on non-fpga backends.
 3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
-4. **`k["fpga:..."].export(directory)` (E6).** New method on the kernel object's bracket
-   form (fpga only; a bare `k.export(directory)` uses the kernel's last/default device),
-   exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado TCL and the
-   device settings (`settings.json`).
+4. **`handle.export(directory)` (E6).** New method on the handle
+   `k["fpga:..."].compile(...)` returns (fpga only; the bare kernel object has no types
+   to export), exporting that specialization's sources, dialect header, `kernel.cfg`,
+   the `.xo`, the Vivado TCL and the device settings (`settings.json`).
 5. **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** New method
    `k["fpga:..."].compile(*type_specs)` (the device comes from the selector bracket, as
    on a call; a bare `k.compile(...)` uses the kernel's default device) registers a
