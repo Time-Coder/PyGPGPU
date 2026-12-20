@@ -117,12 +117,18 @@ items are independent. The translator already carries the facts:
 * `U` is part of the kernel's cache signature and C name hash, because it changes the
   generated loop.
 
-**User override.** `@kernel(hls=HlsOptions(unroll=U, pipeline_ii=N))` (new optional
-keyword on the decorator; a small options object in `pygpgpu/fpga/options.py`, not a new
-backend concept). `unroll=1` restores the current serial loop; `unroll="auto"` is the
-default. `pipeline_ii` maps to `HLS_PIPELINE(II)` and defaults to `1`. Passing
-`hls=` to a non-fpga backend is refused at decoration (the options have no meaning on
-CUDA/OpenCL/Metal).
+**User override.** `@kernel(hls=HlsOptions(unroll=U, pipeline_ii=N, clock_period_ns=T))`
+(a new optional keyword on the decorator; `HlsOptions` is a small immutable options
+object in `pygpgpu/fpga/options.py`, exported from `pygpgpu.fpga`, not a new backend
+concept). `unroll=1` restores the current serial loop; `unroll="auto"` is the default.
+`pipeline_ii` maps to `HLS_PIPELINE(II)` and defaults to `1`. `clock_period_ns` is the
+target clock period handed to the HLS compile (`v++`'s clock-period setting, which the
+HLS scheduler uses when deciding whether a loop can meet `II`) and to the bitstream
+TCL's `create_clock` constraint; `None` leaves the platform/board default. The options
+object is validated when the decorator runs; a kernel that carries `hls=` is refused
+when it is launched on a non-fpga backend (the backend is resolved per call, so the
+refusal cannot always happen at decoration -- when `default_device=` itself names a
+non-fpga backend the decorator can refuse immediately).
 
 **Risk.** Unrolling increases area; the default cap (8) and the auto legality check keep
 the common case safe. A report of the chosen `U` is printed under `print_info` and
@@ -650,7 +656,9 @@ is a source line, and name the spelling that works instead.
   launch, a `zip` of streams with different lengths -- each refused or reported with both
   numbers.
 * A host gap in a body asked to fuse (A3): name the gap statement.
-* `@kernel(hls=...)` on a non-fpga backend: refuse at decoration.
+* `@kernel(hls=...)` on a non-fpga backend: refuse at launch (or at decoration when
+  `default_device=` names a non-fpga backend); the message names the options and the
+  backend.
 * Dialect contract version mismatch: name both versions.
 
 ---
@@ -1132,7 +1140,8 @@ listed here and are not implemented until confirmed:
    iterates the declared domain (today it runs once). Existing code that relied on either
    being a no-op changes behaviour; the alternative is to refuse both on fpga.
 2. **`@kernel(hls=HlsOptions(...))` (A1).** New optional keyword carrying `unroll`,
-   `pipeline_ii` and `clock_period_ns`; refused on non-fpga backends.
+   `pipeline_ii` and `clock_period_ns`; refused when the kernel is launched on a
+   non-fpga backend (at decoration when `default_device=` names one).
 3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
 4. **`handle.export(directory)` (E6).** New method on the handle
