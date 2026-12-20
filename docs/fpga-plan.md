@@ -378,14 +378,56 @@ follow if needed.
 
 "Streaming" has two distinct meanings in this backend, and they have different costs.
 
-### C1. Host-side chunked execution (no new device model)
+### C1. Host-side chunked execution (transparent, no new device model)
 
 A large array that does not fit the board's DDR scratch is processed in tiles: the host
-splits it into chunks, launches the same kernel per chunk with a base offset, and copies
-the output back chunk by chunk. The kernel body is unchanged; the host-side wrapper
-(`k.chunked(...)` or an option on the call) computes chunk sizes from the scratch size
-and the array shapes. This needs only `Board` scratch management (Track A4) and is the
-cheap way to stream data through a Zynq board; it can land before any AXI-Stream work.
+splits it into chunks, launches the same kernel per chunk, and copies the output back
+chunk by chunk. The kernel body is unchanged and **the caller writes nothing new**: the
+chunking happens inside the fpga launch path, which computes the chunk size from the
+device's scratch capacity, the array shapes and the element sizes, and loops the kernel
+over the outer axis until the whole domain is covered.
+
+* **Transparent by default.** `k["fpga:..."](a, b, out)` with arrays that fit the scratch
+  is one launch, exactly as today. When the arrays do not fit, the same call runs the
+  same kernel once per tile; `out` is filled in place and the call returns when every
+  tile is done. `print_info` prints how many tiles were run and the tile size; the
+  synthesis/cache path is unchanged because the kernel itself is not recompiled for a
+  tile -- the tile is a smaller view of the same arrays, so the derived extent
+  parameters (`_out_shape0`, ...) change per tile while the kernel stays one binary.
+* **A device-level knob, not a per-call argument.** The default tile size is "the largest
+  tile that fits the scratch"; `connect(..., chunk_bytes=...)` (or `Device` setting) can
+  cap it for testing or to leave room for other buffers. There is no `k.chunked(...)`
+  method: the same call handles both cases, so code written against a small board runs
+  unchanged on a big one.
+* **When the transparent path refuses.** Slicing a kernel is only equivalent to one
+  launch when the kernel is element-wise in the outer axis:
+  * a body with a *carried scalar* (a reduction accumulator shared by the launch, see
+    A1) would give each tile its own accumulator instead of one -- the launch path
+    detects it from the compiled plan (`carried_scalars`) and refuses the split with a
+    message naming the reduction and suggesting a host-side loop that combines the
+    partial results;
+  * a body with a cross-element dependency that the translator already refuses
+    (`_refuse_cross_element_read`) cannot be sliced either, and is refused the same way;
+  * a stencil that reads `a[i + 1]` across the tile boundary needs a halo overlap; the
+    first milestone refuses that split (the read is a parameter array access outside the
+    loop's own index proof) and the message names the overlap spelling (launch the
+    kernel yourself per tile with one extra element on each side);
+  * a multi-pass body whose gap carries host statements is not sliced: the gap runs once
+    between passes, not per tile, so the split would be wrong; such a body runs one
+    launch when it fits and refuses the split when it does not;
+  * a gid-style body (`get_global_id` / `@kernel(domain=...)`) has no magic loop to
+    re-derive the tile extent from; its domain is the bracket, so the split is refused
+    by name with the tile spelling.
+* **Read-back and the host tail.** A tile's outputs come back into the caller's array
+  view; the deferred-read-back policy of A4 applies per tile. A body tail (statements
+  after the magic loop) is host work that runs once after the whole domain, not per
+  tile: the split keeps it outside the tile loop.
+* **Relationship to C2.** C1 needs only `Board` scratch management (Track A4) and the
+  fpga launch path; it does not change the generated kernel, the transport protocol's
+  argument format or the bitstream. It is the cheap way to handle large arrays on a
+  Zynq board and can land before any AXI-Stream work. The queue streams of C2 are a
+  different model (a kernel that consumes tokens instead of an array), not a
+  replacement for C1: a large array still uses C1, a live token source uses C2.
 
 ### C2. Device-side streams (`hls::stream` / AXI-Stream)
 
@@ -642,7 +684,9 @@ is a source line, and name the spelling that works instead.
 3. **A3** -- two-phase DATAFLOW fusion for pure bodies, using internal streams where
    possible. Exercises `HLS_DATAFLOW`.
 4. **B** -- `Fxp`/`fxp_array`, fixed-point codegen, host packing, oracle.
-5. **C1** -- host-side chunked execution on the Zynq agent.
+5. **C1** -- transparent host-side chunking in the fpga launch path (with the refusal
+   cases for carried scalars, stencils, gapped multi-pass bodies and gid-style bodies),
+   together with `connect(..., chunk_bytes=...)` and the A4 scratch management.
 6. **C2** -- external streams: macros and translation first (with internal streams from
    A3 already proven), then the XRT transport, then the Zynq DMA bitstream template.
 
@@ -674,6 +718,15 @@ transport is not also the first user of the macros.
 * **Unknown length on a bounded transport**: `last`-terminated streams need the
   transport to forward the sideband; a transport that only moves whole buffers (the
   one-shot Zynq protocol) cannot, which is another reason C2 starts on XRT.
+* **Transparent chunking and the derived extents**: a tile is a smaller view of the same
+  arrays, so every derived extent parameter (`_out_shape0`, `_out_tail1`, ...) changes per
+  tile while the kernel binary stays the same. The launch path already rebuilds the
+  extent arguments per call (`_build_phase_args`), so the tile loop must go through that
+  same builder rather than reusing the first tile's argument list; a body that names two
+  arrays of different outer lengths is refused by name (the tile must cover both, and a
+  shorter array would be indexed past its end). A body whose loop reads `out.shape[0]`
+  through a local alias (`rows = out.shape[0]`) gets the tile's extent automatically
+  because the alias resolves to the same shape expression.
 * **`gnp` + fpga**: the `gnp` binding layer is per-backend; adding fpga means a new
   binding class beside CUDA/OpenCL/Metal and must keep the epoch contract intact
   (`tests/test_gnp_transfers.py` is the existing pin).
