@@ -117,18 +117,28 @@ items are independent. The translator already carries the facts:
 * `U` is part of the kernel's cache signature and C name hash, because it changes the
   generated loop.
 
-**User override.** `@kernel(hls=HlsOptions(unroll=U, pipeline_ii=N, clock_period_ns=T))`
-(a new optional keyword on the decorator; `HlsOptions` is a small immutable options
-object in `pygpgpu/fpga/options.py`, exported from `pygpgpu.fpga`, not a new backend
-concept). `unroll=1` restores the current serial loop; `unroll="auto"` is the default.
-`pipeline_ii` maps to `HLS_PIPELINE(II)` and defaults to `1`. `clock_period_ns` is the
-target clock period handed to the HLS compile (`v++`'s clock-period setting, which the
-HLS scheduler uses when deciding whether a loop can meet `II`) and to the bitstream
-TCL's `create_clock` constraint; `None` leaves the platform/board default. The options
-object is validated when the decorator runs; a kernel that carries `hls=` is refused
-when it is launched on a non-fpga backend (the backend is resolved per call, so the
-refusal cannot always happen at decoration -- when `default_device=` itself names a
-non-fpga backend the decorator can refuse immediately).
+**User override: the options live on `PyKernel.compile`, not on `@kernel`.** They are
+compile-time parameters of one specialization, so they travel with `compile` (E3):
+
+```python
+k["fpga:xc7z020"].compile((np.ndarray[tuple[int], np.float32],
+                           np.ndarray[tuple[int], np.float32],
+                           np.float32),
+                          unroll=4, pipeline_ii=1, clock_period_ns=10.0)
+```
+
+`unroll` (`"auto"` default, `1` restores the current serial loop, or an integer),
+`pipeline_ii` (maps to `HLS_PIPELINE(II)`, default `1`) and `clock_period_ns` (the target
+clock period handed to the HLS compile -- `v++`'s clock-period setting, which the HLS
+scheduler uses when deciding whether a loop can meet `II` -- and to the bitstream TCL's
+`create_clock` constraint; `None` leaves the platform/board default). The options are
+validated when `compile` runs and are part of the specialization's identity (they change
+the generated source and its C name hash). On a call, the device looks for a compiled
+entry matching `(kernel, sig)`; if one exists it is used with its options (the latest
+`compile` for that signature wins when several were made with different options); if
+none exists the call compiles with the defaults and adds it to the pending set. There is
+no `@kernel(hls=...)` keyword and no `HlsOptions` object; a kernel stays
+backend-neutral.
 
 **Risk.** Unrolling increases area; the default cap (8) and the auto legality check keep
 the common case safe. A report of the chosen `U` is printed under `print_info` and
@@ -656,9 +666,9 @@ is a source line, and name the spelling that works instead.
   launch, a `zip` of streams with different lengths -- each refused or reported with both
   numbers.
 * A host gap in a body asked to fuse (A3): name the gap statement.
-* `@kernel(hls=...)` on a non-fpga backend: refuse at launch (or at decoration when
-  `default_device=` names a non-fpga backend); the message names the options and the
-  backend.
+* The `compile` options (`unroll`/`pipeline_ii`/`clock_period_ns`) on a non-fpga
+  selector: `compile` is fpga-only and refuses by name; an unknown option or a bad value
+  is a `ValueError` at the `compile` call.
 * Dialect contract version mismatch: name both versions.
 
 ---
@@ -686,7 +696,8 @@ is a source line, and name the spelling that works instead.
 ## 8. Milestones and order
 
 1. **A1 + A2** -- auto unroll with legality analysis, `HLS_UNROLL`, burst hints and wide
-   loads; `@kernel(hls=...)` options. No host or transport change.
+   loads; the `compile` options (`unroll`/`pipeline_ii`/`clock_period_ns`). No host or
+   transport change.
 2. **A4** -- `gnp` bindings and scratch reuse for the Zynq agent; deferred read-back
    wired for fpga. Removes the per-launch copy cost.
 3. **A3** -- two-phase DATAFLOW fusion for pure bodies, using internal streams where
@@ -972,31 +983,45 @@ the specializations to include. **The design is an explicit `PyKernel.compile` p
 deploy-on-call rule**:
 
 ```python
-k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float32],
-                          np.ndarray[tuple[int], np.float32], np.float32)
-k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float64],
-                          np.ndarray[tuple[int], np.float64], np.float32)
-# keyword form, as a call would pass them
-k["fpga:xc7z020"].compile(a=np.ndarray[tuple[int], np.float32],
-                          out=np.ndarray[tuple[int], np.float32], factor=np.float32)
+arg_types = (np.ndarray[tuple[int], np.float32],
+             np.ndarray[tuple[int], np.float32],
+             np.float32)
+k["fpga:xc7z020"].compile(arg_types)
+k["fpga:xc7z020"].compile((np.ndarray[tuple[int], np.float64],
+                           np.ndarray[tuple[int], np.float64],
+                           np.float32))
+# mapping form, by parameter name
+k["fpga:xc7z020"].compile({"a": np.ndarray[tuple[int], np.float32],
+                           "out": np.ndarray[tuple[int], np.float32],
+                           "factor": np.float32},
+                          unroll=4, pipeline_ii=1, clock_period_ns=10.0)
 # ... any number of specializations, on any kernels, for this device ...
 
 k["fpga:xc7z020"](a32, out32, np.float32(2.0))   # first call on the device
 ```
 
-**What `compile` does.** `k["fpga:..."].compile(*type_specs, **type_specs)` -- the
-device comes from the selector bracket, exactly as a call does (`k["fpga"]`,
-`k["fpga:0"]`, `k["fpga:<platform>"]`, a bare device name, or the kernel's default device
-when the bracket names none); there is no `device=` keyword. It builds the same
-specialization identity a call would (`sig` from the type specs, the `int=`/`float=`
-mapping, helper closure, receiver class, baked shared shapes, the `@kernel(hls=...)`
-options), runs the translator and `v++` for that one specialization (cache hit if the
-`.xo` already exists), and **registers it in the device's compiled set**. It never
-touches the board: no Vivado run, no flash. It returns a small handle (`c_name`, `.xo`
-path, signature) for introspection. The bare `k.compile(*type_specs)` is the same with
-the kernel's default device (the selector it would use for a bare call). Positional and
-keyword arguments bind the same way a call's do (defaults are filled the same way), so
-a kernel with a defaulted scalar can omit it here too.
+**What `compile` does.** `k["fpga:..."].compile(arg_types, *, unroll="auto",
+pipeline_ii=1, clock_period_ns=None)` -- the device comes from the selector bracket,
+exactly as a call does (`k["fpga"]`, `k["fpga:0"]`, `k["fpga:<platform>"]`, a bare device
+name, or the kernel's default device when the bracket names none); there is no
+`device=` keyword. `arg_types` is **one** argument holding every parameter's type: a
+tuple/list in declaration order, or a dict keyed by parameter name (missing names take
+the parameter's default; a defaulted scalar may be omitted). It builds the same
+specialization identity a call would (`sig` from `arg_types`, the `int=`/`float=`
+mapping, helper closure, receiver class, baked shared shapes, the compile options), runs
+the translator and `v++` for that one specialization (cache hit if the `.xo` already
+exists), and **registers it in the device's compiled set** under `(kernel, sig)`. It
+never touches the board: no Vivado run, no flash. It returns a small handle (`c_name`,
+`.xo` path, signature) for introspection. The bare `k.compile(arg_types)` is the same
+with the kernel's default device (the selector it would use for a bare call).
+
+**Options and the call path.** The options (`unroll`, `pipeline_ii`, `clock_period_ns`)
+are part of the specialization identity: they change the generated source and its C name
+hash, so `compile(arg_types)` and `compile(arg_types, unroll=4)` are two different
+specializations (two `.xo`, two IPs if both deployed). On a call, the device looks for a
+compiled entry matching `(kernel, sig)`; if one exists it is used with its options (the
+latest `compile` for that signature wins when several were made with different options);
+if none exists the call compiles with the defaults and adds it to the pending set.
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
@@ -1038,11 +1063,10 @@ an example value works too:
 
 A parameter whose type cannot be inferred from a type spec (a struct class, a vector
 type, a `local_array_per_group` shape taken from a parameter, an outer-scope value whose
-type is inferred from the runtime value) needs an example value for that parameter (or
-the whole call, in the `k.compile(*example_values)` form). The refusal names the
-parameter and the value spelling. `np.ndarray` without a dtype argument (the unsubscripted
-class) is refused with the spelling above; `np.ndarray[Any, Any]` is refused the same way
-because its dtype is untyped.
+type is inferred from the runtime value) needs an example value for that parameter inside
+`arg_types`. The refusal names the parameter and the value spelling. `np.ndarray` without
+a dtype argument (the unsubscripted class) is refused with the spelling above;
+`np.ndarray[Any, Any]` is refused the same way because its dtype is untyped.
 
 **State and edge cases.**
 
@@ -1090,7 +1114,7 @@ spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (sect
 
 ### E6. Export a compiled specialization (`handle.export`)
 
-Export hangs on the **compiled specialization handle** `k["fpga:..."].compile(*type_specs)`
+Export hangs on the **compiled specialization handle** `k["fpga:..."].compile(arg_types, ...)`
 returns, not on the bare `@kernel` object: a kernel object carries no types until a
 specialization is named, so there is nothing to export from it. The handle knows the
 `c_name`, the `.xo`, the signature and the device; exporting it writes everything needed
@@ -1098,8 +1122,9 @@ to take that specialization into the user's own Vitis/Vivado flow, so a traditio
 engineer can add constraints, ILA/VIO, IP or a custom block design:
 
 ```python
-h = k["fpga:xc7z020"].compile(np.ndarray[tuple[int], np.float32],
-                              np.ndarray[tuple[int], np.float32], np.float32)
+h = k["fpga:xc7z020"].compile((np.ndarray[tuple[int], np.float32],
+                               np.ndarray[tuple[int], np.float32],
+                               np.float32))
 h.export("exported/k_float32")
 ```
 
@@ -1139,9 +1164,10 @@ listed here and are not implemented until confirmed:
    work-item count for gid-style kernels (it is ignored today), and `@kernel(domain=...)`
    iterates the declared domain (today it runs once). Existing code that relied on either
    being a no-op changes behaviour; the alternative is to refuse both on fpga.
-2. **`@kernel(hls=HlsOptions(...))` (A1).** New optional keyword carrying `unroll`,
-   `pipeline_ii` and `clock_period_ns`; refused when the kernel is launched on a
-   non-fpga backend (at decoration when `default_device=` names one).
+2. **Compile options on `PyKernel.compile` (A1).** `compile(arg_types, *,
+   unroll="auto", pipeline_ii=1, clock_period_ns=None)`; the options are part of the
+   specialization identity, fpga-only, no `@kernel(hls=...)` keyword and no
+   `HlsOptions` object.
 3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
 4. **`handle.export(directory)` (E6).** New method on the handle
@@ -1149,8 +1175,10 @@ listed here and are not implemented until confirmed:
    to export), exporting that specialization's sources, dialect header, `kernel.cfg`,
    the `.xo`, the Vivado TCL and the device settings (`settings.json`).
 5. **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** New method
-   `k["fpga:..."].compile(*type_specs)` (the device comes from the selector bracket, as
-   on a call; a bare `k.compile(...)` uses the kernel's default device) registers a
+   `k["fpga:..."].compile(arg_types, *, unroll=..., pipeline_ii=..., clock_period_ns=...)`
+   (the device comes from the selector bracket, as on a call; a bare `k.compile(...)`
+   uses the kernel's default device; `arg_types` is one tuple/list/dict of every
+   parameter's type) registers a
    specialization in the device's compiled set; any fpga call on that device then
    deploys all compiled-but-not-deployed specializations (plus the called one, compiled
    if needed) in one Vivado run. The user-facing details to confirm: the type-spec
