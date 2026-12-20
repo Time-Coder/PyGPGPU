@@ -732,3 +732,271 @@ transport is not also the first user of the macros.
   (`tests/test_gnp_transfers.py` is the existing pin).
 * **Dialect contract versioning**: once a third toolchain (Quartus) is implemented, the
   version macro becomes a hard ABI check; until then it is a two-toolchain check.
+
+---
+
+## 10. Track D -- correctness and ABI fixes (prerequisites)
+
+A pass over the generated source with a host C++ compiler (`clang++ -std=c++14
+-fsyntax-only`) found that several shapes the translator already accepts do **not compile
+as plain C++** on the fpga backend, and the Zynq host/bitstream side has a few gaps that
+would only surface on a board. None of these is a new feature; they are prerequisites for
+A/B/C to be meaningful on hardware. Each fix keeps the user-facing spelling unchanged
+unless noted in section 12.
+
+### D1. HLS C++ type spellings
+
+The translator's internal scalar names are OpenCL's (`uchar`, `ushort`, `uint`, `ulong`,
+`long`). Because `_opencl_syntax` includes `fpga`, `render._device_type` emits them
+verbatim, and plain C++ rejects `uchar`/`uint` in signatures, locals, casts and structure
+fields (verified: a `uint8` kernel and a ctypes struct with a `uint32` member both fail).
+HLS C++ is C++14: the fix maps the internal names the way CUDA does
+(`uchar`→`unsigned char`, `ushort`→`unsigned short`, `uint`→`unsigned int`,
+`long`→`long long`, `ulong`→`unsigned long long`) in `_device_type`,
+`structs/layout._backend_type_name` and `field_type`'s bool spelling, driven by
+`_hls_syntax` rather than `_opencl_syntax`. `half`/`float16` is refused by name on fpga
+(there is no `half` type in the dialect; the user converts to `float32`), matching CUDA.
+
+### D2. The work-loop bound for every domain spelling
+
+`hls_render._hls_loop_bound` reads `work_size_dims` and calls `_shape_var`/`_tail_var`,
+which only exist for shape parameters. Verified failures: `range(n)` emits `_n_tail0`,
+`range(8)` emits `__shape8`, `np.ndindex(2, 3)` emits `__shape3 * __shape2`, and
+`@kernel(domain="a")` emits a loop of `1` (so the body runs once instead of over the
+domain). A bracket on a gid-style body is ignored for the same reason.
+
+**Fix.** Every fpga top takes one trailing hidden scalar `int _hls_count`, and the loop is
+`for (int _wi = 0; _wi < _hls_count; ++_wi)`. The launch sets it to the product of
+`plan.loop_extents` (already computed in `_phase3`, covering `range(...)`, literals,
+`enumerate([...])`, `ndindex`, element loops and `domain=`), or to the bracket's total
+work-item count when a bracket is given (the existing coverage rule applies: a bracket
+smaller than the magic loop's domain is refused). This removes every
+`_shape_var`/`_tail_var` use from the HLS renderer and makes `get_global_id(0)`/`domain=`
+actually iterate. The extra scalar costs one AXI-Lite register. The bracket becoming
+meaningful on fpga is a behaviour change (section 12).
+
+### D3. Kernel-body `return` claim
+
+`returns._visit_kernel_return_inner` emits
+`atomic_cmpxchg((volatile __global int*)(&_ret_claim[0]), 0, 1) == 0` under
+`_opencl_syntax` (verified: `__global` and `atomic_cmpxchg` are undeclared). The HLS work
+loop is serial, so the claim is a plain check-and-set:
+`if (_ret_claim[0] == 0) { _ret_claim[0] = 1; _ret_site[0] = ...; _ret0[0] = ...; }`. The
+host-side return machinery, slots and site table are unchanged. `raise`/`assert` already
+emit plain slot stores and stay as they are; the stop flag's checkpoint reads are plain
+loads.
+
+### D4. OpenCL-only builtins leaking into HLS
+
+With `_opencl_syntax` true for fpga, the translator routes `clamp`, `select`, `mix`,
+`saturate`, `mad`, `smoothstep`, `rsqrt`, `exp2`, `abs_diff`, `hadd`, `rhadd`, `mul24`,
+`mad24`, `dot`, `cross`, `normalize`, `length`, `distance`, `any`, `all`, the vector
+relations, vector math and `np.clip`/`np.minimum`/`np.maximum` through OpenCL's native
+functions (verified: `clamp(a[i], 0.0f, 1.0f)` is undeclared). **Fix:** `fpga` leaves
+`_opencl_syntax` (which stays OpenCL C + MSL); the HLS path takes the existing CUDA-style
+lowerings -- plain C++ expressions for the scalar forms (`select` as the ternary,
+`clamp` as `min`/`max`, `mix`/`smoothstep` as arithmetic) and the generated
+`pygpgpu_*` device helpers for the vector forms (`vector_helpers.py`), which are ordinary
+C++ functions. `_hls_syntax` is the flag that selects the C++ spellings where the two
+differ (D1, D3, D8). The dialect header adds `#include <cmath>` and pulls the math names
+into scope for the fixed headers (`complex.h`, `quat.h`, `random.h` call `sqrt`, `log`,
+`cos`, `exp` unqualified).
+
+### D5. Vector types in the dialect header
+
+C++ has no `float4`; generated code declares `float4*` parameters and calls
+`make_float4(...)`, `make_float2(...)` for swizzles and the `pygpgpu_*` helpers for
+arithmetic (verified: `float4` is undeclared). The dialect header defines the vector
+types the translator uses (`float2/3/4`, `int2/3/4`, `uint2/3/4`, `double2/3/4`) as small
+structs with the `.x/.y/.z/.w` members and the `make_<type>(...)` constructors; on Vitis
+these can be `hls::vector<T, N>` wrappers or plain structs (plain structs keep the field
+names the swizzle emitter reads; a `DATA_PACK` pragma or a bit-accurate width is a
+toolchain detail). The `(float4)(...)` compound-literal spelling is never emitted for
+fpga because `_opencl_syntax` no longer includes it.
+
+### D6. Complex, quaternion and random values
+
+Arrays of `c64`/`c128` and quaternion structs travel as pointers to the fixed-header
+structs and compile once D1/D4 land (`#include <cmath>` from the dialect header). A
+complex or quaternion **scalar** parameter travels by value (`c64 value`), which Vitis
+HLS does not accept as an `s_axilite` top parameter: the first milestone refuses it by
+name ("pass a one-element array instead"), the same answer the fixed-point scalar width
+limit gives. `print()` on fpga moves from a refusal to a record buffer (D12).
+
+### D7. Static conformance harness
+
+The existing codegen test compiles one `vecadd` source. Replace it with a table-driven
+harness (`tests/test_fpga_backend/test_fpga_cpp_conformance.py`) that generates one kernel
+for every supported shape -- each scalar width and signedness, integer wrap stores,
+vectors and swizzles, a struct with scalar/vector/array members, complex and random
+bodies, kernel returns, `raise`/`assert`, every builtin family from D4, multi-pass bodies,
+and every domain spelling from D2 -- and compiles each with `clang++` or `g++`
+(`-std=c++14 -fsyntax-only -Werror -Wno-unknown-pragmas`) against the Vitis dialect header
+plus small stub headers for `ap_fixed.h`/`hls_stream.h` when those tracks land. No Vitis,
+no license and no board are needed; CI runs it on GPU-less runners.
+
+### D8. Narrow integer stores
+
+`store_wrap._wrap_for_store` picks the `fmod`/`trunc` wrap only under `_metal_syntax` or
+`_opencl_syntax`; for plain C++ it relies on the C cast, which is undefined for a float
+outside the destination's range. Under `_hls_syntax` use the defined form: convert the
+float through `trunc` to `long long` (or `unsigned long long`) and cast that to the
+narrow destination, which performs numpy's modulo for every value; the dialect header
+includes `<cmath>` for `trunc`.
+
+### D9. Structure fields and `DATA_PACK`
+
+`structs/layout.py` maps member types with `_backend_type_name` (D1) and the bool field
+spelling; a structure passed by pointer to a top function gets `HLS_DATA_PACK(<name>)`
+from the dialect header so Vitis packs its members into the AXI word width instead of
+padding each member to 32 bits. The host layout already matches the packed dtype.
+
+### D10. Zynq transport correctness
+
+* **Launch serialization.** `Runtime.launch` uses the single agent connection and the
+  board's one DDR scratch region without holding a lock; two threads calling the same
+  device interleave registers and buffers. `Runtime.launch` and `program` take the
+  device's `_lock` (and `connect`/`disconnect` take it while swapping the client).
+* **Kernel identity.** A kernel's C name hashes its signature, not its body, so editing a
+  body keeps the name while the `.xo` content changes. `Runtime.launch` checks
+  `kernel_name in client.kernels()` and would keep running the old bitstream. The agent's
+  `hello` reports a digest per kernel (from the map JSON, which records the `.xo` digest
+  and the build marker), and the host redeploys when the digest differs.
+* **64-bit scalar parameters.** `Board.run` writes one 32-bit word per scalar, but a
+  64-bit `long`/`double` occupies two `control` registers. The descriptor already carries
+  `bits`; the agent writes `ceil(bits / 32)` consecutive words (low first), and the
+  register-map parser merges a 64-bit scalar's two entries into one parameter slot.
+* **Large payloads.** `ZynqClient.launch` joins every array into one `bytes` object
+  (doubling memory) and `protocol.MAX_PAYLOAD_BYTES` caps a launch at 1 GiB. The client
+  streams the header then each array's memoryview in 8 MiB blocks; the agent writes each
+  block to DDR as it arrives; read-back streams the same way. A transfer that fails
+  mid-way reports the array and offset instead of dropping the connection.
+* **Bitstream cache key.** `_cached_build` keys on the `.xo` digest, part and board part
+  only; a custom `build_tcl` edit reuses the old bitstream. Include the TCL file's digest
+  (and the Vivado version) in the marker.
+* **Compiler cache key.** `HlsCompiler._digest` uses the platform's basename; include the
+  full platform path, the `v++` version (queried once) and the dialect header (already
+  folded in).
+
+### D11. Bitstream TCL wiring
+
+`build_bitstream.tcl` connects `ps/M_AXI_GP0` directly to two slaves
+(`s_axi_control`, `s_axi_control_r`) and every `m_axi_*` master directly to `S_AXI_HP0`;
+a block design cannot connect one master to two slaves or several masters to one slave
+without an interconnect, so `validate_bd_design` rejects it for any kernel with more than
+one pointer argument (which is almost every kernel). The template adds an
+`axi_interconnect` for the control slaves and an `axi_interconnect`/`smartconnect` for the
+`m_axi` masters to `S_AXI_HP0`, and the build prints/validates the address map for every
+`m_axi` port.
+
+### D12. Post-compile ABI check and `print()`
+
+* **ABI check.** After `v++` produces the `.xo`, read its `component.xml`/`hw.h` and
+  verify the AXI-Lite bundle names and register counts against the generated signature
+  (one `control` bundle with `ap_ctrl` + scalars, one `control_r` with the pointer base
+  addresses, one `m_axi` port per pointer). A mismatch fails on the host with the actual
+  port names rather than on the board with a wrong register write. This is also what
+  confirms the two-bundle layout on a real Vitis version.
+* **`print()`.** Implement it on fpga the way Metal does (`print_metal._emit_print_records`):
+  the kernel writes `(global_id, values...)` records into `_print_buf` with `_print_head`
+  and `_print_stride`, all ordinary `m_axi` buffers drained on the host after the launch
+  through `metal.oop.printout.render_records`. No device printf and no XRT requirement.
+* **Read-back flags.** `HlsCompiler.argument_layout` marks every parameter `Readed |
+  Writed`, so read-only inputs are copied back over TCP after every launch. The
+  translator's `atomic_targets` set already names every written array (a store into an
+  element records it); the fpga compile step sets `kernel_flags = Readed` for parameters
+  not in that set and keeps the bidirectional default for the written ones and the
+  return/exception slots.
+
+---
+
+## 11. Track E -- transports, deployment and host-side simulation
+
+These are larger gaps the three tracks do not close by themselves.
+
+### E1. XRT transport for array kernels (Alveo)
+
+`Kind.XRT` is a placeholder, so an Alveo platform cannot run at all. Implement it for the
+array model first: `v++ --link` the `.xo` into an `.xclbin` (with the platform's
+connectivity/vivado flags), program the card through the Xilinx XRT OpenCL platform
+already discovered by `_opencl_xilinx_platforms`, bind buffers and scalars through XRT's
+kernel argument API, run and read back. `default_kind_for` gains the Alveo part prefixes
+(`xcu*`, `xcau*` -> `XRT`; Versal platforms are classified by their platform name until a
+Versal agent template exists) and a platform-based device chooses by platform metadata
+rather than by part alone. Streaming on XRT (C2) builds on the same kind.
+
+### E2. JTAG bridge for PL-only parts (`xc7a200t`)
+
+A pure PL part has no processor to run the Linux agent, so its default kind is
+`JTAG_BRIDGE` and `connect()` currently refuses. Implement it with a PL-only bitstream
+template: `jtag_axi` master + AXI interconnect + the HLS IP + AXI BRAM (or an external DDR
+if the board has one) for the arrays, and an `xsdb`/hw_server driver on the host that
+writes/reads the BRAM and the AXI-Lite registers, starts the kernel and polls `ap_done`.
+The kernel side does not change (`m_axi` + `s_axilite`); only the packaging TCL and the
+transport class are new. The `connect()` target spelling for JTAG (a cable/server address
+instead of an IP host) is a usage decision (section 12).
+
+### E3. Multi-kernel bitstreams
+
+Today every kernel gets its own Vivado build and flash, and switching between two kernels
+rebuilds and reflashes. A bitstream can hold several HLS IPs behind one interconnect and
+one `jtag_axi`/PS master: build once with every kernel in the set, then select the IP by
+base address. `device.deploy(kernels=[k1, k2])` (or accumulating the kernels used so far)
+and the TCL's multi-IP variant are the shape; the agent's register map grows a kernel ->
+base map. This is the difference between a usable iteration loop and a Vivado run per
+kernel change.
+
+### E4. Board metadata and automatic `board_part`
+
+`build_bitstream.tcl` takes `board_part` from `connect()`; a platform `.xpfm` usually
+carries the board identity, so `platform_board_part(xpfm)` reads it and `connect()` uses
+it when the caller did not pass one, failing with the expected spelling if the platform
+has none.
+
+### E5. Host-side simulation of the generated HLS C++ (`csim`)
+
+Once D1-D8 land, the generated source is valid C++14 for plain kernels. A tiny C wrapper
+that calls the top function with the caller's buffers, compiled with the host compiler
+into a shared library and loaded through ctypes, runs the *generated* kernel on the CPU
+without Vitis, a license or a board. This is a functional check of the translator and
+emitter (and a fast oracle for fixed-point/stream tests) -- not a timing model. The
+spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (section 12).
+
+### E6. Export to a Vivado project
+
+A helper that writes the generated HLS C++ source(s), the dialect header, the build TCL
+and a `README` into a directory, so a traditional engineer can take the kernel into their
+own Vivado project and add constraints/ILA/IP. No runtime behaviour changes; it is the
+"take over from here" exit for freedom-oriented users.
+
+### E7. Optional agent authentication
+
+The agent binds `0.0.0.0` and accepts unauthenticated TCP; an optional shared token
+(`connect(..., token=...)`, agent `--token`/environment) checked on every request closes
+the obvious lab-network gap without changing the default single-machine flow.
+
+---
+
+## 12. Usage-affecting decisions awaiting confirmation
+
+The following change what a user writes or what an existing spelling means; they are
+listed here and are not implemented until confirmed:
+
+1. **Bracket and `domain=` on fpga (D2).** A bracket `k[(blocks, threads)]` becomes the
+   work-item count for gid-style kernels (it is ignored today), and `@kernel(domain=...)`
+   iterates the declared domain (today it runs once). Existing code that relied on either
+   being a no-op changes behaviour; the alternative is to refuse both on fpga.
+2. **`@kernel(hls=HlsOptions(...))` (A1).** New optional keyword carrying `unroll`,
+   `pipeline_ii` and `clock_period_ns`; refused on non-fpga backends.
+3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
+   through the record buffer; no new syntax.
+4. **`Device.export(dir)` (E6).** New method.
+5. **Multi-kernel bitstream (E3).** `deploy(kernels=[...])` or automatic accumulation of
+   the kernels seen so far; changes how many Vivado runs a session pays for.
+6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
+   `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
+7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
+   platforms instead of the current `LINUX_AGENT` fallback.
+8. **Host-side simulation spelling (E5).** `k["fpga:sim"]` as a backend selector or a
+   separate `pygpgpu.fpga.simulate(k, ...)` helper.
+9. **Agent token (E7).** Optional `connect(..., token=...)` and agent `--token`.
