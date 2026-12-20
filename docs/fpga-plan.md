@@ -1103,14 +1103,40 @@ carries the board identity, so `platform_board_part(xpfm)` reads it and `connect
 it when the caller did not pass one, failing with the expected spelling if the platform
 has none.
 
-### E5. Host-side simulation of the generated HLS C++ (`csim`)
+### E5. Host-side simulation of the generated HLS C++ (`k["fpga:sim"]`)
 
 Once D1-D8 land, the generated source is valid C++14 for plain kernels. A tiny C wrapper
 that calls the top function with the caller's buffers, compiled with the host compiler
 into a shared library and loaded through ctypes, runs the *generated* kernel on the CPU
 without Vitis, a license or a board. This is a functional check of the translator and
-emitter (and a fast oracle for fixed-point/stream tests) -- not a timing model. The
-spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (section 12).
+emitter (and a fast oracle for fixed-point/stream tests) -- not a timing model.
+
+**Spelling: `k["fpga:sim"]`**, a pseudo-device of the fpga backend selected the same way
+as any device (`k["fpga:sim"]`, `k["fpga:sim"].launch(...)`, `k["fpga:sim"].compile(...)`,
+`get_device("fpga:sim")`); `sim` is reserved and never appears in `list_devices()`
+(which lists the real toolchain platforms/parts). It behaves like the other fpga
+selectors:
+
+* `k["fpga:sim"].compile(arg_types, *, unroll=..., pipeline_ii=..., clock_period_ns=...)`
+  translates the specialization and builds the host shared library (cached under
+  `__fpgacache__/pykernels/__fpgacache__/sim/` keyed by the source digest and host
+  compiler version) -- no `v++`, no `.xo`;
+* `k["fpga:sim"](args)` runs the generated kernel through ctypes on the caller's buffers,
+  with the same scalar/array packing the device path uses (host-endian types, the
+  vector/struct layouts the generated source declares); `launch()` returns a settled
+  `Future` like the other fpga forms;
+* the compile options have the same meaning as on the device (they shape the generated
+  source, so `unroll`/`pipeline_ii` are exercised by the simulation), while
+  `clock_period_ns` is accepted and ignored (no timing model);
+* `sim` never deploys, never touches a board and does not participate in the device's
+  compiled/deployed bitstream sets;
+* a kernel whose generated source needs a Vitis-only feature (fixed-point `ap_fixed`
+  without a host stub, `hls::stream` without a host stub) refuses on `sim` by name until
+  the host stubs for that track land (D7's stub headers are the starting point).
+
+`get_device("fpga:sim")` returns a device object whose `current_toolchain` is the
+default toolchain and whose `name` is `sim`; it is excluded from `fpga_platforms()` and
+`fpga_device_names()`.
 
 ### E6. Export a compiled specialization (`handle.export`)
 
@@ -1190,6 +1216,9 @@ listed here and are not implemented until confirmed:
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
    platforms instead of the current `LINUX_AGENT` fallback.
-8. **Host-side simulation spelling (E5).** `k["fpga:sim"]` as a backend selector or a
-   separate `pygpgpu.fpga.simulate(k, ...)` helper.
+8. **Host-side simulation spelling (E5) -- confirmed: `k["fpga:sim"]`.** A reserved
+   pseudo-device of the fpga backend (`k["fpga:sim"]`, `.launch()`, `.compile()`,
+   `get_device("fpga:sim")`), excluded from `list_devices()`/`fpga_platforms()`; runs the
+   generated C++ through a host-compiled shared library, no Vitis/license/board; options
+   apply except `clock_period_ns` (ignored).
 9. **Agent token (E7).** Optional `connect(..., token=...)` and agent `--token`.
