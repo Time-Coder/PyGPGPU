@@ -964,21 +964,24 @@ the specializations to include. **The design is an explicit `PyKernel.compile` p
 deploy-on-call rule**:
 
 ```python
-k.compile(Array(np.float32), Array(np.float32), np.float32, device="fpga:xc7z020")
-k.compile(Array(np.float64), Array(np.float64), np.float32, device="fpga:xc7z020")
+k["fpga:xc7z020"].compile(Array(np.float32), Array(np.float32), np.float32)
+k["fpga:xc7z020"].compile(Array(np.float64), Array(np.float64), np.float32)
 # ... any number of specializations, on any kernels, for this device ...
 
 k["fpga:xc7z020"](a32, out32, np.float32(2.0))   # first call on the device
 ```
 
-**What `compile` does.** `k.compile(*type_specs, device=...)` (also available on the
-bracket form `k["fpga:..."].compile(...)`) resolves the device, builds the same
-specialization identity a call would (`sig` from the type specs, the `int=`/`float=`
-mapping, helper closure, receiver class, baked shared shapes, the `@kernel(hls=...)`
-options), runs the translator and `v++` for that one specialization (cache hit if the
-`.xo` already exists), and **registers it in the device's compiled set**. It never
-touches the board: no Vivado run, no flash. It returns a small handle (`c_name`, `.xo`
-path, signature) for introspection.
+**What `compile` does.** `k["fpga:..."].compile(*type_specs)` -- the device comes from
+the selector bracket, exactly as a call does (`k["fpga"]`, `k["fpga:0"]`,
+`k["fpga:<platform>"]`, a bare device name, or the kernel's default device when the
+bracket names none); there is no `device=` keyword. It builds the same specialization
+identity a call would (`sig` from the type specs, the `int=`/`float=` mapping, helper
+closure, receiver class, baked shared shapes, the `@kernel(hls=...)` options), runs the
+translator and `v++` for that one specialization (cache hit if the `.xo` already exists),
+and **registers it in the device's compiled set**. It never touches the board: no Vivado
+run, no flash. It returns a small handle (`c_name`, `.xo` path, signature) for
+introspection. The bare `k.compile(*type_specs)` is the same with the kernel's default
+device (the selector it would use for a bare call).
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
@@ -1064,9 +1067,11 @@ spelling (a selector like `k["fpga:sim"]` or a helper) is a usage decision (sect
 
 ### E6. Export a kernel and its build inputs (`PyKernel.export`)
 
-`k.export(directory)` on a `@kernel` object writes everything needed to take the kernel
-into the user's own Vitis/Vivado flow, so a traditional engineer can add constraints,
-ILA/VIO, IP or a custom block design:
+`k["fpga:..."].export(directory)` on a `@kernel` object (the device comes from the
+selector bracket, as with `compile`; a bare `k.export(directory)` uses the kernel's last
+or default device) writes everything needed to take the kernel into the user's own
+Vitis/Vivado flow, so a traditional engineer can add constraints, ILA/VIO, IP or a custom
+block design:
 
 * the generated HLS C++ source(s) the kernel's definition lives in (helpers included)
   and the dialect header `include/<toolchain>/hls_dialect.h`;
@@ -1081,8 +1086,7 @@ ILA/VIO, IP or a custom block design:
 * a short `README` with the commands (`v++ --compile --mode hls --config kernel.cfg`,
   `vivado -mode batch -source build_bitstream.tcl ...`).
 
-The method is fpga-only: another backend refuses it by name. The device is the one the
-kernel last compiled for; `device="fpga:..."` selects another. `export` is read-only for
+The method is fpga-only: another backend refuses it by name. `export` is read-only for
 the runtime (no board, no flashing) and returns the directory written. This is the
 "take over from here" exit for freedom-oriented users; it adds no runtime behaviour.
 
@@ -1107,18 +1111,19 @@ listed here and are not implemented until confirmed:
    `pipeline_ii` and `clock_period_ns`; refused on non-fpga backends.
 3. **`print()` on fpga (D12).** Moves from a translation refusal to working output
    through the record buffer; no new syntax.
-4. **`PyKernel.export(directory, device=None)` (E6).** New method on the kernel object
-   (fpga only), exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado
-   TCL and the device settings (`settings.json`).
+4. **`k["fpga:..."].export(directory)` (E6).** New method on the kernel object's bracket
+   form (fpga only; a bare `k.export(directory)` uses the kernel's last/default device),
+   exporting sources, dialect header, `kernel.cfg`, the `.xo`, the Vivado TCL and the
+   device settings (`settings.json`).
 5. **Multi-kernel bitstream (E3): `PyKernel.compile` and deploy-on-call.** New method
-   `k.compile(*type_specs, device=...)` (also on the bracket form) registers a
+   `k["fpga:..."].compile(*type_specs)` (the device comes from the selector bracket, as
+   on a call; a bare `k.compile(...)` uses the kernel's default device) registers a
    specialization in the device's compiled set; any fpga call on that device then
    deploys all compiled-but-not-deployed specializations (plus the called one, compiled
    if needed) in one Vivado run. The user-facing details to confirm: the type-spec
-   spelling (`Array(dtype)` descriptor vs example values, or both), `device=` as a
-   keyword, and the read-only `device.compiled`/`device.deployed` plus
-   `device.deploy_pending()`/`device.forget(name)` helpers. Changes how many Vivado runs
-   a session pays for; see E3.
+   spelling (`Array(dtype)` descriptor vs example values, or both) and the read-only
+   `device.compiled`/`device.deployed` plus `device.deploy_pending()`/`device.forget(name)`
+   helpers. Changes how many Vivado runs a session pays for; see E3.
 6. **JTAG `connect()` spelling (E2).** What `address` is for a JTAG target (for example
    `localhost:3121`, `xsdb`/`hw_server` URL, or an empty address for the local cable).
 7. **Alveo default kind (E1).** Platform/part classification picks `Kind.XRT` for Alveo
