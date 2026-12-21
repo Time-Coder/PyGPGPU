@@ -1025,8 +1025,9 @@ tuple/list in declaration order, or a dict keyed by parameter name (missing name
 the parameter's default; a defaulted scalar may be omitted). It builds the same
 specialization identity a call would (`sig` from `arg_types`, the `int=`/`float=`
 mapping, helper closure, receiver class, baked shared shapes, the compile options), runs
-the translator and `v++` for that one specialization (cache hit if the `.xo` already
-exists), and **registers it in the device's compiled set** under `(kernel, sig)`. It
+the translator and `v++` for that one specialization -- one invocation with
+`syn.top=<that specialization's top>` (cache hit if its `.xo` already exists) -- and
+**registers it in the device's compiled set** under `(kernel, sig)`. It
 never touches the board: no Vivado run, no flash. It returns a small handle (`c_name`,
 `.xo` path, signature) for introspection. The bare `k.compile(arg_types)` is the same
 with the kernel's default device (the selector it would use for a bare call).
@@ -1038,6 +1039,24 @@ specializations (two `.xo`, two IPs if both deployed). On a call, the device loo
 compiled entry matching `(kernel, sig)`; if one exists it is used with its options (the
 latest `compile` for that signature wins when several were made with different options);
 if none exists the call compiles with the defaults and adds it to the pending set.
+
+**The synthesis unit is the top function, not the file (confirmed against Vitis 2026.2).**
+A module's generated source holds every specialization of every kernel in that module, so
+per-kernel options cannot be "compiler flags for the file". They do not need to be: `v++`
+takes `syn.file=<source>` and `syn.top=<one top function>` in `kernel.cfg`, and `[hls]`
+options such as `clock=<ns>` are read per invocation for that one top. Two tops in one
+source therefore give two independent invocations with the same `syn.file` and different
+`syn.top`, two `.xo` artifacts, and two IPs. The compiler wrapper is keyed accordingly:
+`HlsCompiler.config_text(top)` / `artifact_path(top)` / `compile(top)` take the top
+function, the digest folds the top name in as well as the source bytes, platform, dialect
+header and `v++` version, and the artifact is named `<source>.<top>.<digest>.xo` (the work
+directory also holds `impl/ip/<vendor>_com_hls_<top>_<ver>.zip`, so the `<top>.zip` is
+picked explicitly). `Program.artifact_for(name)` synthesizes and caches per top, and a
+multi-pass body's per-pass read-back flags follow the pass's own written set. The only
+bitstream-level coupling is `clock_period_ns`: each `.xo` is synthesized at its own period
+(and its OOC XDC records it), but the Vivado block design runs every IP from one PS fabric
+clock, so when the E3 deploy set contains several tops with different periods the build
+must take the tightest period (or refuse the conflict) -- a rule to settle when E3 lands.
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,

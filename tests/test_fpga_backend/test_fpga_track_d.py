@@ -278,3 +278,31 @@ def test_program_passes_written_names_to_argument_layout(tmp_path) -> None:
     layout = program["k"].args
     assert layout["a"].kernel_flags == KernelFlags.Readed
     assert layout["out"].kernel_flags == (KernelFlags.Readed | KernelFlags.Writed)
+
+
+def test_program_synthesizes_each_top_separately_and_uses_its_own_written_set(tmp_path) -> None:
+    """A multi-pass body renders one top per pass; each pass's layout follows its own writes."""
+    from pygpgpu.constants import KernelFlags
+    from pygpgpu.fpga.oop.devices import Device
+    from pygpgpu.fpga.oop.program import Program
+
+    source = tmp_path / "two.cpp"
+    source.write_text(
+        'HLS_KERNEL_TOP(k_p0)(float* a, float* out, int _hls_count) {}\n'
+        'HLS_KERNEL_TOP(k_p1)(float* a, float* out, int _hls_count) {}\n',
+        encoding="utf-8")
+    device = Device("fake_platform", "/tmp/fake.xpfm", "/tmp/vitis")
+    program = Program(str(source), device)
+    program.set_written_names({"out"}, by_kernel={"k_p0": {"a"}, "k_p1": {"out"}})
+    compiled: List[str] = []
+    program._compiler.compile = lambda top=None: compiled.append(top or "") or f"/x/{top}.xo"
+    assert program.artifact_for("k_p0") == "/x/k_p0.xo"
+    assert program.artifact_for("k_p1") == "/x/k_p1.xo"
+    assert compiled == ["k_p0", "k_p1"]
+    # A second request for the same top is served from the program's cache.
+    assert program.artifact_for("k_p0") == "/x/k_p0.xo"
+    assert compiled == ["k_p0", "k_p1"]
+    assert program["k_p0"].args["a"].kernel_flags == (KernelFlags.Readed | KernelFlags.Writed)
+    assert program["k_p0"].args["out"].kernel_flags == KernelFlags.Readed
+    assert program["k_p1"].args["a"].kernel_flags == KernelFlags.Readed
+    assert program["k_p1"].args["out"].kernel_flags == (KernelFlags.Readed | KernelFlags.Writed)

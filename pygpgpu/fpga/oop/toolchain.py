@@ -235,7 +235,7 @@ class HlsCompiler:
         _VPP_VERSIONS[vpp] = version
         return version
 
-    def _digest(self) -> str:
+    def _digest(self, top: Optional[str] = None) -> str:
         with open(self._source_path, "rb") as handle:
             body: bytes = handle.read()
         # The FULL platform path is hashed, not just its basename: two platforms with
@@ -254,8 +254,13 @@ class HlsCompiler:
         except OSError:
             header = b""
         tool_version: str = self._vpp_version()
+        # The TOP FUNCTION is the synthesis unit, not the file: one generated source
+        # holds every specialization of its module, and `syn.top` picks the one this
+        # invocation synthesizes. Its name is therefore part of the artifact's identity.
+        chosen_top: str = top or self.top_name()
         return hashlib.md5(body + target.encode("utf-8") + header
-                           + tool_version.encode("utf-8")).hexdigest()[:16]
+                           + tool_version.encode("utf-8")
+                           + chosen_top.encode("utf-8")).hexdigest()[:16]
 
     def _artifact_directory(self) -> str:
         """The toolchain's artifact folder: ``<pykernels>/__fpgacache__/<toolchain>/``.
@@ -276,22 +281,25 @@ class HlsCompiler:
             base = source_directory
         return os.path.join(base, "__fpgacache__", self._toolchain.value)
 
-    def artifact_path(self) -> str:
-        """Where the `.xo` lives: in the toolchain's artifact folder, named by source and digest."""
+    def artifact_path(self, top: Optional[str] = None) -> str:
+        """Where the `.xo` lives: in the toolchain's artifact folder, one per top function."""
         directory: str = self._artifact_directory()
         stem: str = os.path.splitext(os.path.basename(self._source_path))[0]
-        return os.path.join(directory, f"{stem}.{self._digest()}.xo")
+        chosen_top: str = top or self.top_name()
+        label: str = f"{stem}.{chosen_top}" if chosen_top else stem
+        return os.path.join(directory, f"{label}.{self._digest(chosen_top)}.xo")
 
-    def config_text(self) -> str:
+    def config_text(self, top: Optional[str] = None) -> str:
         """The v++ HLS config file: the platform (or part), the source, the top function."""
         target: str = (f"platform={self._device.platform_path}"
                        if self._device.platform_path
                        else f"part={self._device.part or self._device.name}")
+        chosen_top: str = top or self.top_name()
         lines: List[str] = [
             target,
             "[hls]",
             f"syn.file={self._source_path}",
-            f"syn.top={self.top_name()}",
+            f"syn.top={chosen_top}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -302,14 +310,15 @@ class HlsCompiler:
         the source). After a fresh synthesis the `.xo`'s ports are checked against the
         generated signature (see `abi_check.check_artifact`).
         """
-        artifact: str = self.artifact_path()
+        chosen_top: str = top or self.top_name()
+        artifact: str = self.artifact_path(chosen_top)
         if os.path.isfile(artifact):
             return artifact
         work_dir: str = tempfile.mkdtemp(prefix="pygpgpu-fpga-")
         try:
             config_path: str = os.path.join(work_dir, "kernel.cfg")
             with open(config_path, "w", encoding="utf-8") as handle:
-                handle.write(self.config_text())
+                handle.write(self.config_text(chosen_top))
             command: List[str] = self._vpp_command(work_dir)
             env: Dict[str, str] = self._environment()
             from ...utils import initial_print_info
@@ -330,12 +339,11 @@ class HlsCompiler:
                 raise HlsCompileError(
                     f"Vitis HLS refused {self._source_path} for "
                     f"'{self._device.name}':\n{output[-4000:]}")
-            produced: Optional[str] = self._find_artifact(work_dir)
+            produced: Optional[str] = self._find_artifact(work_dir, chosen_top)
             if produced is None:
                 raise HlsCompileError(
                     f"Vitis HLS reported success for {self._source_path} but produced no "
                     f".xo or .zip under {work_dir}")
-            chosen_top: str = top or self.top_name()
             params: List[Tuple[str, str]] = self._parse_signature(chosen_top)
             pointer_count: int = sum(1 for _name, decl in params if "*" in decl)
             scalar_count: int = len(params) - pointer_count
@@ -351,18 +359,27 @@ class HlsCompiler:
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-    def _find_artifact(self, work_dir: str) -> Optional[str]:
+    def _find_artifact(self, work_dir: str, top: str = "") -> Optional[str]:
         """The artifact Vitis HLS wrote somewhere under the work directory.
 
         `v++ --compile --mode hls` writes the synthesized IP as a `.zip` (`<top>.zip`);
         a driver that writes the kernel object directly leaves a `.xo`. Either counts as
-        the compiled design.
+        the compiled design. The work directory also holds the synthesis project's own
+        `impl/ip/<vendor>_com_hls_<top>_<ver>.zip`, so a file named after the top function
+        wins over the first archive found.
         """
+        found: List[str] = []
         for root, _dirs, names in os.walk(work_dir):
             for name in names:
                 if name.endswith(".xo") or name.endswith(".zip"):
-                    return os.path.join(root, name)
-        return None
+                    found.append(os.path.join(root, name))
+        if not found:
+            return None
+        if top:
+            for path in found:
+                if os.path.basename(path) in (f"{top}.xo", f"{top}.zip"):
+                    return path
+        return found[0]
 
     def _vpp_command(self, work_dir: str) -> List[str]:
         vpp: str = os.path.join(self._device.vitis_root, "bin",

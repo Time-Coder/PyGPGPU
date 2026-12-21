@@ -31,11 +31,16 @@ class Program:
     """
 
     def __init__(self, source_path:str, device:"Device",
-                 written_names:Optional[Set[str]]=None)->None:
+                 written_names:Optional[Set[str]]=None,
+                 written_by_kernel:Optional[Dict[str, Set[str]]]=None)->None:
         self._source_path:str = source_path
         self._device:"Device" = device
-        self._artifact:Optional[str] = None
+        self._artifacts:Dict[str, str] = {}
         self._written_names:Set[str] = set(written_names or ())
+        # Per-top read-back flags for a multi-pass kernel: each pass writes a different
+        # set of arrays, so the pass's own set decides which pointers are read-only.
+        self._written_by_kernel:Dict[str, Set[str]] = {
+            name: set(names) for name, names in (written_by_kernel or {}).items()}
         self._lock = threading.RLock()
         self._kernels:Dict[str, "Kernel"] = {}
         from .toolchain import HlsCompiler
@@ -49,28 +54,43 @@ class Program:
     def device(self)->"Device":
         return self._device
 
+    def artifact_for(self, name:str)->str:
+        """The synthesized `.xo` for one top function (synthesized on first need).
+
+        Synthesis is per top function: `syn.top` names the one the invocation builds,
+        so a source holding several specializations yields one artifact per top.
+        """
+        with self._lock:
+            artifact:Optional[str] = self._artifacts.get(name)
+            if artifact is None:
+                artifact = self._compiler.compile(name)
+                self._artifacts[name] = artifact
+            return artifact
+
     @property
     def artifact_path(self)->str:
-        """The synthesized `.xo` (or whatever the compiler reports it wrote)."""
-        if self._artifact is None:
-            with self._lock:
-                if self._artifact is None:
-                    self._artifact = self._compiler.compile()
-        return self._artifact
+        """The synthesized `.xo` of the source's first top function."""
+        return self.artifact_for(self._compiler.top_name())
 
     @property
     def written_names(self)->Set[str]:
         """The array parameters the kernel writes (the translator's `atomic_targets`)."""
         return set(self._written_names)
 
-    def set_written_names(self, written_names:Set[str])->None:
+    def set_written_names(self, written_names:Set[str],
+                          by_kernel:Optional[Dict[str, Set[str]]]=None)->None:
         """Record the array parameters the kernel writes, after construction.
 
         The decorator calls this once it knows the translator's `atomic_targets` set; a
         separate setter keeps the two-argument constructor contract unchanged for
-        existing callers and test doubles.
+        existing callers and test doubles. `by_kernel` carries the per-top sets a
+        multi-pass body needs.
         """
         self._written_names = set(written_names)
+        if by_kernel is not None:
+            self._written_by_kernel = {name: set(names) for name, names in by_kernel.items()}
+        for kernel in self._kernels.values():
+            kernel._args = {}
 
     @property
     def kernels(self)->Dict[str, "Kernel"]:
@@ -111,8 +131,10 @@ class Kernel:
     def args(self)->Dict[str, object]:
         """The bindable parameters, keyed by name (the shared launch surface)."""
         if not self._args:
+            written:Set[str] = self._program._written_by_kernel.get(
+                self._name, self._program.written_names)
             self._args = self._program._compiler.argument_layout(
-                self._name, written_names=self._program.written_names)
+                self._name, written_names=written)
         return self._args
 
     @args.setter
@@ -149,10 +171,10 @@ class Kernel:
     def _launch(self, args:Tuple[object, ...])->object:
         device:"Device" = self._program.device
         runtime:Runtime = device.runtime
-        # Compile (if the cache has no artifact yet) first: `artifact_path` drives the
-        # Vitis synthesis, and the "no device connected" refusal belongs to programming,
-        # which is the step after the compile.
-        artifact:str = self._program.artifact_path
+        # Synthesize THIS top function's artifact if it is not cached yet, then hand it
+        # to the runtime. The artifact belongs to the top, not to the source file: a
+        # source with several tops has one `.xo` per top.
+        artifact:str = self._program.artifact_for(self._name)
         runtime.program(artifact)
         runtime.launch(artifact, self._name, list(args), layout=self.args)
         return None

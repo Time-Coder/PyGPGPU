@@ -33,7 +33,8 @@ class _PykernelCacheMixin:
 
 
     def _backend_compile(self, source_path:str, c_name:str, backend:str, device_obj:object,
-                         linked:bool=False, written_names:Optional[Set[str]]=None):
+                         linked:bool=False, written_names:Optional[Set[str]]=None,
+                         written_by_kernel:Optional[dict]=None):
         if backend == "opencl":
             from ...opencl.oop.program import Program
             program:object = Program(device_obj.platform.default_context, file_name=source_path)
@@ -57,7 +58,11 @@ class _PykernelCacheMixin:
             program:object = FpgaProgram(source_path, device_obj)
             setter = getattr(program, "set_written_names", None)
             if callable(setter) and written_names is not None:
-                setter(written_names)
+                try:
+                    setter(written_names, by_kernel=written_by_kernel)
+                except TypeError:
+                    # A test double written against the one-argument contract.
+                    setter(written_names)
             return program.kernels[c_name]
 
         from ...cuda.oop.program import Program as CUProgram

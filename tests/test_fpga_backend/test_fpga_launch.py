@@ -191,3 +191,36 @@ def test_compile_accepts_the_zip_a_real_hls_compile_writes(tmp_path, monkeypatch
     artifact = HlsCompiler(str(source), device).compile()
     assert artifact.endswith(".xo")
     assert os.path.isfile(artifact)
+
+
+def test_each_top_in_one_source_gets_its_own_synthesis_and_artifact(tmp_path) -> None:
+    """Synthesis is per TOP FUNCTION, not per file.
+
+    The generated source of a module holds every specialization of every kernel in that
+    module; `syn.top` picks the one a `v++` invocation builds. Two tops in one file must
+    therefore produce two configs (same `syn.file`, different `syn.top`), two artifacts,
+    and two digests -- otherwise the second kernel's call would be served the first
+    kernel's `.xo`.
+    """
+    from pygpgpu.fpga.oop.devices import Device
+    from pygpgpu.fpga.oop.toolchain import HlsCompiler
+
+    source = tmp_path / "two.cpp"
+    source.write_text(
+        'HLS_KERNEL_TOP(k1)(float* a, float* out, int _hls_count) {}\n'
+        'HLS_KERNEL_TOP(k2)(float* a, float* out, int _hls_count) {}\n',
+        encoding="utf-8")
+    device = Device("xc7z045", None, "/vitis", part="xc7z045")
+    compiler = HlsCompiler(str(source), device)
+    assert compiler.exported_names() == ["k1", "k2"]
+    assert "syn.top=k1" in compiler.config_text("k1")
+    assert "syn.top=k2" in compiler.config_text("k2")
+    assert f"syn.file={source}" in compiler.config_text("k2")
+    first = compiler.artifact_path("k1")
+    second = compiler.artifact_path("k2")
+    assert first != second
+    assert os.path.basename(first).startswith("two.k1.")
+    assert os.path.basename(second).startswith("two.k2.")
+    assert compiler._digest("k1") != compiler._digest("k2")
+    # The default (no top named) is still the source's first top function.
+    assert compiler.artifact_path() == first

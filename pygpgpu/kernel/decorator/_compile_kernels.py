@@ -64,14 +64,24 @@ class _CompileKernelsMixin:
         # computed BEFORE the compile so the fpga Program can mark the other pointers
         # read-only in its argument layout (D12).
         plan.written_targets:Set[str] = set(plan.translator.atomic_targets)
-        for plan.phase_translator in plan.translator.phase_translators:
-            plan.written_targets.update(plan.phase_translator.atomic_targets)
+        # Per top function: a multi-pass body renders one top per pass and each pass
+        # writes its own arrays, so the fpga read-back flags follow the pass, not the union.
+        plan.written_by_kernel:Dict[str, Set[str]] = {}
+        for plan.name, _rendered in plan.rendered:
+            plan.written_by_kernel[plan.name] = set(plan.written_targets)
+        if plan.translator.phase_translators:
+            for plan.phase_index, plan.phase_translator in enumerate(
+                    plan.translator.phase_translators):
+                plan.written_targets.update(plan.phase_translator.atomic_targets)
+                phase_name:str = f"{plan.name}_p{plan.phase_index}"
+                plan.written_by_kernel[phase_name] = set(plan.phase_translator.atomic_targets)
         with source_paths.write_lock(plan.source_path):
             try:
                 plan.kernels:List[object] = [
                     self._backend_compile(plan.source_path, plan.name, backend, device_obj,
                                           linked=plan.linked,
-                                          written_names=plan.written_targets)
+                                          written_names=plan.written_targets,
+                                          written_by_kernel=plan.written_by_kernel)
                     for plan.name, plan._ in plan.rendered]
             except KeyError:
                 # A missing entry point: the unit itself was accepted (the build ran) but
@@ -108,7 +118,8 @@ class _CompileKernelsMixin:
                     plan.kernels = [
                         self._backend_compile(plan.source_path, plan.name, backend,
                                               device_obj, linked=plan.linked,
-                                              written_names=plan.written_targets)
+                                              written_names=plan.written_targets,
+                                              written_by_kernel=plan.written_by_kernel)
                         for plan.name, plan._ in plan.rendered]
                 else:
                     raise
