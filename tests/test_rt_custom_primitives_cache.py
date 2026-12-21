@@ -341,34 +341,43 @@ class TempPrim(rt.Prim):
 '''
     path = tmp_path / "prim_cache_mod.py"
     module_name = "prim_cache_mod"
-    path.write_text(source % "1.0, 2.0", encoding="utf-8")
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    scene = rt.Scene([rt.Instance(module.TempPrim())])
-    out = np.zeros((1, 2), np.float32)
+    # Two edits of the same file can land in the same clock second with the same byte
+    # size, and Python's timestamp-based .pyc check then reuses the first load's bytecode
+    # (the stale-code trap, not what this test is about). Writing no bytecode keeps every
+    # load reading the source text this test just wrote.
+    previous_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        path.write_text(source % "1.0, 2.0", encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(module_name, str(path))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        scene = rt.Scene([rt.Instance(module.TempPrim())])
+        out = np.zeros((1, 2), np.float32)
 
-    @kernel
-    def shade_uv(out, scene):
-        for i in range(out.shape[0]):
-            h = trace(scene, float3(0, 0, 3), float3(0, 0, -1))
-            if h:
-                out[i, 0] = h.uv[0]
-                out[i, 1] = h.uv[1]
+        @kernel
+        def shade_uv(out, scene):
+            for i in range(out.shape[0]):
+                h = trace(scene, float3(0, 0, 3), float3(0, 0, -1))
+                if h:
+                    out[i, 0] = h.uv[0]
+                    out[i, 1] = h.uv[1]
 
-    shade_uv[backend](out, scene)
-    assert out.tolist() == [[1.0, 2.0]]
-    assert len(shade_uv._cache) == 1
-    # rewrite the callback source, load a fresh function object, keep the same module
-    # identity so only the callback source changes the manifest digest
-    sys.modules.pop(module_name, None)
-    path.write_text(source % "3.0, 4.0", encoding="utf-8")
-    spec = importlib.util.spec_from_file_location(module_name, str(path))
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    scene2 = rt.Scene([rt.Instance(module.TempPrim())])
-    shade_uv[backend](out, scene2)
-    assert out.tolist() == [[3.0, 4.0]]
-    assert len(shade_uv._cache) == 2
+        shade_uv[backend](out, scene)
+        assert out.tolist() == [[1.0, 2.0]]
+        assert len(shade_uv._cache) == 1
+        # rewrite the callback source, load a fresh function object, keep the same module
+        # identity so only the callback source changes the manifest digest
+        sys.modules.pop(module_name, None)
+        path.write_text(source % "3.0, 4.0", encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(module_name, str(path))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        scene2 = rt.Scene([rt.Instance(module.TempPrim())])
+        shade_uv[backend](out, scene2)
+        assert out.tolist() == [[3.0, 4.0]]
+        assert len(shade_uv._cache) == 2
+    finally:
+        sys.dont_write_bytecode = previous_bytecode

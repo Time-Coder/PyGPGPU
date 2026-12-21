@@ -28,9 +28,11 @@ TRANSLATOR_DIR = pathlib.Path(translator.__file__).parent
 
 #: The non-mixin classes that legitimately store instance state: the static
 #: recursion scan builds its own plan object (never composed into the
-#: translator), and `printf_format.ParsedFormat` is a value type -- it parses
-#: one format string and holds the result, storing no translator state.
-OWN_CLASSES = {"_Plan", "ParsedFormat"}
+#: translator), `printf_format.ParsedFormat` is a value type -- it parses one
+#: format string and holds the result, storing no translator state -- and
+#: `rt_prim_code.PrimCallbackInfo` is the same kind of value type for one
+#: compiled custom-primitive callback.
+OWN_CLASSES = {"_Plan", "ParsedFormat", "PrimCallbackInfo"}
 
 
 def _composed_mixins() -> set:

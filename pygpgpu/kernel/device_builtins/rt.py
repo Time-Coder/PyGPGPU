@@ -124,7 +124,7 @@ _TRACE_BODY = """\
     float qax = vertices[j0 * 3 + 0]; float qay = vertices[j0 * 3 + 1]; float qaz = vertices[j0 * 3 + 2];
     float qbx = vertices[j1 * 3 + 0]; float qby = vertices[j1 * 3 + 1]; float qbz = vertices[j1 * 3 + 2];
     float qcx = vertices[j2 * 3 + 0]; float qcy = vertices[j2 * 3 + 1]; float qcz = vertices[j2 * 3 + 2];
-    float nx = (qcy - qby) * (qaz - qby) - (qcz - qbz) * (qay - qby);
+    float nx = (qcy - qby) * (qaz - qbz) - (qcz - qbz) * (qay - qby);
     float ny = (qcz - qbz) * (qax - qbx) - (qcx - qbx) * (qaz - qbz);
     float nz = (qcx - qbx) * (qay - qby) - (qcy - qby) * (qax - qbx);
     float squared = nx * nx + ny * ny + nz * nz;

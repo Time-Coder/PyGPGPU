@@ -210,6 +210,41 @@ def test_abi_check_reads_component_xml_ports(tmp_path) -> None:
     assert "m_axi" in str(caught.value)
 
 
+def test_abi_check_reads_real_vitis_bus_interface_bundles(tmp_path) -> None:
+    """The shape Vitis HLS 2026.2 writes: bundle names on busInterface, pins on ports.
+
+    A real synthesized `.xo` names the AXI bundles on `spirit:busInterface` entries and
+    lists every individual pin (`m_axi_gmem0_ARADDR`, ...) under `spirit:port`. Counting
+    the pins made a two-pointer kernel look like 90 m_axi ports; the bundle names are the
+    one-to-one answer.
+    """
+    from pygpgpu.fpga.oop.abi_check import AbiMismatchError, check_artifact
+
+    component = """\
+<spirit:component xmlns:spirit="http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009">
+  <spirit:busInterfaces>
+    <spirit:busInterface><spirit:name>s_axi_control</spirit:name></spirit:busInterface>
+    <spirit:busInterface><spirit:name>s_axi_control_r</spirit:name></spirit:busInterface>
+    <spirit:busInterface><spirit:name>m_axi_gmem0</spirit:name></spirit:busInterface>
+    <spirit:busInterface><spirit:name>m_axi_gmem1</spirit:name></spirit:busInterface>
+  </spirit:busInterfaces>
+  <spirit:model><spirit:ports>
+    <spirit:port><spirit:name>s_axi_control_ARADDR</spirit:name></spirit:port>
+    <spirit:port><spirit:name>s_axi_control_r_AWADDR</spirit:name></spirit:port>
+    <spirit:port><spirit:name>m_axi_gmem0_ARADDR</spirit:name></spirit:port>
+    <spirit:port><spirit:name>m_axi_gmem0_AWVALID</spirit:name></spirit:port>
+    <spirit:port><spirit:name>m_axi_gmem1_ARADDR</spirit:name></spirit:port>
+    <spirit:port><spirit:name>m_axi_gmem1_AWVALID</spirit:name></spirit:port>
+  </spirit:ports></spirit:model>
+</spirit:component>
+"""
+    xo = _make_xo(tmp_path / "real.xo", component_xml=component)
+    check_artifact(xo, "k", scalar_count=1, pointer_count=2)
+    with pytest.raises(AbiMismatchError) as caught:
+        check_artifact(xo, "k", scalar_count=1, pointer_count=3)
+    assert "expected 3 m_axi" in str(caught.value)
+
+
 def test_read_back_flags_mark_read_only_pointers_readed_only(tmp_path) -> None:
     """A pointer the kernel never writes is Readed only; a written one stays bidirectional."""
     from pygpgpu.constants import KernelFlags

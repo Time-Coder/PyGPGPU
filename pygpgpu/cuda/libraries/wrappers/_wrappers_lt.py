@@ -6,10 +6,10 @@ from ._wrappers_common import (
     _as_matrix,
     _element_type,
     allocate,
+    copy_into,
     ensure_context,
     free,
     synchronize,
-    to_device,
     to_host,
 )
 import ctypes
@@ -127,9 +127,9 @@ def lt_gemm(a:ArrayLike, b:ArrayLike, out:Optional[ArrayLike]=None, alpha:float=
         b_device = allocate(b_matrix.nbytes)
         c_device = allocate(result.nbytes)
         workspace_device = allocate(max(workspace_size, 1))
-        to_device(a_device, a_matrix)
-        to_device(b_device, b_matrix)
-        to_device(c_device, result)
+        copy_into(a_device, a_matrix)
+        copy_into(b_device, b_matrix)
+        copy_into(c_device, result)
 
         # cuBLASLt reads the scalars from the host, unlike the classic API whose
         # scalars live on the device in the default pointer mode.

@@ -3,9 +3,9 @@ from __future__ import annotations
 from ._wrappers_common import (
     _FLOAT32,
     allocate,
+    copy_into,
     free,
     synchronize,
-    to_device,
     to_host,
 )
 from ctypes import byref, c_float, c_size_t, c_void_p
@@ -81,11 +81,11 @@ def csrmv(row_offsets:ArrayLike, column_indices:ArrayLike, values:ArrayLike, x:A
     vector_x = c_void_p()
     vector_y = c_void_p()
     try:
-        to_device(offsets_device, offsets)
-        to_device(indices_device, indices)
-        to_device(values_device, entries)
-        to_device(x_device, vector)
-        to_device(y_device, result)
+        copy_into(offsets_device, offsets)
+        copy_into(indices_device, indices)
+        copy_into(values_device, entries)
+        copy_into(x_device, vector)
+        copy_into(y_device, result)
 
         CUSPARSE.cusparseCreateCsr(byref(matrix), rows, rows, entries.size,
                                    offsets_device, indices_device, values_device,

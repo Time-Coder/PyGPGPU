@@ -3,9 +3,9 @@ from __future__ import annotations
 from ._wrappers_common import (
     _FLOAT32,
     allocate,
+    copy_into,
     free,
     synchronize,
-    to_device,
     to_host,
 )
 from ctypes import byref
@@ -36,7 +36,7 @@ def rfft(x:ArrayLike)->np.ndarray:
     plan = cufftHandle()
     CUFFT.cufftPlan1d(byref(plan), count, int(cufftType.CUFFT_R2C), 1)
     try:
-        to_device(signal_device, signal)
+        copy_into(signal_device, signal)
         CUFFT.cufftExecR2C(plan, signal_device, spectrum_device)
         synchronize()
         to_host(spectrum_device, spectrum)
@@ -70,7 +70,7 @@ def irfft(spectrum:ArrayLike, n:Optional[int]=None)->np.ndarray:
     plan = cufftHandle()
     CUFFT.cufftPlan1d(byref(plan), n, int(cufftType.CUFFT_C2R), 1)
     try:
-        to_device(spectrum_device, values)
+        copy_into(spectrum_device, values)
         CUFFT.cufftExecC2R(plan, spectrum_device, signal_device)
         synchronize()
         to_host(signal_device, signal)

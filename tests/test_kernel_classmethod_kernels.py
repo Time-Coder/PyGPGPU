@@ -220,9 +220,11 @@ def test_an_object_argument_member_store_survives_launch():
 
 
 def _available():
+    """The GPU devices of this machine (the opt-in fpga entries need a board to deploy)."""
     from pygpgpu import list_devices
 
-    return list_devices()
+    return [selector for selector in list_devices()
+            if not selector.startswith("fpga:")]
 
 
 # ---------------------------------------------------------------------------

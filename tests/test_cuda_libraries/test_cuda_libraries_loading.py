@@ -262,16 +262,20 @@ def test_a_missing_dll_names_the_package_that_provides_it():
     """
     from pygpgpu.cuda.libraries._base import CUDA_TOOLKIT_HINT, Library
 
+    # A file name no installation can provide: the real `cublas64_12.dll` resolves on a
+    # machine that HAS the toolkit, which is exactly where this check must still work.
+    missing_name = "pygpgpu_no_such_cuda_library.dll"
+
     class _Missing(Library):
         _library_name = "cuBLAS"
-        _dll_name = "cublas64_12.dll"
+        _dll_name = missing_name
         _load_hint = CUDA_TOOLKIT_HINT
         _signatures = {}
 
     with pytest.raises(OSError) as caught:
         _Missing.dll()
     message = str(caught.value)
-    assert "cublas64_12.dll" in message, message     # the loader's own truth, first
+    assert missing_name in message, message          # the loader's own truth, first
     assert "CUDA Toolkit" in message, message        # the package, named
     assert "CUDA_PATH" in message, message           # and where to point it
 

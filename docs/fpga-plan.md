@@ -768,9 +768,16 @@ Landed: D1-D12 are implemented. The 49-case conformance harness (D7) compiles ev
 supported shape with `clang++`/`g++ -std=c++14 -fsyntax-only -Werror -Wno-unknown-pragmas`
 (the index-vector axes `blockIdx.x`/`threadIdx.x`/`gridDim.x` now resolve to the HLS
 work-loop counter `_wi` and 1 instead of CUDA symbols); the agent's pushed file list
-includes the extracted `mmio.py`. Remaining hardware-side confirmations: the real Vitis
-`DATA_PACK` spelling, the real `.xo` `component.xml`/`hw.h` shape for the ABI check, and
-the streamed Zynq protocol against a real board.
+includes the extracted `mmio.py`. A real Vitis 2026.2 `v++ --compile --mode hls` run on
+this machine (part `xq7z045`) confirmed the `.xo` shape the ABI check reads: the zip holds
+`component.xml` (bundle names on `spirit:busInterface`: `s_axi_control`, `s_axi_control_r`,
+`m_axi_gmem0`, ...; the `spirit:port` entries are individual pins) and
+`drivers/<top>_v1_0/src/x<top>_hw.h` (`// control` and `// control_r` sections with
+`XK_CONTROL_ADDR_*` / `XK_CONTROL_R_ADDR_*` defines, 64-bit pointer base addresses as two
+32-bit words). `abi_check` reads the busInterface bundles first (falling back to
+bundle-shaped port names) and now accepts a real synthesized `.xo`. Remaining hardware-side
+confirmations: the real Vitis `DATA_PACK` spelling and the streamed Zynq protocol against a
+real board.
 
 ### D1. HLS C++ type spellings
 
@@ -923,8 +930,9 @@ one pointer argument (which is almost every kernel). The template adds an
   verify the AXI-Lite bundle names and register counts against the generated signature
   (one `control` bundle with `ap_ctrl` + scalars, one `control_r` with the pointer base
   addresses, one `m_axi` port per pointer). A mismatch fails on the host with the actual
-  port names rather than on the board with a wrong register write. This is also what
-  confirms the two-bundle layout on a real Vitis version.
+  port names rather than on the board with a wrong register write. The two-bundle layout
+  and the `component.xml`/`hw.h` shape were confirmed against a real Vitis 2026.2 HLS
+  synthesis (see the Track D status note).
 * **`print()` stays refused on fpga.** The existing translation-time refusal (write into
   an array and inspect it on the host, or run on opencl/cuda) is kept; no record buffer
   is added. The message is unchanged.

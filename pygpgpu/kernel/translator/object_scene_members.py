@@ -14,7 +14,8 @@ def extra_scene_arguments(caller, node: ast.Call, args: List[Translated],
     """Append a receiver object's scene-member arrays to a device call."""
     mapping: Dict[str, str] = {}
     extras: List[Translated] = []
-    if receiver_as_argument and isinstance(node.func, ast.Attribute) \
+    if receiver_as_argument and isinstance(node, ast.Call) \
+            and isinstance(node.func, ast.Attribute) \
             and isinstance(node.func.value, ast.Name):
         receiver_root = node.func.value.id
         prefix = receiver_root + "."
@@ -30,6 +31,10 @@ def extra_scene_arguments(caller, node: ast.Call, args: List[Translated],
 def propagate_written_arguments(caller, raw_func, node: ast.Call,
                                 written_names: object, self_param: str) -> None:
     """Mark caller arguments a callee writes through its structure parameters."""
+    if not isinstance(node, ast.Call):
+        # A magic method or property call is emitted from an operator node (BinOp,
+        # Compare, Name, ...), not an ast.Call: it has no argument list to map back.
+        return
     if not isinstance(written_names, (set, frozenset, list, tuple)):
         return
     code = getattr(raw_func, "__code__", None)

@@ -195,6 +195,12 @@ class _KernelLaunchMixin:
                 if mem_obj is not None and not arg_info.need_read_back:
                     continue
 
+            if arg_info.base_type_str in ("cudaTextureObject_t", "cudaSurfaceObject_t"):
+                # A texture or surface handle is an opaque 64-bit value, not a buffer:
+                # its contents live in the array the Image owns, and Image.read() pulls
+                # them from there. There is nothing to read back through the arg table.
+                continue
+
             if not arg_info.need_read_back:
                 # Read-only/write-only arguments must also return their buffer to the pool once the kernel finishes, otherwise each call leaks one pooled object
                 if mem_obj is not None:

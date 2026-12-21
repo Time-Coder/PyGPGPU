@@ -322,6 +322,11 @@ def test_the_wrapper_qualifier_and_maker_follow_the_backend(backend):
     if backend in ("cuda", "hip"):
         assert "__device__ static inline float2" in definition
         assert "make_float2(" in source
+    elif backend == "metal":
+        # MSL has no C compound literal: the vector constructor is `float2(...)`.
+        assert "static inline float2" in definition
+        assert "float2(" in source
+        assert "(float2)(" not in source
     else:
         assert "static inline float2" in definition
         assert "(float2)(" in source

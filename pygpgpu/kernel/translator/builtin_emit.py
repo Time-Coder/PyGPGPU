@@ -35,11 +35,8 @@ from .builtins import (
     COMPLEX_BUILTIN_REAL_RESULTS,
     COMPLEX_BUILTIN_REFUSALS,
 )
-from .predicates import (
-    is_image,
-    is_int,
-    is_ptr,
-)
+from .predicates import is_image, is_int, is_ptr
+from .backend_names import backend_display_name
 
 
 class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
@@ -240,12 +237,13 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         compiler would not say which of the two the user should reach for.
         """
         if self.launch_backend == "opencl" or getattr(self, "_hls_syntax", False):
+            display:str = backend_display_name(self.launch_backend)
             self._error(
-                f"gpu.{name}() is a CUDA device intrinsic that the {self.launch_backend} "
-                f"backend has no counterpart for: the {self.launch_backend} kernel language "
-                f"has no such function, so this kernel cannot run there. Either specialize "
-                f"the kernel for CUDA or HIP, or use one of the functions the shared "
-                f"vocabulary lists (see pygpgpu.kernel.builtins)", node)
+                f"gpu.{name}() is a CUDA device intrinsic that the {display} backend has "
+                f"no counterpart for: the {display} kernel language has no such function, "
+                f"so this kernel cannot run there. Either specialize the kernel for CUDA "
+                f"or HIP, or use one of the functions the shared vocabulary lists "
+                f"(see pygpgpu.kernel.builtins)", node)
 
         # A backend whose tables carry no spelling for this name has no counterpart
         # for it -- Metal's vocabulary is its own, and it has neither the `__expf`
@@ -257,9 +255,9 @@ class _BuiltinEmitMixin(_MetalAtomicBlockMixin):
         if table is not None and self.launch_backend not in table:
             self._error(
                 f"gpu.{name}() is a CUDA device intrinsic that the "
-                f"{self.launch_backend} backend has no counterpart for; run this kernel "
-                f"on one of {', '.join(sorted(table))}, or compute it from the "
-                f"functions all backends have (see pygpgpu.kernel.builtins)", node)
+                f"{backend_display_name(self.launch_backend)} backend has no counterpart for; "
+                f"run this kernel on one of {', '.join(sorted(table))}, or compute it "
+                f"from the functions all backends have (see pygpgpu.kernel.builtins)", node)
 
         if name in CUDA_ONLY_CONVERSIONS:
             # A conversion answers an int, so the result type is the int one.

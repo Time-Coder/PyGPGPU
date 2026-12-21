@@ -213,7 +213,13 @@ def test_a_resident_scene_traces_without_pulling_its_bytes_to_the_host(monkeypat
 def test_the_cuda_optix_path_builds_on_the_resident_buffer():
     if not _available("cuda"):
         pytest.skip("no cuda device")
-    from pygpgpu.rt import optix_kernel
+    from pygpgpu.rt import optix_kernel, optix_tracer
+
+    usable, reason = optix_tracer.available()
+    if not usable:
+        # Without the OptiX runtime the launch takes the linear CUDA fallback, which
+        # builds no OptiX entry at all -- there is nothing for this check to inspect.
+        pytest.skip(f"OptiX is unavailable: {reason}")
 
     # A unique scene identity (a newly allocated array) so the cached OptiX entry
     # this call creates was not built by another test: the entry's adopted-buffer
