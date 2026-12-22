@@ -1052,11 +1052,23 @@ function, the digest folds the top name in as well as the source bytes, platform
 header and `v++` version, and the artifact is named `<source>.<top>.<digest>.xo` (the work
 directory also holds `impl/ip/<vendor>_com_hls_<top>_<ver>.zip`, so the `<top>.zip` is
 picked explicitly). `Program.artifact_for(name)` synthesizes and caches per top, and a
-multi-pass body's per-pass read-back flags follow the pass's own written set. The only
-bitstream-level coupling is `clock_period_ns`: each `.xo` is synthesized at its own period
-(and its OOC XDC records it), but the Vivado block design runs every IP from one PS fabric
-clock, so when the E3 deploy set contains several tops with different periods the build
-must take the tightest period (or refuse the conflict) -- a rule to settle when E3 lands.
+multi-pass body's per-pass read-back flags follow the pass's own written set.
+
+**What a bitstream clock can and cannot vary.** A loaded bitstream (PL configuration) is
+one set of clock networks: the current `build_bitstream.tcl` drives every HLS IP's
+`ap_clk` and the AXI interconnects from the PS's single `FCLK_CLK0`, so within one
+bitstream the IPs either share that period or are split across different fabric clocks
+(PS `FCLK_CLK0..3` or an MMCM/PLL), with CDC on any crossing. An IP is also synthesized
+against its target period, so a bitstream that runs IP A at 5 ns and IP B at 20 ns needs
+two clock nets (or a bitstream per period); "one clock net" is the limitation of the
+current template, not of the hardware. What CAN change on a RUNNING device is the
+bitstream itself: partial reconfiguration (DFX) swaps a reconfigurable partition's
+contents -- other kernels on the same clock region -- while static logic and the clock
+plan stay up; a full reconfiguration (PCAP) replaces the whole design and can use a new
+clock plan, at the cost of tearing down every kernel in flight. E3's multi-kernel
+bitstream has to pick one of these: one fabric clock per bitstream with the tightest
+requested period (simplest, the current template), a clock per IP group, or a clock as
+part of the deploy-set key so a set with a new period rebuilds the bitstream.
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
