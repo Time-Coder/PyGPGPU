@@ -130,9 +130,10 @@ k["fpga:xc7z020"].compile((np.ndarray[tuple[int], np.float32],
 
 `unroll` (`"auto"` default, `1` restores the current serial loop, or an integer),
 `pipeline_ii` (maps to `HLS_PIPELINE(II)`, default `1`) and `clock_period_ns` (the target
-clock period handed to the HLS compile -- `v++`'s clock-period setting, which the HLS
-scheduler uses when deciding whether a loop can meet `II` -- and to the bitstream TCL's
-`create_clock` constraint; `None` leaves the platform/board default). The options are
+clock period handed to the HLS compile -- `v++`'s `clock=<ns>` setting, which the HLS
+scheduler uses when deciding whether a loop can meet `II` -- and the clock domain the
+specialization belongs to in a multi-kernel bitstream: one fabric clock per distinct
+period, see E3; `None` is the default-period domain). The options are
 validated when `compile` runs and are part of the specialization's identity (they change
 the generated source and its C name hash). On a call, the device looks for a compiled
 entry matching `(kernel, sig)`; if one exists it is used with its options (the latest
@@ -1054,21 +1055,50 @@ directory also holds `impl/ip/<vendor>_com_hls_<top>_<ver>.zip`, so the `<top>.z
 picked explicitly). `Program.artifact_for(name)` synthesizes and caches per top, and a
 multi-pass body's per-pass read-back flags follow the pass's own written set.
 
-**What a bitstream clock can and cannot vary.** A loaded bitstream (PL configuration) is
-one set of clock networks: the current `build_bitstream.tcl` drives every HLS IP's
-`ap_clk` and the AXI interconnects from the PS's single `FCLK_CLK0`, so within one
-bitstream the IPs either share that period or are split across different fabric clocks
-(PS `FCLK_CLK0..3` or an MMCM/PLL), with CDC on any crossing. An IP is also synthesized
-against its target period, so a bitstream that runs IP A at 5 ns and IP B at 20 ns needs
-two clock nets (or a bitstream per period); "one clock net" is the limitation of the
-current template, not of the hardware. What CAN change on a RUNNING device is the
-bitstream itself: partial reconfiguration (DFX) swaps a reconfigurable partition's
-contents -- other kernels on the same clock region -- while static logic and the clock
-plan stay up; a full reconfiguration (PCAP) replaces the whole design and can use a new
-clock plan, at the cost of tearing down every kernel in flight. E3's multi-kernel
-bitstream has to pick one of these: one fabric clock per bitstream with the tightest
-requested period (simplest, the current template), a clock per IP group, or a clock as
-part of the deploy-set key so a set with a new period rebuilds the bitstream.
+**Bitstream clocks: partition by clock period (decided).** A loaded bitstream (PL
+configuration) is one set of clock networks, and every IP is synthesized against its
+target period, so IPs with different `clock_period_ns` cannot share one clock net. The
+bitstream therefore carries **one clock domain per distinct period** in its deploy set;
+it is not collapsed to the tightest period and does not force a bitstream per period:
+
+* **Grouping.** A specialization's `clock_period_ns` (normalized to a period in ns;
+  `None` means the board/platform default period) is its clock-domain key. The deploy set
+  is partitioned by that key. `unroll` and `pipeline_ii` stay purely per-specialization
+  and never create a domain.
+* **One fabric clock per domain.** On Zynq-7000 the PS exposes four fabric clocks
+  `FCLK_CLK0..3`. The default period keeps `FCLK_CLK0` (a set with only default-period
+  specializations generates the same single-clock design as today); the other distinct
+  periods take the following clocks in ascending period order (tightest first), so the
+  period -> `FCLK_CLKk` assignment is deterministic from the set. Each clock is
+  programmed through the PS preset (`PCW_FPGA<k>_PERIPHERAL_FREQMHZ = 1000 / period_ns`);
+  if the PS cannot generate the requested frequency exactly, the realized clock must not
+  be faster than requested (round the period up), and the timing constraint uses the
+  requested period.
+* **Per-domain clock and reset.** Every IP of a domain connects `ap_clk` only to its
+  domain's fabric clock, with its own `proc_sys_reset` whose `slowest_sync_clk` is that
+  clock, driving the domain IPs' `ap_rst_n`.
+* **Crossings are the interconnect's job, never a raw wire.** The PS `M_AXI_GP0` and
+  `S_AXI_HP0` ports run on the PS's own interface clocks, so the control path and the
+  `m_axi` data path each cross from a domain clock to a PS clock. The block design keeps
+  one `axi_interconnect` per path whose per-port clock pins are driven by the clock of
+  the side they belong to (`Snn_ACLK` / `Mnn_ACLK` per port); the interconnect inserts
+  the clock conversion for a port whose clock differs from the other side's. A
+  hand-written template may spell that crossing as an explicit AXI clock converter
+  instead; either way no AXI channel is wired between two clock nets directly.
+* **Limit and refusal.** More distinct periods than the PS exposes fabric clocks refuses
+  at deploy with a `DeployError` naming the periods, the specializations in each and the
+  limit (align the periods, or split into separate bitstreams / a full reconfiguration).
+* **Build identity.** The generated TCL already depends on the set; the clock plan
+  (period -> `FCLK_CLKk`, the PS frequency properties and the per-domain resets) is part
+  of that generated text, so the build-cache key (sorted `(c_name, xo_digest)` pairs, part,
+  board part, TCL digest, Vivado version) changes whenever the plan does. The agent is
+  unchanged: it addresses kernels by AXI-Lite base and DDR, and clock domains are
+  transparent to it. The compiled/deployed records may carry each kernel's period for
+  diagnostics; the public helper tuples stay `(c_name, xo_digest)`.
+* **Runtime.** A deploy set with a new period is a changed set and rebuilds/reflashes the
+  bitstream as a whole (full reconfiguration); partial reconfiguration is out of scope
+  for E3. The hardware limit is the PS fabric-clock count, not the clock region layout:
+  two domains may share a clock region.
 
 **What a call does.** Every fpga launch on a device, before launching, computes the
 *deployed* set from the agent (`hello` reports each kernel's C name and `.xo` digest,
@@ -1133,7 +1163,16 @@ a dtype argument (the unsubscripted class) is refused with the spelling above;
   or test inspect/flush without launching.
 * The bitstream's build cache key is the sorted list of `(c_name, xo_digest)` pairs plus
   part, board part, build TCL digest and Vivado version; an unchanged set reuses the
-  bitstream and only reflashes when the board's digest differs.
+  bitstream and only reflashes when the board's digest differs. A specialization's
+  `clock_period_ns` is already folded into its `.xo` (synthesized at that period), and
+  the period -> fabric clock plan is part of the generated TCL, so a set with a new or
+  changed period is a different key and rebuilds the bitstream.
+* Specializations in one deploy set may request different `clock_period_ns`: they are
+  grouped by period and each distinct period gets its own PS fabric clock (the default
+  period on `FCLK_CLK0`, the others on the following clocks in ascending period order),
+  each with its own reset; the AXI interconnects convert between a domain clock and the
+  PS interface clocks. More distinct periods than the PS exposes fabric clocks refuses
+  at deploy naming the periods and the limit. See E3, "Bitstream clocks".
 * Memory/area grows with the number of specializations in the set; `device.forget(c_name)`
   (or a session reset) drops one from the compiled set so the next deploy builds without
   it.
@@ -1255,6 +1294,13 @@ items are settled design; pending items are not implemented until confirmed.
   `get_device("fpga:sim")`), excluded from `list_devices()`/`fpga_platforms()`; runs the
   generated C++ through a host-compiled shared library, no Vitis/license/board; options
   apply except `clock_period_ns` (ignored).
+* **Clocks in a multi-kernel bitstream (E3): partition by clock period.** Specializations
+  are grouped by `clock_period_ns` (normalized; `None` = the default-period domain); each
+  distinct period gets its own PS fabric clock (`FCLK_CLK0` for the default period, the
+  others on the following clocks in ascending period order) with its own reset, and the
+  AXI interconnects convert between a domain clock and the PS interface clocks. More
+  distinct periods than the PS exposes fabric clocks refuses at deploy. `unroll` and
+  `pipeline_ii` remain per-specialization only. See E3, "Bitstream clocks".
 
 **Pending:** none. The remaining decisions were settled as follows:
 
