@@ -13,14 +13,14 @@ parameter block, so returning before the device finished would hand back zeros.
 from __future__ import annotations
 
 import ctypes
-import os
-import tempfile
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import optix_native
-from .optix_codegen import compile_to_optix_ir
+from . import optix_ir_cache, optix_native
+from .optix_codegen import DEFAULT_ARCH, compile_to_optix_ir
+
+_DEFAULT_COMPILE_TO_OPTIX_IR = compile_to_optix_ir
 
 
 def available() -> Tuple[bool, str]:
@@ -109,7 +109,9 @@ class OptixTracer:
                  scene_triangles: Optional[Sequence[np.ndarray]] = None,
                  callable_entries: Optional[Sequence[str]] = None,
                  custom_scenes: Optional[Sequence[Optional[Tuple[np.ndarray, np.ndarray, int]]]] = None,
-                  adopted_vertices: Optional[Sequence[int]] = None) -> None:
+                 adopted_vertices: Optional[Sequence[int]] = None,
+                 arch: str = DEFAULT_ARCH,
+                 include_dir: Optional[str] = None) -> None:
         sources: List[np.ndarray] = []
         raw_scenes = list(scene_triangles) if scene_triangles is not None else (
             [triangles] if triangles is not None else [])
@@ -147,7 +149,10 @@ class OptixTracer:
         if ir is None:
             if source is None:
                 raise ValueError("an OptixTracer needs either a program source or its IR")
-            ir = self._compile(source, include_dirs)
+            if arch == DEFAULT_ARCH and include_dir is None:
+                ir = self._compile(source, include_dirs)
+            else:
+                ir = self._compile(source, include_dirs, arch=arch, include_dir=include_dir)
         else:
             # The caller already compiled this program; only the pipeline and BVH are new,
             # which is what lets a scene rebuild reuse one kernel's own IR.
@@ -188,13 +193,17 @@ class OptixTracer:
             raise RuntimeError(self._error("the OptiX pipeline did not build"))
         self._handle = handle
 
-    def _compile(self, source: str, include_dirs: Optional[List[str]] = None) -> bytes:
-        """Compile the device program to OptiX IR and read the bytes back."""
-        with tempfile.TemporaryDirectory(prefix="pygpgpu_optix_") as scratch:
-            ir_path = os.path.join(scratch, "program.optixir")
-            compile_to_optix_ir(source, ir_path, include_dirs=include_dirs)
-            with open(ir_path, "rb") as handle:
-                return handle.read()
+    def _compile(self, source: str, include_dirs: Optional[List[str]] = None,
+                 arch: str = DEFAULT_ARCH,
+                 include_dir: Optional[str] = None) -> bytes:
+        """Return this program's verified OptiX IR from the shared persistent cache."""
+        # Honour monkeypatching of either optix_tracer.compile_to_optix_ir or
+        # optix_codegen.compile_to_optix_ir (the cache resolves codegen's lazily).
+        compiler = (compile_to_optix_ir
+                    if compile_to_optix_ir is not _DEFAULT_COMPILE_TO_OPTIX_IR else None)
+        return optix_ir_cache.cached_optix_ir(
+            source, include_dirs=include_dirs, include_dir=include_dir, arch=arch,
+            compile_fn=compiler)
 
     def _error(self, prefix: str) -> str:
         detail = self.library.pygpgpu_optix_error()

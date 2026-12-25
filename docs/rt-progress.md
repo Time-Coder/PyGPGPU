@@ -162,6 +162,8 @@ pygpgpu/rt/
   optix_native.cpp   the host structures, BVH, pipeline, SBT and launch, in C++
   optix_native.py    builds and loads that library into __optixcache__
   optix_codegen.py   the raygen/closest-hit source and `nvcc --optix-ir`
+  optix_ir_key.py    the OptiX IR cache key (source, arch, includes, SDK headers, nvcc)
+  optix_ir_cache.py  persistent __optixcache__ IR cache shared by kernel and tracer
   optix_tracer.py    the pipeline a caller holds: build once, launch many
   optix_types.py     the ctypes mirror, pinned by tests/test_rt_optix_bindings.py
   optix.py           the function table, bound from the runtime
@@ -213,10 +215,12 @@ CUDA kernel is still compiled alongside it as the fallback.
 
 ``pygpgpu/rt/optix_kernel.py`` owns the host side of that launch:
 
-* ``optix_kernel.py`` compiles the program to IR once per source, caches the pipeline/BVH
-  per ``(program, scene revision, device context)``, uploads the per-triangle instance
-  table once per scene revision, packs the kernel's launch arguments into the ``Params``
-  block (``optix_kernel_params.py`` mirrors its ctypes layout), runs ``optixLaunch`` over
+* ``optix_kernel.py`` obtains the program's OptiX IR through the shared persistent
+  cache (``optix_ir_cache.cached_optix_ir``, so a program compiles once per cache key
+  across processes, not once per process), caches the pipeline/BVH per ``(program,
+  scene revision, device context)``, uploads the per-triangle instance table once per
+  scene revision, packs the kernel's launch arguments into the ``Params`` block
+  (``optix_kernel_params.py`` mirrors its ctypes layout), runs ``optixLaunch`` over
   the launch's flat work-item count and copies written arrays/slots back.
 * The closest-hit and miss programs are the package's own (``optix_codegen.py``); the
   closest-hit payload is the same eight-slot record the batch Program uses, and the
@@ -243,6 +247,80 @@ windows, the miss ``t=inf`` spelling, scalar ``float3`` ray arguments, returned 
 asynchronous launches and the forced linear fallback. HIP and Metal trace through their
 own backends (HIP RT / Metal Ray Tracing), and OpenCL emits no traversal (a deliberate
 named refusal).
+
+#### Persistent OptiX IR cache (`__optixcache__`)
+
+Both `optix_kernel._ir_for(source, source_dir)` and `OptixTracer` (when constructed
+from `source` rather than pre-built `ir`) go through one shared helper,
+`optix_ir_cache.cached_optix_ir`, backed by `optix_ir_key.ir_cache_key`. Neither path
+creates a throwaway `TemporaryDirectory` and throws the compiled IR away anymore:
+
+* **Cache location and files.** Artifacts live in `pygpgpu/rt/__optixcache__` beside
+  `pygpgpu_optix.dll` (the folder `optix_native.CACHE_FOLDER` names). Each entry is
+  `<key>.cu` (the generated program source, kept for debugging and inspection),
+  `<key>.optixir` (the compiled IR bytes), and their digest sidecars
+  `<name>.source-digest` holding the SHA-256 of each file's bytes (the
+  `source_paths` `digest_sidecar` convention). `PYGPGPU_OPTIX_CACHE_DIR` overrides
+  the folder for isolated tests. `CACHE_FORMAT_VERSION` in the key namespaces future
+  incompatible changes to compilation flags or record layout.
+* **Key composition.** `<key>` is the SHA-256 of a canonical JSON record containing:
+  `CACHE_FORMAT_VERSION`, the SHA-256 of the full generated source text, `arch`
+  (`DEFAULT_ARCH = "sm_89"` unless the caller passes `arch=`), the effective SDK
+  `include` directory and all discovered SDK include directories, caller
+  `include_dirs`, the SHA-256 fingerprint of all SDK `.h`/`.hpp` header contents,
+  the paths and SHA-256 contents of local headers (transitively) `#include`d from
+  the source and resolved via `include_dirs`, and the toolchain identity
+  (`nvcc` path, executable size/mtime stamp, `CUDA_PATH`/`CUDA_HOME`, and
+  `nvcc --version` output).
+* **Invalidation conditions.** Changing the generated source, `arch`, caller
+  include directory, local header content, SDK include path, any SDK header content,
+  or the `nvcc` toolchain/version produces a new key and therefore misses the old
+  entry and recompiles with `nvcc --optix-ir`.
+* **Integrity check and healing.** A cache hit (memory or disk) requires the on-disk
+  `.optixir` to exist, be non-empty, and hash to the exact SHA-256 in its
+  `.source-digest` sidecar. Missing, truncated, empty, or mismatched `.optixir`
+  files -- and missing or wrong sidecars -- are treated as a miss even when the
+  in-process `_IR_CACHE` still holds bytes for that key: the helper recompiles and
+  atomically replaces both the `.optixir` and its sidecar, and never hands unverified
+  bytes to `optixModuleCreate`. A damaged debugging `.cu` is rewritten on a disk hit
+  without forcing recompilation. Compiler errors propagate unchanged and publish
+  nothing (an empty `.optixir` is refused).
+* **Concurrency and atomicity.** Every disk lookup, compile-on-miss and publication
+  runs inside `source_paths.write_lock(ir_path)`, which combines a per-path
+  `threading.RLock` with the cross-process OS advisory `.lock` file. Re-checking
+  inside the lock means concurrent threads and concurrent processes compile one key
+  at most once. Payloads and sidecars are written with `utils._atomic_write` (temp
+  file plus `os.replace`), sidecar after payload, and `nvcc` runs in a private
+  scratch directory inside `__optixcache__` that is cleaned up on exit.
+* **In-process acceleration without losing persistence.** `optix_kernel._IR_CACHE`
+  is the shared in-memory dict (`optix_ir_cache.MEMORY_CACHE`), keyed by the full
+  cache key rather than bare source text. First-time compilation always writes
+  `__optixcache__` before returning; subsequent calls in the same process reuse
+  memory (while still confirming the disk artifact is intact), and a new process
+  reads straight from disk.
+* **Tests.** `tests/test_rt_optix_ir_cache.py` runs without a GPU (counting/fake
+  `compile_to_optix_ir` and a stubbed native library): same-process repeat hits with
+  `.optixir` + sidecar on disk, cleared `_IR_CACHE` disk hit, fresh `subprocess`
+  interpreter hit with `nvcc --optix-ir` blocked, shared cache between `_ir_for` and
+  `OptixTracer`, invalidation on source/arch/include/header/SDK/toolchain edits,
+  healing after truncation/corruption/missing files, compiler-error propagation,
+  multi-thread and multi-process single-compile races, and a real `nvcc --optix-ir`
+  compile followed by a fresh process that reuses the `.optixir` with `nvcc` and
+  `compile_to_optix_ir` both forbidden (skips only when SDK headers or `nvcc` are
+  absent).
+
+### Metal offline compile cache (persistent)
+
+`pygpgpu/metal/oop/compile_cache.py` persists Metal's offline artifacts under the
+same `__metalcache__` root as generated MSL sources: `<root>/pykernels/__metalcache__/`
+holds `<key>.metal`, `<key>.air`, `<key>.metallib`, and SHA-256 `.source-digest`
+sidecars. `program._compile_offline()` uses `cached_metallib()`; the first compile runs
+`xcrun metal -c` and `xcrun metallib` in a scratch directory inside the cache, then
+atomically publishes the three payloads. A later call or new process verifies the
+`.metallib` digest and reuses it without invoking `xcrun`. The key covers the source
+text, source path, compile options, include/search directories, header contents,
+cache root, and `xcrun`/`metal`/`metallib` tool identities. Pinned by
+`tests/test_metal_compile_cache.py`.
 
 **Landed next (was planned here):** OptiX callable programs auto-promoted from tracing
 Python helpers (CC continuation callables and callable SBT records); OptiX kernel

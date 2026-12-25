@@ -39,6 +39,7 @@ EXTENSIONS: Tuple[str, ...] = (".py", ".cl", ".cu", ".hip", ".metal", ".h")
 SKIP_DIRECTORIES: Tuple[str, ...] = (
     ".git", ".ruff_cache", ".pytest_cache", "__pycache__", "pygpgpu.egg-info",
     "build", "dist", "pcpp", "__clcache__", "__cucache__", "__hipcache__", "__metalcache__",
+    "__optixcache__",
 )
 
 # Path fragments (posix-style, so this works on either platform) that opt a file out.

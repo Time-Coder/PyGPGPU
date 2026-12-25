@@ -67,62 +67,24 @@ def _lib_system()->"ctypes.CDLL":
 
 def _compile_offline(source:str, file_name:str,
                      options:Optional[CompileOptions])->bytes:
-    """The `.metallib` the offline toolchain builds for one MSL source.
+    """The cached `.metallib` the offline toolchain builds for one MSL source.
 
-    `xcrun metal -c` translates the source to AIR, `xcrun metallib` bundles the
-    AIR into a library. Both read the source from a temp file (the toolchain has
-    no stdin path), and both fail loudly: a nonzero status or an empty library
-    carries the toolchain's own stderr into the error the caller sees.
+    The generated ``.metal`` source, the intermediate ``.air`` and the final ``.metallib``
+    are persisted under the source's ``__metalcache__`` root.  A new process reuses a
+    verified library without invoking ``xcrun metal`` or ``xcrun metallib``.
     """
-    import subprocess
-    import tempfile
+    from .compile_cache import cached_metallib
     import os
-
-    # The generated sources `#include` the shared device-helpers header relative to
-    # the cache root (`include/device_helpers.h`), so the compile runs with the
-    # source's own directory as the working directory and the cache root on the
-    # include path -- the same resolution the runtime compiler's relative lookup
-    # gave the include.
-    source_dir:str = os.path.dirname(os.path.abspath(file_name))
+    absolute_name:str = os.path.abspath(file_name)
+    source_dir:str = os.path.dirname(absolute_name)
     cache_root:str = os.path.dirname(source_dir)
-    with tempfile.TemporaryDirectory(prefix="pygpgpu-metal-") as workdir:
-        # The file name is what the compiler prints in its diagnostics, so the
-        # caller's own name is what appears there.
-        source_path:str = os.path.join(workdir, os.path.basename(file_name))
-        with open(source_path, "w", encoding="utf-8") as source_file:
-            source_file.write(source)
-        air_path:str = os.path.join(workdir, "out.air")
-        lib_path:str = os.path.join(workdir, "out.metallib")
-
-        if MetaMetal.print_info:
-            print(f"building {os.path.basename(file_name)} ... ", end="", flush=True)
-        translate:str = subprocess.run(
-            ["xcrun", "metal", "-c", source_path, "-o", air_path,
-             "-fno-fast-math",
-             "-I", cache_root, "-I", source_dir],
-            capture_output=True, text=True, timeout=300,
-            cwd=source_dir if os.path.isdir(source_dir) else None)
-        if MetaMetal.print_info:
-            print("done." if translate.returncode == 0 else "FAILED", flush=True)
-        if translate.returncode != 0 or not os.path.isfile(air_path):
-            # Keep the exact text the compiler rejected, beside the *cache* rather than
-            # beside the temp copy: the `with` block deletes the temp directory on the way
-            # out, so a file written next to `source_path` would be gone by the time the
-            # reader followed the error's own line numbers. `file_name` IS the cache file
-            # the text came from, so naming it in the message is enough -- the reader opens
-            # the file the compile read, with the diagnostics' lines intact.
-            raise RuntimeError(
-                f"compiling {file_name} failed (xcrun metal): "
-                f"{(translate.stderr or translate.stdout).strip()}")
-        bundle:str = subprocess.run(
-            ["xcrun", "metallib", air_path, "-o", lib_path],
-            capture_output=True, text=True, timeout=300)
-        if bundle.returncode != 0 or not os.path.isfile(lib_path):
-            raise RuntimeError(
-                f"compiling {file_name} failed (xcrun metallib): "
-                f"{(bundle.stderr or bundle.stdout).strip()}")
-        with open(lib_path, "rb") as library_file:
-            return library_file.read()
+    if MetaMetal.print_info:
+        print(f"building {os.path.basename(file_name)} ... ", end="", flush=True)
+    library = cached_metallib(source, absolute_name, options,
+                              (cache_root, source_dir))
+    if MetaMetal.print_info:
+        print("done.", flush=True)
+    return library
 
 
 class Program:

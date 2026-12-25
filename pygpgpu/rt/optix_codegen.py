@@ -46,6 +46,9 @@ from .optix_trace import (
 )
 
 
+#: Default CUDA architecture for ``nvcc --optix-ir`` when the caller names none.
+DEFAULT_ARCH = "sm_89"
+
 #: The entry point names the pipeline refers to.
 RAYGEN_ENTRY = "__raygen__main"
 CLOSESTHIT_ENTRY = "__closesthit__main"
@@ -281,7 +284,7 @@ def traced_program_source(header_lines: Sequence[str], helper_pieces: Sequence[s
 
 def compile_to_optix_ir(source: str, output_path: str,
                         include_dir: Optional[str] = None,
-                        arch: str = "sm_89",
+                        arch: str = DEFAULT_ARCH,
                         include_dirs: Optional[Sequence[str]] = None) -> str:
     """Compile the program to ``.optixir`` and return the output path.
 
@@ -330,6 +333,7 @@ __all__ = [
     "CLOSESTHIT_ENTRY",
     "CUSTOM_HANDLE_FIELD",
     "CUSTOM_HANDLE_LOCAL",
+    "DEFAULT_ARCH",
     "HANDLE_FIELD",
     "HANDLE_LOCAL",
     "LAUNCH_PARAMS_NAME",

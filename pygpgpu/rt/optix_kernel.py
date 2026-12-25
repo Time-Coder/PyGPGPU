@@ -13,15 +13,14 @@ kernel runs as the fallback, with its reason recorded in ``launch_meta['optix_re
 from __future__ import annotations
 
 import hashlib
-import os
-import tempfile
 import threading
 from typing import Dict, List, Optional, Sequence, Tuple, cast
 
 import numpy as np
 from typing_extensions import Protocol
 
-from . import optix_codegen
+from . import optix_codegen, optix_ir_cache
+from .optix_codegen import DEFAULT_ARCH
 from .optix_bind import (
     bind_pointer,
     scene_field_groups,
@@ -93,23 +92,19 @@ class _Entry:
 
 _ENTRIES: Dict[Tuple[object, ...], _Entry] = {}
 _ENTRY_LOCK = threading.RLock()
-_IR_CACHE: Dict[str, bytes] = {}
-_IR_LOCK = threading.Lock()
+# Shared with OptixTracer and keyed by the full compilation key (source, arch,
+# includes, SDK headers and toolchain), persisted under __optixcache__.
+_IR_CACHE: Dict[str, bytes] = optix_ir_cache.MEMORY_CACHE
 
 
-def _ir_for(source: str, source_dir: str) -> bytes:
-    with _IR_LOCK:
-        cached = _IR_CACHE.get(source)
-        if cached is not None:
-            return cached
-        with tempfile.TemporaryDirectory(prefix="pygpgpu_optix_ir_") as scratch:
-            ir_path = os.path.join(scratch, "kernel.optixir")
-            optix_codegen.compile_to_optix_ir(
-                source, ir_path, include_dirs=[source_dir] if source_dir else None)
-            with open(ir_path, "rb") as handle:
-                data = handle.read()
-        _IR_CACHE[source] = data
-        return data
+def _ir_for(source: str, source_dir: str, arch: str = DEFAULT_ARCH,
+            include_dir: Optional[str] = None,
+            cache_dir: Optional[str] = None) -> bytes:
+    """Verified OptiX IR from memory, ``__optixcache__`` or one ``nvcc --optix-ir`` run."""
+    return optix_ir_cache.cached_optix_ir(
+        source, include_dirs=[source_dir] if source_dir else None,
+        include_dir=include_dir, arch=arch, cache_dir=cache_dir,
+        memory_cache=_IR_CACHE)
 
 
 def _context_handle(device_obj: _DeviceLike) -> int:
